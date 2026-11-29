@@ -242,3 +242,189 @@ def test_wrong_provider_is_refused() -> None:
     other = MODEL.model_copy(update={"provider": "openai"})
     with pytest.raises(ValueError):
         OpenAIChatGptPlanApiClient(other, Tokens())
+
+
+def test_response_incomplete_is_not_a_successful_completion() -> None:
+    body = _sse(
+        {"type": "response.output_text.delta", "delta": "partial proposal"},
+        {
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_1",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+            },
+        },
+    )
+    server = Server([httpx.Response(200, content=body)])
+    result = _client(server).get_completion(MESSAGES)
+    assert result.text is None
+    assert result.error_kind == "api_error"
+
+
+def test_stream_error_event_reads_top_level_code() -> None:
+    body = _sse(
+        {
+            "type": "error",
+            "code": "subscription_sharing_usage_limit_exceeded",
+            "message": "plan limit",
+            "param": None,
+            "sequence_number": 1,
+        }
+    )
+    server = Server([httpx.Response(200, content=body)])
+    result = _client(server).get_completion(MESSAGES)
+    assert result.text is None
+    assert result.error_kind == "quota"
+
+
+def test_response_failed_reads_nested_error_code() -> None:
+    body = _sse(
+        {
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "subscription_sharing_usage_limit_exceeded",
+                    "message": "limit",
+                }
+            },
+        }
+    )
+    server = Server([httpx.Response(200, content=body)])
+    assert _client(server).get_completion(MESSAGES).error_kind == "quota"
+
+
+class _RecordingClient(httpx.Client):
+    def __init__(self, server: Server) -> None:
+        super().__init__(
+            transport=httpx.MockTransport(server),
+            timeout=httpx.Timeout(5.0),
+        )
+        self.seen: list[object] = []
+
+    def stream(self, *args: Any, **kwargs: Any) -> Any:
+        self.seen.append(kwargs.get("timeout", httpx.USE_CLIENT_DEFAULT))
+        return super().stream(*args, **kwargs)
+
+
+def test_unset_per_call_timeout_uses_client_default() -> None:
+    server = Server([httpx.Response(200, content=_completed())])
+    http = _RecordingClient(server)
+    OpenAIChatGptPlanApiClient(
+        MODEL, Tokens(), http_client=http
+    ).get_completion(MESSAGES)
+    assert http.seen == [httpx.USE_CLIENT_DEFAULT]
+
+
+def test_default_client_has_no_timeout_and_is_shared() -> None:
+    first = OpenAIChatGptPlanApiClient(MODEL, Tokens())
+    second = OpenAIChatGptPlanApiClient(MODEL, Tokens())
+    assert first._http is second._http
+    assert first._http.timeout == httpx.Timeout(None)
+
+
+class _Clock:
+    """``early`` for the first ``keep`` reads, then ``late``."""
+
+    def __init__(self, keep: int, early: float, late: float) -> None:
+        self._keep = keep
+        self._early = early
+        self._late = late
+
+    def __call__(self) -> float:
+        if self._keep > 0:
+            self._keep -= 1
+            return self._early
+        return self._late
+
+
+def test_per_call_timeout_is_wall_clock_across_sse_lines() -> None:
+    server = Server([httpx.Response(200, content=_completed())])
+    http = _RecordingClient(server)
+    # start, then the deadline sample, then the first SSE line is late.
+    result = OpenAIChatGptPlanApiClient(
+        MODEL,
+        Tokens(),
+        call_options=LlmCallOptions(per_call_timeout_seconds=30),
+        http_client=http,
+        clock=_Clock(keep=2, early=0.0, late=50.0),
+    ).get_completion(MESSAGES)
+    assert result.text is None
+    assert result.error_kind == "timeout"
+    assert http.seen == [30]
+
+
+def test_stream_inside_the_per_call_timeout_succeeds() -> None:
+    server = Server([httpx.Response(200, content=_completed())])
+    result = _client(
+        server,
+        call_options=LlmCallOptions(per_call_timeout_seconds=30),
+        clock=lambda: 0.0,
+    ).get_completion(MESSAGES)
+    assert result.text == "hi"
+    assert result.error_kind is None
+
+
+def _budgeted(
+    server: Server, budget: UsageBudget
+) -> tuple[api_clients.BudgetedApiClient, UsageBudgetGuard, Tokens]:
+    tokens = Tokens()
+    api_clients.register_chatgpt_plan_token_provider(tokens)
+    guard = UsageBudgetGuard(budget)
+    client = api_clients.create_api_client(MODEL, usage_guard=guard)
+    assert isinstance(client, api_clients.BudgetedApiClient)
+    inner = client._inner
+    assert isinstance(inner, OpenAIChatGptPlanApiClient)
+    inner._http = httpx.Client(transport=httpx.MockTransport(server))
+    return client, guard, tokens
+
+
+def test_401_retry_is_refused_when_one_call_remains() -> None:
+    server = Server(
+        [
+            httpx.Response(401),
+            httpx.Response(200, content=_completed()),
+        ]
+    )
+    try:
+        client, guard, tokens = _budgeted(
+            server, UsageBudget(max_calls_per_game=1)
+        )
+        with pytest.raises(UsageBudgetExceeded):
+            client.get_completion(MESSAGES)
+        assert len(server.requests) == 1
+        assert tokens.refreshes == 0
+        assert guard.calls == 1
+    finally:
+        api_clients.clear_chatgpt_plan_token_provider()
+
+
+def test_401_retry_counts_as_a_second_call_without_tripping_token_cap() -> (
+    None
+):
+    server = Server(
+        [
+            httpx.Response(401),
+            httpx.Response(200, content=_completed()),
+            httpx.Response(200, content=_completed()),
+        ]
+    )
+    try:
+        client, guard, tokens = _budgeted(
+            server,
+            UsageBudget(
+                max_calls_per_game=4,
+                max_total_tokens_per_game=1000,
+            ),
+        )
+        assert client.get_completion(MESSAGES).text == "hi"
+        assert tokens.refreshes == 1
+        assert len(server.requests) == 2
+        assert guard.calls == 2
+        assert guard.unavailable_calls == 0
+        assert guard.zero_token_calls == 1
+        assert guard.known_total_tokens == 18
+        assert client.get_completion(MESSAGES).text == "hi"
+        assert guard.calls == 3
+    finally:
+        api_clients.clear_chatgpt_plan_token_provider()

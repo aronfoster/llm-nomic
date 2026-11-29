@@ -687,7 +687,10 @@ def create_api_client(
         from .chatgpt_plan_client import OpenAIChatGptPlanApiClient
 
         client = OpenAIChatGptPlanApiClient(
-            model_config, _CHATGPT_PLAN_TOKENS, call_options=options
+            model_config,
+            _CHATGPT_PLAN_TOKENS,
+            call_options=options,
+            usage_guard=usage_guard,
         )
     else:
         raise ValueError(f"Unknown provider: {model_config.provider}")
