@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import multiprocessing
 import os
 import socket
 import stat
 import threading
+import time
 import urllib.parse
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -120,12 +123,24 @@ def test_reauth_as_other_account_is_refused(
     assert saved.access_token == first.access_token
 
 
-def test_missing_plan_scope_is_refused(
+def test_missing_plan_scope_keeps_issued_client(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
     with pytest.raises(oauth.ChatGptAuthError, match="plan usage"):
         _sign_in(store, fake, scope_override="openid email profile")
-    assert store.load() is None
+    saved = store.load()
+    assert saved is not None
+    assert saved.client_id == fake.issued_client_id
+    assert saved.subject == ""
+    assert saved.access_token is None
+    assert saved.refresh_token is None
+    assert saved.id_token is None
+    cred = _sign_in(store, fake)
+    params = fake.authorize_params[-1]
+    assert params["client_id"] == fake.issued_client_id
+    assert "agent_name_hint" not in params
+    assert cred.subject == fake.subject
+    assert cred.has_plan_usage()
 
 
 def test_denied_and_incomplete_registration(
@@ -314,7 +329,7 @@ def test_loopback_listener_binds_127_0_0_1_only() -> None:
         listener.close()
 
 
-def test_reauth_url_shown_to_the_user_redacts_the_id_token(
+def test_reauth_url_shown_to_the_user_omits_the_id_token(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
     first = _sign_in(store, fake)
@@ -323,7 +338,16 @@ def test_reauth_url_shown_to_the_user_redacts_the_id_token(
     assert first.id_token is not None
     visible = "\n".join(shown)
     assert first.id_token not in visible
-    assert "id_token_hint=redacted" in visible
+    assert "id_token_hint" not in visible
+    assert "redacted" not in visible
+    printed = [line for line in shown if line.startswith("http")]
+    assert len(printed) == 1
+    query = dict(
+        urllib.parse.parse_qsl(urllib.parse.urlsplit(printed[0]).query)
+    )
+    assert "id_token_hint" not in query
+    assert query["login_hint"] == fake.email
+    assert query["client_id"] == fake.issued_client_id
     assert fake.authorize_params[-1]["id_token_hint"] == first.id_token
 
 
@@ -527,7 +551,10 @@ def test_non_json_token_response_is_an_auth_error(
     with pytest.raises(oauth.ChatGptAuthError, match="not valid JSON"):
         _sign_in(store, fake)
     saved = store.load()
-    assert saved is None or saved.access_token is None
+    assert saved is not None
+    assert saved.client_id == fake.issued_client_id
+    assert saved.subject == ""
+    assert saved.access_token is None
 
 
 def _drive_callback(listener: oauth.LoopbackListener, query: str) -> bytes:
@@ -571,6 +598,102 @@ def test_loopback_ignores_callback_with_the_wrong_state() -> None:
         assert query["state"] == "good-state"
     finally:
         listener.close()
+
+
+def test_jwks_failure_on_first_sign_in_keeps_issued_client(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    fake.jwks_status = 503
+    with pytest.raises(oauth.TransientAuthError, match="JWKS"):
+        _sign_in(store, fake)
+    saved = store.load()
+    assert saved is not None
+    assert saved.client_id == fake.issued_client_id
+    assert saved.subject == ""
+    assert saved.access_token is None
+    assert saved.id_token is None
+    fake.jwks_status = 200
+    cred = _sign_in(store, fake)
+    params = fake.authorize_params[-1]
+    assert params["client_id"] == fake.issued_client_id
+    assert "agent_name_hint" not in params
+    assert cred.subject == fake.subject
+    assert cred.has_plan_usage()
+
+
+def test_reauth_validation_failure_keeps_saved_session(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    cred = _sign_in(store, fake)
+    fake.jwks_status = 503
+    with pytest.raises(oauth.TransientAuthError, match="JWKS"):
+        _sign_in(store, fake)
+    saved = store.load()
+    assert saved is not None
+    assert saved.access_token == cred.access_token
+    assert saved.refresh_token == cred.refresh_token
+    assert saved.id_token == cred.id_token
+    assert saved.client_id == cred.client_id
+
+
+def _concurrent_host_id(directory: str, start: str, out: str) -> None:
+    """Wait for ``start``, then write this process's host id to ``out``."""
+    deadline = time.monotonic() + 5
+    while not os.path.exists(start):
+        if time.monotonic() > deadline:
+            raise TimeoutError("host-id workers were not released")
+        time.sleep(0.01)
+    value = oauth.CredentialStore(directory).host_id()
+    Path(out).write_text(value + "\n")
+
+
+def test_concurrent_host_id_creation_returns_the_persisted_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overlapping first creates all return the one persisted host id.
+
+    ``uuid4`` sleeps so every worker is inside creation at once. Without
+    a cross-process lock each worker would persist and return its own id.
+    """
+    directory = tmp_path / "cfg"
+    real_uuid4 = uuid.uuid4
+
+    def slow_uuid4() -> uuid.UUID:
+        time.sleep(0.2)
+        return real_uuid4()
+
+    monkeypatch.setattr(uuid, "uuid4", slow_uuid4)
+    ctx = multiprocessing.get_context("fork")
+    start = tmp_path / "start"
+    procs: list[multiprocessing.context.ForkProcess] = []
+    outs: list[Path] = []
+    try:
+        for index in range(4):
+            out = tmp_path / f"out-{index}"
+            outs.append(out)
+            proc = ctx.Process(
+                target=_concurrent_host_id,
+                args=(str(directory), str(start), str(out)),
+            )
+            procs.append(proc)
+            proc.start()
+        start.write_text("go\n")
+        for proc in procs:
+            proc.join(10)
+        assert [proc.exitcode for proc in procs] == [0, 0, 0, 0]
+        values = [path.read_text().strip() for path in outs]
+        stored = (directory / oauth.HOST_ID_FILENAME).read_text().strip()
+        assert stored.startswith("urn:uuid:")
+        assert values == [stored, stored, stored, stored]
+        mode = stat.S_IMODE(
+            (directory / oauth.HOST_ID_FILENAME).stat().st_mode
+        )
+        assert mode == 0o600
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(2)
 
 
 def test_sign_in_binds_callback_state_before_the_browser(

@@ -9,6 +9,9 @@ a signed-in ChatGPT plan instead of an API key:
   ``client_id=dynamic_agent_client``. The callback returns the issued
   ``client_id``, which is saved and reused for every later sign-in and
   refresh. ``dynamic_agent_client`` is never saved or used for tokens.
+  If that first login fails after the callback (code exchange, ID-token
+  validation, or a missing plan-usage grant), the issued client ID is
+  still saved and the next login does not register again.
 * Authorization-code exchange and ``refresh_token`` grants against the
   documented token endpoint. Refresh tokens rotate; the access token,
   expiry, scopes and replacement refresh token are saved together.
@@ -75,10 +78,6 @@ REFRESH_MARGIN_SECONDS = 300
 # every sign-in after the authorization code was already spent.
 ID_TOKEN_LEEWAY_SECONDS = 60
 
-# Shown in place of ``id_token_hint`` when a URL is printed. The browser
-# still receives the real hint.
-_REDACTED_QUERY_VALUE = "redacted"
-
 # Refresh errors after which the refresh token can never work again.
 TERMINAL_REFRESH_ERRORS = frozenset(
     {
@@ -144,7 +143,8 @@ class ChatGptCredential:
     ``expires_at`` and ``earliest_refresh_at`` as Unix seconds.
 
     ``subject`` is empty when the issued client ID was saved after a
-    failed code exchange and no account has been verified yet.
+    first sign-in failed following the callback and no account has been
+    verified yet.
     """
 
     client_id: str
@@ -257,14 +257,63 @@ class CredentialStore:
             )
         return path.read_text(encoding="utf-8")
 
-    def host_id(self) -> str:
-        """Stable ``ext_agent_host_id`` for this machine, created once."""
+    def _read_host_id(self) -> str | None:
         text = self._read_private(self.host_id_path)
-        if text and text.strip():
-            return text.strip()
-        value = f"urn:uuid:{uuid.uuid4()}"
-        self._write_private(self.host_id_path, value + "\n")
-        return value
+        if text is None:
+            return None
+        stripped = text.strip()
+        return stripped or None
+
+    def _publish_exclusive(self, path: Path, text: str) -> bool:
+        """Create ``path`` at mode 0600. False if that name already exists.
+
+        The bytes are written to a temp file in the same directory, then
+        ``os.link`` publishes the name. Link fails with ``FileExistsError``
+        when the name is taken, which is the exclusive-create rule
+        (``O_EXCL``): the loser does not replace the winner's file, and
+        readers never observe an empty file.
+        """
+        self._ensure_dir()
+        fd, tmp_name = tempfile.mkstemp(dir=self.directory, prefix=".tmp-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(tmp_name, path)
+            except FileExistsError:
+                return False
+            return True
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+
+    def host_id(self) -> str:
+        """Stable ``ext_agent_host_id`` for this machine, created once.
+
+        The refresh lock serializes the first create across processes.
+        After the lock is held the file is read again, so a process that
+        generated its own UUID still returns the value that was persisted.
+        """
+        existing = self._read_host_id()
+        if existing is not None:
+            return existing
+        with self.refresh_lock():
+            existing = self._read_host_id()
+            if existing is not None:
+                return existing
+            value = f"urn:uuid:{uuid.uuid4()}"
+            if self._publish_exclusive(self.host_id_path, value + "\n"):
+                return value
+            existing = self._read_host_id()
+            if existing is None:
+                raise ChatGptAuthError(
+                    f"Host id file {self.host_id_path} could not be read "
+                    "after another process created it."
+                )
+            return existing
 
     def load(self) -> ChatGptCredential | None:
         text = self._read_private(self.credential_path)
@@ -371,20 +420,21 @@ def build_authorize_url(
 
 
 def redact_authorize_url(url: str) -> str:
-    """Return ``url`` with any ``id_token_hint`` value replaced.
+    """Return ``url`` with ``id_token_hint`` removed.
 
     The hint is the user's ID token. The browser must receive it, but
-    the copy printed in the terminal must not.
+    the copy printed in the terminal must not. A placeholder such as
+    ``redacted`` would be sent to the authorize endpoint if a headless
+    user pasted that URL, and the provider can reject it. Dropping the
+    parameter leaves a valid request: the issued client ID and
+    ``login_hint`` still select the account.
     """
     parts = urllib.parse.urlsplit(url)
     pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-    if not any(key == "id_token_hint" and value for key, value in pairs):
+    if not any(key == "id_token_hint" for key, _value in pairs):
         return url
-    redacted = [
-        (key, _REDACTED_QUERY_VALUE if key == "id_token_hint" else value)
-        for key, value in pairs
-    ]
-    query = urllib.parse.urlencode(redacted, quote_via=urllib.parse.quote)
+    kept = [(key, value) for key, value in pairs if key != "id_token_hint"]
+    query = urllib.parse.urlencode(kept, quote_via=urllib.parse.quote)
     return urllib.parse.urlunsplit(parts._replace(query=query))
 
 
@@ -470,7 +520,12 @@ class LoopbackListener:
         listener = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802 (stdlib name)
+            # N802: BaseHTTPRequestHandler dispatches by method name and
+            # calls do_GET for GET. A lowercase alias would never run,
+            # and a wrapper the stdlib does not look up cannot replace
+            # it. This suppression can go if the listener stops
+            # subclassing BaseHTTPRequestHandler.
+            def do_GET(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlsplit(self.path)
                 if parsed.path != CALLBACK_PATH:
                     self.send_error(404)
@@ -724,6 +779,13 @@ def sign_in(
     Registers a new client on the first run. Later runs reuse the saved
     issued client ID, host ID and ID-token hint, and refuse to replace
     the saved account with a different one.
+
+    The browser receives the real authorize URL, including
+    ``id_token_hint`` on a returning sign-in. ``notify`` receives that
+    URL with ``id_token_hint`` removed, so a pasted terminal URL stays
+    valid. If the first sign-in fails after the callback returned an
+    issued client ID, that ID is saved with an empty subject and no
+    tokens.
     """
     owns_http = http is None
     client = http or httpx.Client(timeout=30.0)
@@ -772,7 +834,55 @@ def sign_in(
                     "resource": RESOURCE,
                 },
             )
+            id_token = token_data.get("id_token")
+            if not isinstance(id_token, str):
+                raise ChatGptAuthError("Token response had no id_token.")
+            claims = IdTokenValidator(client, endpoints).validate(
+                id_token, client_id=result.client_id, nonce=attempt.nonce
+            )
+            if (
+                previous is not None
+                and previous.subject
+                and claims["sub"] != previous.subject
+            ):
+                raise ChatGptAuthError(
+                    "Signed in as a different ChatGPT account than the "
+                    "saved registration. Use a different config directory "
+                    "for it."
+                )
+            scopes = _scopes(token_data, [])
+            if PLAN_USAGE_SCOPE not in scopes:
+                raise ChatGptAuthError(
+                    "ChatGPT plan usage was not granted "
+                    f"({PLAN_USAGE_SCOPE} missing). Enable it and sign in "
+                    "again."
+                )
+            now = _utc_now()
+            expires_in, expires_at = _expiry(token_data, now)
+            email = claims.get("email")
+            credential = ChatGptCredential(
+                client_id=result.client_id,
+                ext_agent_host_id=host_id,
+                issuer=endpoints.issuer,
+                subject=str(claims["sub"]),
+                email=email if isinstance(email, str) else None,
+                id_token=id_token,
+                access_token=str(token_data["access_token"]),
+                refresh_token=token_data.get("refresh_token"),
+                token_type=str(token_data.get("token_type") or "Bearer"),
+                expires_in=expires_in,
+                expires_at=expires_at,
+                scopes=scopes,
+                saved_at=_iso(now),
+                earliest_refresh_at=_earliest(token_data),
+            )
+            store.save(credential)
+            return credential
         except ChatGptAuthError:
+            # A first registration that dies after the callback still
+            # has an issued client ID. Save it so the retry does not
+            # call dynamic_agent_client again. An existing session
+            # (previous is not None) is left untouched.
             if previous is None:
                 _remember_issued_client(
                     store,
@@ -781,48 +891,6 @@ def sign_in(
                     issuer=endpoints.issuer,
                 )
             raise
-        id_token = token_data.get("id_token")
-        if not isinstance(id_token, str):
-            raise ChatGptAuthError("Token response had no id_token.")
-        claims = IdTokenValidator(client, endpoints).validate(
-            id_token, client_id=result.client_id, nonce=attempt.nonce
-        )
-        if (
-            previous is not None
-            and previous.subject
-            and claims["sub"] != previous.subject
-        ):
-            raise ChatGptAuthError(
-                "Signed in as a different ChatGPT account than the saved "
-                "registration. Use a different config directory for it."
-            )
-        scopes = _scopes(token_data, [])
-        if PLAN_USAGE_SCOPE not in scopes:
-            raise ChatGptAuthError(
-                "ChatGPT plan usage was not granted "
-                f"({PLAN_USAGE_SCOPE} missing). Enable it and sign in again."
-            )
-        now = _utc_now()
-        expires_in, expires_at = _expiry(token_data, now)
-        email = claims.get("email")
-        credential = ChatGptCredential(
-            client_id=result.client_id,
-            ext_agent_host_id=host_id,
-            issuer=endpoints.issuer,
-            subject=str(claims["sub"]),
-            email=email if isinstance(email, str) else None,
-            id_token=id_token,
-            access_token=str(token_data["access_token"]),
-            refresh_token=token_data.get("refresh_token"),
-            token_type=str(token_data.get("token_type") or "Bearer"),
-            expires_in=expires_in,
-            expires_at=expires_at,
-            scopes=scopes,
-            saved_at=_iso(now),
-            earliest_refresh_at=_earliest(token_data),
-        )
-        store.save(credential)
-        return credential
     finally:
         if owns_http:
             client.close()
@@ -896,11 +964,13 @@ def _remember_issued_client(
     host_id: str,
     issuer: str,
 ) -> None:
-    """Save an issued client ID when the code exchange does not finish.
+    """Save the issued client when a first sign-in fails after the callback.
 
-    The next sign-in must reuse this client instead of registering again
-    with ``dynamic_agent_client``. No account is verified yet, so
-    ``subject`` is empty and no tokens are stored.
+    Covers a refused code exchange, an ID-token validation failure, and
+    a user who did not grant plan usage. The next sign-in must reuse
+    this client instead of registering again with
+    ``dynamic_agent_client``. No account is verified yet, so ``subject``
+    is empty and no tokens are stored.
     """
     now = _utc_now()
     store.save(
