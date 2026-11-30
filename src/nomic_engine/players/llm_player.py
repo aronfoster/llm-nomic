@@ -23,8 +23,8 @@ from ..data_models import (
 )
 from ..llm import (
     PromptBuilder,
-    build_token_usage_record,
     create_api_client,
+    log_token_usage,
     parse_discussion_response,
     parse_proposal_response,
     parse_revision_response,
@@ -146,14 +146,14 @@ class LLMPlayer(BasePlayer):
         if not isinstance(result, CompletionResult):
             return
         try:
-            record = build_token_usage_record(
-                result=result,
-                model_config=self.model_config,
-                call_type=call_type,
-                move_number=self._current_move_number,
-                player_name=self.player_name,
+            log_token_usage(
+                self.token_usage_logger,
+                result,
+                self.model_config,
+                call_type,
+                self._current_move_number,
+                self.player_name,
             )
-            self.token_usage_logger.log(record)
         except Exception as exc:
             logger.warning(
                 "%s: failed to build/log token usage record: %s",

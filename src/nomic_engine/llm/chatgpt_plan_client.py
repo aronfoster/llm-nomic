@@ -19,6 +19,8 @@ rules (https://developers.openai.com/siwc/token-sharing-open-source):
   game.
 * On HTTP 401 the token is refreshed once and the request retried once.
   With a usage guard attached, that retry is its own budgeted call.
+  The rejected attempt is returned on the completion as zero tokens so
+  the usage log can persist it. Logging that row does not count it again.
 * With no per-call timeout the shared HTTP client waits indefinitely.
   A configured timeout is a wall-clock cap on the stream.
 
@@ -367,7 +369,10 @@ class OpenAIChatGptPlanApiClient:
         The 401 was rejected before inference, so it spent no tokens.
         Recording it as unavailable would trip a token cap and block
         every refresh retry. ``before_call`` then applies
-        ``max_calls_per_game`` to the retry itself.
+        ``max_calls_per_game`` to the retry itself. The caller logs the
+        matching zero-token row from ``CompletionResult.prior_attempts``;
+        this method does not write that row, so the live guard is not
+        counted twice.
         """
         guard = self._usage_guard
         if guard is None:
@@ -378,6 +383,18 @@ class OpenAIChatGptPlanApiClient:
             output_tokens=0,
         )
         guard.before_call()
+
+    def _rejected_401(self, started: float) -> CompletionResult:
+        """A 401 that spent no tokens. The usage logger persists this."""
+        elapsed = int((self._clock() - started) * 1000)
+        return CompletionResult(
+            text=None,
+            raw_response=ResponsesResult(
+                status="unauthorized",
+                usage=ResponsesUsage(input_tokens=0, output_tokens=0),
+            ),
+            client_latency_ms=max(0, elapsed),
+        )
 
     def _iter_lines(
         self, response: httpx.Response, deadline: float | None
@@ -418,10 +435,12 @@ class OpenAIChatGptPlanApiClient:
 
         start = self._clock()
         body = build_request_body(self.model_id_for_api, messages)
+        rejected: tuple[CompletionResult, ...] = ()
         try:
             token = self._tokens.access_token()
             outcome = self._post(token, body)
             if outcome == 401:
+                rejected = (self._rejected_401(start),)
                 self._admit_refresh_retry()
                 token = self._tokens.force_refresh(token)
                 outcome = self._post(token, body)
@@ -437,16 +456,19 @@ class OpenAIChatGptPlanApiClient:
                 text=outcome.text,
                 raw_response=outcome,
                 client_latency_ms=int((self._clock() - start) * 1000),
+                prior_attempts=rejected,
             )
         except UsageBudgetExceeded:
             raise
         except Exception as exc:
-            return _failed_result(
+            failed = _failed_result(
                 provider=PROVIDER,
                 exc=exc,
                 started=start,
                 timeout_seconds=self._options.per_call_timeout_seconds,
             )
+            failed.prior_attempts = rejected
+            return failed
 
 
 def extract_metadata(

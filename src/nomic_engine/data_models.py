@@ -538,6 +538,10 @@ class CompletionResult:
     client_latency_ms: int
     raw_http: Any = None
     error_kind: str | None = None
+    # Attempts already counted by the client, such as a ChatGPT-plan 401
+    # before the refresh retry. The usage logger writes these rows. The
+    # live guard must not count them again.
+    prior_attempts: tuple["CompletionResult", ...] = ()
 
 
 class TokenUsageRecord(BaseModel):

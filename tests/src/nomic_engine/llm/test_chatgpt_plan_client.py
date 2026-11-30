@@ -428,3 +428,60 @@ def test_401_retry_counts_as_a_second_call_without_tripping_token_cap() -> (
         assert guard.calls == 3
     finally:
         api_clients.clear_chatgpt_plan_token_provider()
+
+
+def test_401_retry_restores_as_two_calls_from_the_usage_log(
+    tmp_path: Any,
+) -> None:
+    from src.nomic_engine.players.llm_player import LLMPlayer
+    from src.nomic_engine.utils.token_usage_logger import TokenUsageLogger
+
+    log_path = tmp_path / "token_usage.jsonl"
+    server = Server(
+        [
+            httpx.Response(401),
+            httpx.Response(200, content=_completed()),
+        ]
+    )
+    try:
+        client, guard, _tokens = _budgeted(
+            server,
+            UsageBudget(
+                max_calls_per_game=4,
+                max_total_tokens_per_game=1000,
+            ),
+        )
+        result = client.get_completion(MESSAGES)
+        assert result.text == "hi"
+        assert len(result.prior_attempts) == 1
+        assert guard.calls == 2
+
+        player = LLMPlayer.__new__(LLMPlayer)
+        player.token_usage_logger = TokenUsageLogger(log_path)
+        player.model_config = MODEL
+        player._current_move_number = 2
+        player.player_name = "Ada"
+        player._log_usage(result, "propose")
+
+        assert guard.calls == 2
+        restored = UsageBudgetGuard(
+            UsageBudget(max_calls_per_game=2),
+            log_path=log_path,
+        )
+        assert restored.calls == 2
+        assert restored.zero_token_calls == 1
+        assert restored.known_total_tokens == 18
+        with pytest.raises(UsageBudgetExceeded):
+            restored.before_call()
+        rows = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        assert [row["input_tokens"] for row in rows] == [0, 11]
+        assert [row["output_tokens"] for row in rows] == [0, 7]
+        assert rows[0]["usage_available"] is True
+        assert rows[0]["player_name"] == "Ada"
+        assert rows[0]["call_type"] == "propose"
+        assert rows[0]["move_number"] == 2
+    finally:
+        api_clients.clear_chatgpt_plan_token_provider()

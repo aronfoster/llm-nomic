@@ -14,8 +14,8 @@ from ..judge_contracts import (
 from ..llm import (
     ApiClientProtocol,
     PromptBuilder,
-    build_token_usage_record,
     create_api_client,
+    log_token_usage,
 )
 from ..llm import prompts as llm_prompts
 from ..llm.api_clients import BudgetedApiClient
@@ -184,14 +184,14 @@ class LLMJudge(BaseJudge):
         if self.token_usage_logger is None:
             return
         try:
-            record = build_token_usage_record(
-                result=result,
-                model_config=self.model_config,
-                call_type=call_type,
-                move_number=self._current_move_number,
-                player_name="Judge",
+            log_token_usage(
+                self.token_usage_logger,
+                result,
+                self.model_config,
+                call_type,
+                self._current_move_number,
+                "Judge",
             )
-            self.token_usage_logger.log(record)
         except Exception as exc:
             logger.warning(
                 "Judge: failed to build/log token usage record: %s", exc

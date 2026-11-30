@@ -28,6 +28,7 @@ from ..usage_budget import (
     UsageBudgetGuard,
     is_truncated_finish_reason,
 )
+from ..utils.token_usage_logger import TokenUsageLogger
 
 logger = logging.getLogger(__name__)
 
@@ -913,6 +914,32 @@ def build_token_usage_record(
         ratelimit_remaining_requests=meta["ratelimit_remaining_requests"],
         ratelimit_remaining_tokens=meta["ratelimit_remaining_tokens"],
     )
+
+
+def log_token_usage(
+    usage_logger: TokenUsageLogger,
+    result: CompletionResult,
+    model_config: ModelDefinition,
+    call_type: str,
+    move_number: int,
+    player_name: str,
+) -> None:
+    """Append a completion and any attempts the client already counted.
+
+    ``prior_attempts`` holds calls such as a ChatGPT-plan 401 that the
+    guard has counted and that this logger still needs to persist. Writing
+    the row does not call the guard again.
+    """
+    for attempt in (*result.prior_attempts, result):
+        usage_logger.log(
+            build_token_usage_record(
+                result=attempt,
+                model_config=model_config,
+                call_type=call_type,
+                move_number=move_number,
+                player_name=player_name,
+            )
+        )
 
 
 def _metadata_for_result(
