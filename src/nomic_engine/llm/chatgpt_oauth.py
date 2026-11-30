@@ -886,12 +886,6 @@ def sign_in(
                     "for it."
                 )
             scopes = _scopes(token_data, [])
-            if PLAN_USAGE_SCOPE not in scopes:
-                raise ChatGptAuthError(
-                    "ChatGPT plan usage was not granted "
-                    f"({PLAN_USAGE_SCOPE} missing). Enable it and sign in "
-                    "again."
-                )
             now = _utc_now()
             expires_in, expires_at = _expiry(token_data, now)
             email = claims.get("email")
@@ -911,24 +905,71 @@ def sign_in(
                 saved_at=_iso(now),
                 earliest_refresh_at=_earliest(token_data),
             )
-            store.save(credential)
-            return credential
+            if PLAN_USAGE_SCOPE not in scopes:
+                if previous is not None:
+                    # A returning user declined plan usage. Replace the
+                    # old token set with this plan-disabled grant, so the
+                    # token provider (which checks the scope on every
+                    # load) stops handing out the previous token.
+                    with store.refresh_lock():
+                        store.save(credential)
+                raise ChatGptAuthError(
+                    "ChatGPT plan usage was not granted "
+                    f"({PLAN_USAGE_SCOPE} missing). Enable it and sign in "
+                    "again."
+                )
+            return _commit_sign_in(store, credential, previous, notify)
         except ChatGptAuthError:
             # A first registration that dies after the callback still
             # has an issued client ID. Save it so the retry does not
             # call dynamic_agent_client again. An existing session
-            # (previous is not None) is left untouched.
+            # (previous is not None) is left untouched, and so is one
+            # another process saved while this sign-in was running.
             if previous is None:
-                _remember_issued_client(
-                    store,
-                    client_id=result.client_id,
-                    host_id=host_id,
-                    issuer=endpoints.issuer,
-                )
+                with store.refresh_lock():
+                    if store.load() is None:
+                        _remember_issued_client(
+                            store,
+                            client_id=result.client_id,
+                            host_id=host_id,
+                            issuer=endpoints.issuer,
+                        )
             raise
     finally:
         if owns_http:
             client.close()
+
+
+def _commit_sign_in(
+    store: CredentialStore,
+    credential: ChatGptCredential,
+    previous: ChatGptCredential | None,
+    notify: Callable[[str], None],
+) -> ChatGptCredential:
+    """Save a successful sign-in under the cross-process lock.
+
+    A first sign-in re-reads the store first. If another first sign-in
+    already saved a usable session, that one is kept and returned:
+    overwriting it would orphan its issued client registration and lose
+    its tokens. Only one of two concurrent registrations can be kept;
+    the first to commit wins.
+    """
+    with store.refresh_lock():
+        if previous is None:
+            current = store.load()
+            if (
+                current is not None
+                and current.access_token
+                and current.subject
+                and current.client_id != credential.client_id
+            ):
+                notify(
+                    "Another sign-in on this computer finished first; "
+                    "keeping that one."
+                )
+                return current
+        store.save(credential)
+    return credential
 
 
 def refresh_credential(

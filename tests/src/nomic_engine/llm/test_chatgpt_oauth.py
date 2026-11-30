@@ -867,3 +867,91 @@ def test_sign_in_binds_callback_state_before_the_browser(
     assert seen["closed"] == "yes"
     parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(seen["url"]).query)
     assert parsed["state"] == [seen["state"]]
+
+
+def test_reauth_that_declines_plan_usage_disables_the_saved_session(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """A returning user who drops plan usage must stop old-token use."""
+    first = _sign_in(store, fake)
+    with pytest.raises(oauth.ChatGptAuthError, match="plan usage"):
+        _sign_in(store, fake, scope_override="openid email profile")
+    saved = store.load()
+    assert saved is not None and not saved.has_plan_usage()
+    assert saved.access_token != first.access_token
+    assert saved.client_id == first.client_id
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.ReauthRequired, match="sign in again"),
+    ):
+        oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        ).access_token()
+
+
+def _other_session(store: oauth.CredentialStore) -> oauth.ChatGptCredential:
+    """A usable session saved by a concurrent first sign-in."""
+    other = oauth.ChatGptCredential(
+        client_id="other-issued-client",
+        ext_agent_host_id=store.host_id(),
+        issuer="https://auth.example",
+        subject="other-sub",
+        email=None,
+        id_token="other-id",
+        access_token="other-access",
+        refresh_token="other-refresh",
+        token_type="Bearer",
+        expires_in=3600,
+        expires_at=time.time() + 3600,
+        scopes=[oauth.PLAN_USAGE_SCOPE],
+        saved_at="2026-11-30T00:00:00Z",
+    )
+    store.save(other)
+    return other
+
+
+def _sign_in_racing(
+    store: oauth.CredentialStore,
+    fake: FakeAuthServer,
+    messages: list[str],
+) -> oauth.ChatGptCredential:
+    """First sign-in during which another process commits a session."""
+
+    def _open(url: str) -> None:
+        _other_session(store)
+        fake.authorize(url)
+
+    with fake.client() as http:
+        return oauth.sign_in(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            open_browser=_open,
+            port=0,
+            timeout_seconds=10,
+            notify=messages.append,
+            listener_factory=fake.listener_factory,
+        )
+
+
+def test_concurrent_first_sign_in_keeps_the_session_saved_first(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    messages: list[str] = []
+    result = _sign_in_racing(store, fake, messages)
+    assert result.client_id == "other-issued-client"
+    saved = store.load()
+    assert saved is not None and saved.access_token == "other-access"
+    assert any("finished first" in m for m in messages)
+
+
+def test_failed_first_sign_in_does_not_overwrite_a_concurrent_session(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    fake.jwks_status = 503
+    with pytest.raises(oauth.TransientAuthError, match="JWKS"):
+        _sign_in_racing(store, fake, [])
+    saved = store.load()
+    assert saved is not None
+    assert saved.client_id == "other-issued-client"
+    assert saved.access_token == "other-access"
