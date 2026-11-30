@@ -26,18 +26,25 @@ python -m src.nomic_engine.live_run openai-chatgpt-plan login
   **ChatGPT plan usage**.
 - The browser returns to `http://127.0.0.1:1455/auth/callback` on the VM,
   a listener started by the command that only accepts loopback
-  connections. If port 1455 is busy, a free port is used. To pick one
-  yourself, pass `--port N`.
+  connections. Without `--port`, if port 1455 is busy a free port is
+  used instead. Passing `--port N` makes the port strict: if N is busy,
+  `login` refuses at once instead of falling back.
 - If the VM has no display (headless), forward the callback port and
-  open the printed URL in a browser that can reach it:
+  **always pass the same port to `login`**, so it cannot fall back to a
+  port the tunnel does not forward:
 
   ```sh
   ssh -L 1455:127.0.0.1:1455 the-vm
   # on the VM:
-  python -m src.nomic_engine.live_run openai-chatgpt-plan login
+  python -m src.nomic_engine.live_run openai-chatgpt-plan login --port 1455
   # open the printed URL in a browser on the machine that holds the
   # forwarded port
   ```
+
+  If `login` reports the port is busy, pick another port N and use it on
+  both ends (`ssh -L N:127.0.0.1:N` and `--port N`). Before opening the
+  printed URL, check that its `redirect_uri` is
+  `http://127.0.0.1:N/auth/callback` with the forwarded N.
 
 - The first sign-in registers a per-user client. Its issued `client_id`
   is saved and reused, so later logins skip the consent screen.
@@ -103,8 +110,10 @@ plays two LLM players (Ada and Grace) and an LLM judge, all on model
   `subscription_sharing_usage_limit_exceeded`), the call counts as a
   quota error. Check ChatGPT Settings → Usage.
 
-The game directory is `games/live-<timestamp>/`. Per-call usage is in
-`token_usage.jsonl`, and a usage summary prints at the end.
+The game directory is a new `games/live-<timestamp>/` (`-2`, `-3`, ...
+is appended if two runs start in the same second; an existing directory
+is never reused). Per-call usage is in `token_usage.jsonl`, the engine
+log is in `game_log.jsonl`, and a usage summary prints at the end.
 
 ## 4. Using the sign-in on another machine
 

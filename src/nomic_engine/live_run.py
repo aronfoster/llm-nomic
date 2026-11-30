@@ -17,6 +17,9 @@ at the next call while a token cap is set. See docs/LIVE_RUN.md.
 from __future__ import annotations
 
 import argparse
+import errno
+import logging
+import socket
 import sys
 import time
 from collections.abc import Sequence
@@ -84,7 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--port", type=int, default=oauth.DEFAULT_CALLBACK_PORT
+        "--port",
+        type=int,
+        default=None,
+        help=(
+            f"Callback port for login (default {oauth.DEFAULT_CALLBACK_PORT}"
+            ", with a free port used if it is busy). Passing --port makes "
+            "the port strict: login refuses at once if it is busy, so an "
+            "SSH forward of that port cannot silently miss the callback."
+        ),
     )
     parser.add_argument("--games-dir", default="games")
     parser.add_argument("--turns", type=int, default=2)
@@ -161,17 +172,44 @@ def describe(plan: LiveRunPlan, cred: oauth.ChatGptCredential | None) -> str:
         f"  per-call limit : {plan.call_timeout_seconds:.0f}s",
         f"  credentials    : {plan.config_dir / oauth.CREDENTIAL_FILENAME}",
         f"  signed in      : {who}",
-        f"  game directory : {plan.games_dir}/live-<timestamp>",
+        f"  game directory : {plan.games_dir}/live-<timestamp>[-N] "
+        "(a new directory; an existing one is never reused)",
         "  billing        : your ChatGPT plan's usage limits; no API "
         "key, no pay-as-you-go charge",
     ]
     return "\n".join(lines)
 
 
+MAX_DIR_ATTEMPTS = 100
+
+
+def reserve_game_dir(games_dir: Path, stamp: str) -> Path:
+    """Create a new, empty ``live-<stamp>`` directory and return it.
+
+    ``mkdir`` without ``exist_ok`` is atomic, so two runs that start in
+    the same second cannot share a directory: the second gets
+    ``live-<stamp>-2``. ``create_game_files`` would otherwise rewrite the
+    first run's config, state and rules in place.
+    """
+    games_dir.mkdir(parents=True, exist_ok=True)
+    for attempt in range(1, MAX_DIR_ATTEMPTS + 1):
+        suffix = "" if attempt == 1 else f"-{attempt}"
+        candidate = games_dir / f"live-{stamp}{suffix}"
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            continue
+        return candidate
+    raise RuntimeError(
+        f"Could not reserve a new live game directory under {games_dir} "
+        f"after {MAX_DIR_ATTEMPTS} attempts"
+    )
+
+
 def create_live_game(plan: LiveRunPlan) -> Path:
-    """Create a bounded two-player game directory under games/."""
+    """Create a bounded two-player game in a new directory under games/."""
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    game_dir = plan.games_dir / f"live-{stamp}"
+    game_dir = reserve_game_dir(plan.games_dir, stamp)
     create_game_files(
         game_dir=game_dir,
         players=[
@@ -201,8 +239,29 @@ def create_live_game(plan: LiveRunPlan) -> Path:
     return game_dir
 
 
+def port_is_free(port: int) -> bool:
+    """True if 127.0.0.1:``port`` can be bound right now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as exc:
+            if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+                return False
+            raise
+    return True
+
+
 def _login(args: argparse.Namespace, store: oauth.CredentialStore) -> int:
-    cred = oauth.sign_in(store, port=args.port)
+    if args.port is not None and not port_is_free(args.port):
+        print(
+            f"refused: port {args.port} on 127.0.0.1 is busy. Pick another "
+            f"port N and use it on both ends: --port N here and "
+            f"ssh -L N:127.0.0.1:N for a forwarded login.",
+            file=sys.stderr,
+        )
+        return EXIT_REFUSED
+    port = oauth.DEFAULT_CALLBACK_PORT if args.port is None else args.port
+    cred = oauth.sign_in(store, port=port)
     print(
         f"Signed in as {cred.email or cred.subject}; plan usage granted. "
         f"Credentials saved to {store.credential_path} (mode 0600)."
@@ -251,7 +310,14 @@ def _models(store: oauth.CredentialStore) -> int:
             f"Model list failed: HTTP {response.status_code}", file=sys.stderr
         )
         return 1
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        print("Model list failed: the reply was not JSON", file=sys.stderr)
+        return 1
+    if not isinstance(data, dict):
+        print("Model list failed: unexpected reply shape", file=sys.stderr)
+        return 1
     entries = data.get("models") or data.get("data") or []
     for entry in entries:
         if not isinstance(entry, dict):
@@ -294,9 +360,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     except oauth.ChatGptAuthError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    from .main import run_game
+    except httpx.HTTPError as exc:
+        # Network failures from login, logout or models: one line, no
+        # traceback. Exception text from httpx carries no token.
+        print(
+            f"failed: network error ({type(exc).__name__}): {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    from .main import run_game, setup_logging
 
     game_dir = create_live_game(plan)
+    # Same as the normal entry point: game_log.jsonl in the game dir.
+    root = logging.getLogger()
+    handlers_before = list(root.handlers)
+    level_before = root.level
+    setup_logging(str(game_dir))
     print(f"\nStarting live game in {game_dir}")
     register_chatgpt_plan_token_provider(oauth.ChatGptTokenProvider(store))
     try:
@@ -308,6 +387,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return code
     finally:
         clear_chatgpt_plan_token_provider()
+        for handler in list(root.handlers):
+            if handler not in handlers_before:
+                root.removeHandler(handler)
+                handler.close()
+        root.setLevel(level_before)
     return 0
 
 

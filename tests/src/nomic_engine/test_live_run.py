@@ -83,6 +83,12 @@ def responses(monkeypatch: pytest.MonkeyPatch) -> FakeResponses:
         return _REAL_CLIENT(transport=transport)
 
     monkeypatch.setattr(httpx, "Client", client)
+    # The plan client caches one process-wide httpx.Client. Drop it so
+    # this test's fake transport is used, not a previous test's.
+    from src.nomic_engine.llm import chatgpt_plan_client
+
+    if hasattr(chatgpt_plan_client, "_SHARED_HTTP"):
+        monkeypatch.setattr(chatgpt_plan_client, "_SHARED_HTTP", None)
     return fake
 
 
@@ -161,6 +167,9 @@ def test_bounded_game_runs_on_the_plan_client(
     assert first["input_tokens"] == 100 and first["usage_available"]
     # The registration is removed after the run.
     assert api_clients._CHATGPT_PLAN_TOKENS is None
+    # Logging is set up like the normal entry point.
+    game_log = (games[0] / "game_log.jsonl").read_text(encoding="utf-8")
+    assert game_log.strip()
 
 
 def test_call_cap_stops_the_game(
@@ -179,3 +188,76 @@ def test_missing_usage_stops_a_token_capped_run(
     _signed_in(tmp_path / "cfg")
     assert live_run.main(_args(tmp_path, "--max-calls", "200")) != 0
     assert len(responses.bodies) == 1
+
+
+def test_same_second_runs_get_separate_directories(tmp_path: Path) -> None:
+    games = tmp_path / "games"
+    first = live_run.reserve_game_dir(games, "20261130-140000")
+    second = live_run.reserve_game_dir(games, "20261130-140000")
+    assert first.name == "live-20261130-140000"
+    assert second.name == "live-20261130-140000-2"
+    assert first != second and first.is_dir() and second.is_dir()
+
+
+def test_live_run_only_models_are_hidden_from_the_picker(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from src.nomic_engine import game_creator
+    from src.nomic_engine.utils.loaders import load_model_library
+
+    library = load_model_library()
+    assert any(m.id == live_run.MODEL_ID for m in library.models)
+    shown = game_creator.pickable_models(library)
+    assert live_run.MODEL_ID not in {m.id for m in shown}
+    answers = iter([live_run.MODEL_ID, "1"])
+    monkeypatch.setattr("builtins.input", lambda _p: next(answers))
+    chosen = game_creator.choose_llm_model(library)
+    assert chosen == shown[0].id
+    assert f"{live_run.MODEL_ID} (" not in capsys.readouterr().out
+
+
+def test_explicit_busy_port_refuses_login(tmp_path: Path, capsys: Any) -> None:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        port = held.getsockname()[1]
+        assert not live_run.port_is_free(port)
+        code = live_run.main(_args(tmp_path, "login", "--port", str(port)))
+    assert code == live_run.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert f"port {port}" in err and "ssh -L" in err
+    assert not (tmp_path / "cfg").exists()
+
+
+def test_models_non_json_reply_is_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _signed_in(tmp_path / "cfg")
+
+    def reply(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>oops</html>")
+
+    def client(*_a: Any, **_k: Any) -> httpx.Client:
+        return _REAL_CLIENT(transport=httpx.MockTransport(reply))
+
+    monkeypatch.setattr(httpx, "Client", client)
+    assert live_run.main(_args(tmp_path, "models")) == 1
+    assert "not JSON" in capsys.readouterr().err
+
+
+def test_network_error_is_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _signed_in(tmp_path / "cfg")
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("unreachable", request=request)
+
+    def client(*_a: Any, **_k: Any) -> httpx.Client:
+        return _REAL_CLIENT(transport=httpx.MockTransport(reply))
+
+    monkeypatch.setattr(httpx, "Client", client)
+    assert live_run.main(_args(tmp_path, "models")) == 1
+    assert "network error (ConnectError)" in capsys.readouterr().err
