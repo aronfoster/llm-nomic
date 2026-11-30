@@ -955,3 +955,151 @@ def test_failed_first_sign_in_does_not_overwrite_a_concurrent_session(
     assert saved is not None
     assert saved.client_id == "other-issued-client"
     assert saved.access_token == "other-access"
+
+
+def test_reauth_required_is_terminal_and_transient_is_not() -> None:
+    """PR 2 stops the retry loop only when ``exc.terminal is True``.
+
+    ``classify_provider_error`` there returns ``terminal`` for that
+    flag, and ``llm_retry_loop`` does not spend the remaining
+    ``max_retries`` on it. A revoked sign-in raises ``ReauthRequired``.
+    A network or 5xx failure stays retryable.
+    """
+    revoked = oauth.ReauthRequired("run the login command again")
+    transient = oauth.TransientAuthError("token endpoint unreachable")
+    assert type(revoked).terminal is True
+    assert getattr(revoked, "terminal", False) is True
+    assert type(transient).terminal is False
+    assert getattr(transient, "terminal", False) is False
+    plain = oauth.ChatGptAuthError("sign-in was not completed")
+    assert getattr(plain, "terminal", False) is False
+
+
+class _TracingLock(oauth.CredentialStore):
+    """Writes ``reached`` when the refresh lock is entered, then locks."""
+
+    def __init__(self, directory: Path, reached: Path) -> None:
+        super().__init__(directory)
+        self._reached = reached
+
+    @contextlib.contextmanager
+    def refresh_lock(self) -> Iterator[None]:
+        self._reached.write_text("lock\n")
+        with super().refresh_lock():
+            yield
+
+
+def _hold_refresh_lock(directory: str, holding: str, release: str) -> None:
+    """Hold the credential lock until ``release`` exists."""
+    store = oauth.CredentialStore(directory)
+    with store.refresh_lock():
+        Path(holding).write_text("held\n")
+        deadline = time.monotonic() + 15
+        while not Path(release).exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError("lock holder was not released")
+            time.sleep(0.01)
+
+
+def _sign_in_blocked_on_commit(directory: str, reached: str, out: str) -> None:
+    """First sign-in. The commit must take the refresh lock."""
+    store = _TracingLock(Path(directory), Path(reached))
+    fake = FakeAuthServer()
+    messages: list[str] = []
+
+    def _open(url: str) -> None:
+        fake.authorize(url)
+
+    try:
+        with fake.client() as http:
+            cred = oauth.sign_in(
+                store,
+                endpoints=fake.endpoints,
+                http=http,
+                open_browser=_open,
+                port=0,
+                timeout_seconds=10,
+                notify=messages.append,
+                listener_factory=fake.listener_factory,
+            )
+    except oauth.ChatGptAuthError as exc:
+        Path(out).write_text("error\n" + str(exc))
+        return
+    Path(out).write_text("ok\n" + cred.client_id + "\n" + "\n".join(messages))
+
+
+def _wait_for(path: Path) -> None:
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"timed out waiting for {path.name}")
+        time.sleep(0.01)
+
+
+def test_first_sign_in_commit_waits_and_keeps_the_other_registration(
+    tmp_path: Path,
+) -> None:
+    """The commit re-reads under the lock before it writes.
+
+    The sign-in observes an empty store, then blocks on the refresh
+    lock. A registration stored before the lock is released is kept,
+    including its access token, instead of being overwritten.
+    """
+    directory = tmp_path / "cfg"
+    store = oauth.CredentialStore(directory)
+    host_id = store.host_id()
+    holding = tmp_path / "holding"
+    release = tmp_path / "release"
+    reached = tmp_path / "reached"
+    out = tmp_path / "out"
+    ctx = multiprocessing.get_context("fork")
+    holder = ctx.Process(
+        target=_hold_refresh_lock,
+        args=(str(directory), str(holding), str(release)),
+    )
+    racing = ctx.Process(
+        target=_sign_in_blocked_on_commit,
+        args=(str(directory), str(reached), str(out)),
+    )
+    planted = oauth.ChatGptCredential(
+        client_id="oaiapp_planted",
+        ext_agent_host_id=host_id,
+        issuer="https://auth.fake.invalid",
+        subject="planted-user",
+        email=None,
+        id_token="planted-id-token",
+        access_token="planted-access",
+        refresh_token="planted-refresh",
+        token_type="Bearer",
+        expires_in=3600,
+        expires_at=time.time() + 3600,
+        scopes=[oauth.PLAN_USAGE_SCOPE],
+        saved_at="2026-01-01T00:00:00Z",
+    )
+    try:
+        holder.start()
+        _wait_for(holding)
+        racing.start()
+        _wait_for(reached)
+        assert racing.is_alive()
+        assert not store.credential_path.exists()
+        store.save(planted)
+        release.write_text("go\n")
+        racing.join(10)
+        holder.join(10)
+        assert racing.exitcode == 0
+        assert holder.exitcode == 0
+        text = out.read_text(encoding="utf-8")
+        assert text.startswith("ok\noaiapp_planted\n")
+        assert "finished first" in text
+        saved = store.load()
+        assert saved is not None
+        assert saved.client_id == planted.client_id
+        assert saved.access_token == planted.access_token
+        assert saved.subject == planted.subject
+    finally:
+        release.write_text("go\n")
+        for proc in (racing, holder):
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(2)

@@ -96,11 +96,26 @@ class ChatGptAuthError(RuntimeError):
 
 
 class ReauthRequired(ChatGptAuthError):
-    """The saved session cannot be renewed; run the login command again."""
+    """The saved session cannot be renewed; run the login command again.
+
+    ``terminal`` tells the plan client's classifier (PR 2) to stop the
+    retry loop. A revoked sign-in, a refresh the provider will never
+    accept, and a grant without plan usage all raise this. Sending the
+    same request again only spends ``max_retries`` calls.
+    """
+
+    terminal = True
 
 
 class TransientAuthError(ChatGptAuthError):
-    """A network failure or 5xx; the saved tokens are kept for a retry."""
+    """A network failure or 5xx; the saved tokens are kept for a retry.
+
+    ``terminal`` is false so that classifier keeps retrying. It is set
+    explicitly so a flag on the base class cannot make a network error
+    non-retryable.
+    """
+
+    terminal = False
 
 
 @dataclasses.dataclass(frozen=True)
