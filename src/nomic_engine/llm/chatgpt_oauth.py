@@ -238,6 +238,15 @@ class CredentialStore:
         # and an unsecured one is refused before any secret is written.
         with contextlib.suppress(OSError):
             os.chmod(self.directory, 0o700)
+        self._verify_dir()
+
+    def _verify_dir(self) -> None:
+        """Refuse the directory unless this user owns it at mode 0700.
+
+        Reads call this too: a foreign-owned or group/other-writable
+        directory lets another user remove or swap a 0600 file, so the
+        file's own mode is not enough to trust what is read from it.
+        """
         try:
             info = self.directory.stat()
         except OSError as exc:
@@ -269,6 +278,9 @@ class CredentialStore:
             raise
 
     def _read_private(self, path: Path) -> str | None:
+        if not self.directory.exists():
+            return None
+        self._verify_dir()
         try:
             mode = path.stat().st_mode
         except FileNotFoundError:
@@ -1078,18 +1090,32 @@ class ChatGptTokenProvider:
         self._credential: Optional[ChatGptCredential] = None
 
     def _current(self) -> ChatGptCredential:
-        if self._credential is None:
-            loaded = self._store.load()
-            if loaded is None or not loaded.access_token:
-                raise ReauthRequired(
-                    "No usable ChatGPT sign-in. Run the login command first."
-                )
-            if not loaded.has_plan_usage():
-                raise ReauthRequired(
-                    f"Saved sign-in lacks {PLAN_USAGE_SCOPE}; sign in again."
-                )
-            self._credential = loaded
+        """Load the saved sign-in on every call.
+
+        The store is the source of truth. A ``sign_out`` in this process
+        or another one clears the saved tokens, and an in-memory copy
+        would keep handing out the old access token until it expired.
+        Reading a small 0600 file per request is cheap next to the
+        request itself.
+        """
+        loaded = self._store.load()
+        if loaded is None or not loaded.access_token:
+            self._credential = None
+            raise ReauthRequired(
+                "No usable ChatGPT sign-in. Run the login command first."
+            )
+        self._credential = self._require_plan_usage(loaded)
         return self._credential
+
+    @staticmethod
+    def _require_plan_usage(
+        credential: ChatGptCredential,
+    ) -> ChatGptCredential:
+        if not credential.has_plan_usage():
+            raise ReauthRequired(
+                f"Saved sign-in lacks {PLAN_USAGE_SCOPE}; sign in again."
+            )
+        return credential
 
     def access_token(self) -> str:
         with self._lock:
@@ -1113,7 +1139,16 @@ class ChatGptTokenProvider:
             return credential.access_token
 
     def _refresh(self, stale: str | None) -> ChatGptCredential:
-        self._credential = refresh_credential(
+        """Refresh, then re-check plan usage on the refreshed grant.
+
+        A refresh may return a reduced ``scope`` (for example after the
+        user turns plan usage off). That token cannot be used for
+        inference, so it is refused as needing a new sign-in instead of
+        being sent and rejected.
+        """
+        self._credential = None
+        refreshed = refresh_credential(
             self._store, stale, endpoints=self._endpoints, http=self._http
         )
+        self._credential = self._require_plan_usage(refreshed)
         return self._credential

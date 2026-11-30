@@ -264,6 +264,70 @@ def _unused(request: httpx.Request) -> httpx.Response:
     raise AssertionError("no request expected")
 
 
+def test_token_provider_stops_after_sign_out(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """A provider that already handed out a token must see a sign-out."""
+    cred = _sign_in(store, fake)
+    with fake.client() as http:
+        provider = oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        )
+        assert provider.access_token() == cred.access_token
+        # Another process (or this one) signs out and clears the store.
+        assert oauth.sign_out(store, endpoints=fake.endpoints, http=http)
+        requests_before = len(fake.token_requests)
+        with pytest.raises(oauth.ReauthRequired, match="login"):
+            provider.access_token()
+        with pytest.raises(oauth.ReauthRequired):
+            provider.force_refresh(cred.access_token or "")
+    assert len(fake.token_requests) == requests_before
+
+
+def test_refresh_that_drops_plan_scope_requires_reauth(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """A refreshed grant without plan usage is refused, not used."""
+    fake.expires_in = 60  # inside the refresh margin
+    _sign_in(store, fake)
+    fake.granted_scope = "openid email profile offline_access"
+    with fake.client() as http:
+        provider = oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        )
+        with pytest.raises(oauth.ReauthRequired, match="sign in again"):
+            provider.access_token()
+        with pytest.raises(oauth.ReauthRequired, match="sign in again"):
+            provider.force_refresh("rejected")
+    saved = store.load()
+    assert saved is not None and not saved.has_plan_usage()
+
+
+def test_reads_refuse_a_directory_that_is_no_longer_private(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """Read paths check the directory too, not only the file mode."""
+    _sign_in(store, fake)
+    os.chmod(store.directory, 0o770)
+    with pytest.raises(oauth.ChatGptAuthError, match="not private"):
+        store.load()
+    with pytest.raises(oauth.ChatGptAuthError, match="not private"):
+        store.host_id()
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.ChatGptAuthError, match="not private"),
+    ):
+        oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        ).access_token()
+
+
+def test_missing_directory_reads_as_signed_out(tmp_path: Path) -> None:
+    store = oauth.CredentialStore(tmp_path / "absent")
+    assert store.load() is None
+    assert not store.directory.exists()
+
+
 def test_sign_out_revokes_and_keeps_registration(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
