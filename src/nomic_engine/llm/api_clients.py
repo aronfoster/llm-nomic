@@ -139,10 +139,12 @@ def _openai_output_limit_kwargs(
 
 
 def classify_provider_error(exc: BaseException) -> str:
-    """Classify a provider exception as timeout, quota, or api_error.
+    """Classify a provider exception as timeout, quota, terminal, or api_error.
 
-    Quota covers HTTP 429 and rate-limit exception types. The engine
-    does not fall back to another provider.
+    Quota covers HTTP 429 and rate-limit exception types. ``terminal`` is
+    an error the provider documents as "do not repeat the same request"
+    (an exception with ``terminal = True``); the retry loop stops on it.
+    The engine does not fall back to another provider.
     """
     status = getattr(exc, "status_code", None)
     if status == 429:
@@ -155,6 +157,8 @@ def classify_provider_error(exc: BaseException) -> str:
         "subscription_sharing_usage_limit_exceeded",
     }:
         return "quota"
+    if getattr(exc, "terminal", False) is True:
+        return "terminal"
     name = type(exc).__name__.lower()
     if "timeout" in name:
         return "timeout"
@@ -180,6 +184,14 @@ def _failed_result(
         logger.error(
             "Provider quota or rate limit for %s "
             "(counted against the usage budget; no fallback provider): %s",
+            provider,
+            exc,
+        )
+    elif kind == "terminal":
+        logger.error(
+            "Provider %s refused the request in a way a retry cannot fix "
+            "(counted against the usage budget; not retried; no fallback "
+            "provider): %s",
             provider,
             exc,
         )

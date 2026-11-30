@@ -599,7 +599,9 @@ class TokenUsageRecord(BaseModel):
     error_kind: Optional[str] = Field(
         default=None,
         description=(
-            "timeout, quota, or api_error when the call failed. "
+            "timeout, quota, terminal, or api_error when the call "
+            "failed. terminal means the provider said the same request "
+            "cannot succeed, so it was not retried. "
             "Null when the provider returned a completion."
         ),
     )

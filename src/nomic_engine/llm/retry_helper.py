@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING, Callable, TypeVar
 
 from ..data_models import ChatMessage, CompletionResult
 from ..usage_budget import (
+    UsageBudgetExceeded,
     content_is_blank,
     is_truncated_finish_reason,
+    log_refused_attempts,
     observed_finish_reason,
 )
 
@@ -81,12 +83,21 @@ def llm_retry_loop(
 
     Raises:
         RuntimeError: When all retry attempts are exhausted without a
-            successful parse and validation.
+            successful parse and validation, or at once when the provider
+            reports a ``terminal`` error (the same request cannot
+            succeed, so it is not resent).
+        UsageBudgetExceeded: When the usage guard refuses a call. Any
+            attempts the client already counted (``prior_attempts``) are
+            passed to ``log_usage`` first.
     """
     for attempt in range(max_retries):
         print(f"\n{actor_label} is {action_description}...")
 
-        result = api_client.get_completion(history)
+        try:
+            result = api_client.get_completion(history)
+        except UsageBudgetExceeded as exc:
+            log_refused_attempts(exc, log_usage)
+            raise
         if log_usage is not None:
             log_usage(result)
         response_text = result.text
@@ -119,6 +130,21 @@ def llm_retry_loop(
                     actor_label,
                     attempt + 1,
                     max_retries,
+                )
+            elif kind == "terminal":
+                # The provider says the same request cannot succeed.
+                # Retrying would only spend the call budget.
+                logger.error(
+                    "%s: provider refused the request on attempt %d/%d "
+                    "and a retry cannot fix it; not retrying",
+                    actor_label,
+                    attempt + 1,
+                    max_retries,
+                )
+                raise RuntimeError(
+                    f"LLM failed to complete '{action_description}': the "
+                    "provider refused the request and a retry cannot "
+                    "fix it."
                 )
             elif kind == "timeout":
                 logger.error(
