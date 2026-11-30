@@ -435,6 +435,27 @@ def _error_from(response: httpx.Response) -> ChatGptPlanError:
     )
 
 
+def _refreshed_401_error(response: httpx.Response) -> ChatGptPlanError:
+    """Terminal error for a 401 on the refreshed token, diagnostics kept.
+
+    The provider's code (for example ``subscription_sharing_invalid_user``)
+    and request ID come from the response; ``unauthorized`` is used only
+    when the body has no code.
+    """
+    parsed = _error_from(response)
+    return ChatGptPlanError(
+        "Responses API rejected the refreshed token. Run the login command "
+        f"again. {parsed}",
+        status_code=401,
+        code=parsed.code or "unauthorized",
+        terminal=True,
+        request_id=parsed.request_id,
+        body_shape=parsed.body_shape,
+        detail=parsed.detail,
+        param=parsed.param,
+    )
+
+
 class OpenAIChatGptPlanApiClient:
     """``ApiClientProtocol`` implementation for ChatGPT plan usage.
 
@@ -518,7 +539,20 @@ class OpenAIChatGptPlanApiClient:
                 )
             yield line
 
-    def _post(self, token: str, body: dict[str, Any]) -> ResponsesResult | int:
+    def _post(
+        self,
+        token: str,
+        body: dict[str, Any],
+        *,
+        refresh_on_401: bool = True,
+    ) -> ResponsesResult | int:
+        """Send one request. ``401`` asks the caller to refresh once.
+
+        With ``refresh_on_401=False`` (the request after a refresh) a 401
+        raises a terminal error that keeps the response's code, body
+        shape, detail and request ID, such as
+        ``subscription_sharing_invalid_user``.
+        """
         timeout = self._options.per_call_timeout_seconds
         deadline = None if timeout is None else self._clock() + timeout
         with self._http.stream(
@@ -532,6 +566,8 @@ class OpenAIChatGptPlanApiClient:
             timeout=(httpx.USE_CLIENT_DEFAULT if timeout is None else timeout),
         ) as response:
             if response.status_code == 401:
+                if not refresh_on_401:
+                    raise _refreshed_401_error(response)
                 response.read()
                 return 401
             if response.status_code != 200:
@@ -553,15 +589,7 @@ class OpenAIChatGptPlanApiClient:
                 rejected = (self._rejected_401(start),)
                 self._admit_refresh_retry()
                 token = self._tokens.force_refresh(token)
-                outcome = self._post(token, body)
-                if outcome == 401:
-                    raise ChatGptPlanError(
-                        "Responses API rejected the refreshed token (401). "
-                        "Run the login command again.",
-                        status_code=401,
-                        code="unauthorized",
-                        terminal=True,
-                    )
+                outcome = self._post(token, body, refresh_on_401=False)
             assert isinstance(outcome, ResponsesResult)
             return CompletionResult(
                 text=outcome.text,

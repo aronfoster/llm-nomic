@@ -644,3 +644,38 @@ def test_cap_refusal_after_401_logs_the_rejected_attempt(
             restored.before_call()
     finally:
         api_clients.clear_chatgpt_plan_token_provider()
+
+
+def test_refreshed_401_keeps_code_and_request_id(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    err = {
+        "error": {
+            "code": "subscription_sharing_invalid_user",
+            "message": "subscriber context invalid",
+        }
+    }
+    tokens = Tokens()
+    server = Server(
+        [
+            httpx.Response(401),
+            httpx.Response(401, json=err, headers={"x-request-id": "req_9"}),
+        ]
+    )
+    with caplog.at_level("ERROR"):
+        result = _client(server, tokens).get_completion(MESSAGES)
+    assert result.text is None and result.error_kind == "terminal"
+    assert tokens.refreshes == 1 and len(server.requests) == 2
+    logged = caplog.text
+    assert "subscription_sharing_invalid_user" in logged
+    assert "request_id=req_9" in logged
+    assert "Run the login command again" in logged
+    assert "tok-" not in logged
+
+
+def test_refreshed_bare_401_is_unauthorized_and_terminal() -> None:
+    from src.nomic_engine.llm.chatgpt_plan_client import _refreshed_401_error
+
+    error = _refreshed_401_error(httpx.Response(401))
+    assert error.code == "unauthorized" and error.terminal is True
+    assert error.body_shape == "empty"
