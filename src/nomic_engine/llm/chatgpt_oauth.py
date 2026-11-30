@@ -225,9 +225,32 @@ class CredentialStore:
         return self.directory / HOST_ID_FILENAME
 
     def _ensure_dir(self) -> None:
+        """Create the directory, then refuse it unless it is private to us.
+
+        ``mkdir`` does not change the mode of a directory that already
+        exists. ``chmod`` to 0700 raises EPERM when another user owns
+        that directory; ignoring the error would let a shared 0777
+        directory receive the credential, host-id, and lock files.
+        """
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # EPERM here means we could not tighten the mode. The stat
+        # below still decides, so an already-private directory is usable
+        # and an unsecured one is refused before any secret is written.
         with contextlib.suppress(OSError):
             os.chmod(self.directory, 0o700)
+        try:
+            info = self.directory.stat()
+        except OSError as exc:
+            raise ChatGptAuthError(
+                f"Credential directory {self.directory} could not be "
+                f"checked: {type(exc).__name__}"
+            ) from None
+        mode = info.st_mode & 0o777
+        if info.st_uid != os.getuid() or mode & 0o077:
+            raise ChatGptAuthError(
+                f"Credential directory {self.directory} is not private "
+                f"to this user (owner uid {info.st_uid}, mode {oct(mode)})."
+            )
 
     def _write_private(self, path: Path, text: str) -> None:
         """Atomic write with mode 0600 from the moment the file exists."""

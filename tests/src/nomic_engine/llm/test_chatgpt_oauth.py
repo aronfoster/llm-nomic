@@ -293,6 +293,71 @@ def test_world_readable_file_is_refused(store: oauth.CredentialStore) -> None:
         store.host_id()
 
 
+def _stat_with(info: os.stat_result, *, uid: int, perm: int) -> os.stat_result:
+    """Copy a stat result with a new owner and permission bits.
+
+    ``os.stat_result`` stores the POSIX fields in a fixed order. Only
+    ``st_mode`` (0) and ``st_uid`` (4) change; the file-type bits stay.
+    """
+    values = list(info)
+    values[0] = (int(values[0]) & ~0o777) | perm
+    values[4] = uid
+    return os.stat_result(tuple(values))
+
+
+def test_credential_dir_that_cannot_be_secured_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """chmod EPERM on a shared directory must not be followed by a write."""
+    other_uid = os.getuid() + 1
+    cases = (
+        ("other-owner", other_uid, 0o777),
+        ("group-writable", os.getuid(), 0o775),
+    )
+    for name, uid, perm in cases:
+        directory = tmp_path / name
+        directory.mkdir()
+        store = oauth.CredentialStore(directory)
+        real_chmod = os.chmod
+        real_stat = os.stat
+        target = os.fspath(directory)
+
+        def refusing_chmod(
+            path: str | os.PathLike[str],
+            mode: int,
+            *,
+            dir_fd: int | None = None,
+            follow_symlinks: bool = True,
+            _target: str = target,
+            _chmod: Callable[..., None] = real_chmod,
+        ) -> None:
+            if os.fspath(path) == _target:
+                raise PermissionError(1, "Operation not permitted")
+            _chmod(path, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        def foreign_stat(
+            path: str | os.PathLike[str],
+            *,
+            dir_fd: int | None = None,
+            follow_symlinks: bool = True,
+            _target: str = target,
+            _uid: int = uid,
+            _perm: int = perm,
+            _stat: Callable[..., os.stat_result] = real_stat,
+        ) -> os.stat_result:
+            info = _stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+            if os.fspath(path) == _target:
+                return _stat_with(info, uid=_uid, perm=_perm)
+            return info
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "chmod", refusing_chmod)
+            patch.setattr(os, "stat", foreign_stat)
+            with pytest.raises(oauth.ChatGptAuthError, match="not private"):
+                store.host_id()
+        assert list(directory.iterdir()) == []
+
+
 def test_store_inside_repo_is_refused() -> None:
     root = Path(oauth.__file__).resolve().parents[3]
     if not (root / ".git").exists():
