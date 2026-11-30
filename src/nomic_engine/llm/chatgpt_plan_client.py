@@ -21,6 +21,12 @@ rules (https://developers.openai.com/siwc/token-sharing-open-source):
   With a usage guard attached, that retry is its own budgeted call.
   The rejected attempt is returned on the completion as zero tokens so
   the usage log can persist it. Logging that row does not count it again.
+  If the cap refuses the retry, the row rides on ``UsageBudgetExceeded``
+  instead.
+* Errors keep the HTTP status, body shape, code, param, a short detail
+  and the request ID. Codes the provider documents as "do not repeat
+  the same request" (and a coded-less 400/403 from admission) are
+  ``terminal``: the retry loop stops instead of resending.
 * With no per-call timeout the shared HTTP client waits indefinitely.
   A configured timeout is a wall-clock cap on the stream.
 
@@ -101,15 +107,62 @@ class AccessTokenProvider(Protocol):
     def force_refresh(self, rejected_token: str) -> str: ...
 
 
+# Documented as "do not repeat the same request". Resending the same
+# body cannot succeed and only spends the call budget, so the retry loop
+# stops on these instead of trying again
+# (https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).
+TERMINAL_ERROR_CODES = frozenset(
+    {
+        "subscription_sharing_user_not_eligible",
+        "subscription_sharing_unsupported_capability",
+        "subscription_sharing_route_not_supported",
+        "subscription_sharing_invalid_user",
+        "chatpass_v2_scope_not_authorized",
+        "chatpass_v2_invalid_authorization_context",
+        # Our own code for a 401 on the refreshed token: sign in again.
+        "unauthorized",
+    }
+)
+
+# Direct admission can refuse with a bare ``{"detail": "..."}`` body. A
+# 403 there is a policy or region check and a 400 is an invalid body;
+# neither changes on an identical retry. 503 stays retryable.
+TERMINAL_STATUSES_WITHOUT_CODE = frozenset({400, 403})
+
+# Diagnostic text kept from an error body. Enough to tell permission,
+# region and routing failures apart without logging a whole page.
+_MAX_DETAIL_CHARS = 300
+
+
 class ChatGptPlanError(RuntimeError):
-    """A Responses call failed. ``code`` is the documented error code."""
+    """A Responses call failed. ``code`` is the documented error code.
+
+    ``terminal`` means the documented recovery is "do not retry the same
+    request"; ``classify_provider_error`` reports it as ``terminal`` and
+    the retry loop stops. ``request_id``, ``body_shape`` and ``detail``
+    are kept for diagnosis.
+    """
 
     def __init__(
-        self, message: str, *, status_code: int | None, code: str | None
+        self,
+        message: str,
+        *,
+        status_code: int | None,
+        code: str | None,
+        terminal: bool = False,
+        request_id: str | None = None,
+        body_shape: str | None = None,
+        detail: str | None = None,
+        param: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.terminal = terminal
+        self.request_id = request_id
+        self.body_shape = body_shape
+        self.detail = detail
+        self.param = param
 
 
 class PerCallTimeout(ChatGptPlanError):
@@ -308,20 +361,77 @@ def parse_stream(lines: Iterator[str]) -> ResponsesResult:
     return result
 
 
+def _short(text: str) -> str:
+    text = " ".join(text.split())
+    if len(text) > _MAX_DETAIL_CHARS:
+        return text[: _MAX_DETAIL_CHARS - 3] + "..."
+    return text
+
+
 def _error_from(response: httpx.Response) -> ChatGptPlanError:
+    """Build the error for a non-200, non-401 response.
+
+    Keeps the status, the body shape (``error`` object, admission
+    ``detail``, other JSON, non-JSON or empty), the code and param when
+    present, a short diagnostic text, and the request ID, as the
+    provider's recovery guidance asks. No token is in any of these.
+    """
+    status = response.status_code
     code: str | None = None
-    try:
-        payload = json.loads(response.read() or b"{}")
-        err = payload.get("error") if isinstance(payload, dict) else None
-        if isinstance(err, dict) and isinstance(err.get("code"), str):
-            code = err["code"]
-    except ValueError:
-        pass
+    param: str | None = None
+    detail: str | None = None
+    raw = response.read()
+    request_id = response.headers.get("x-request-id") or None
+    if not raw.strip():
+        shape = "empty"
+    else:
+        try:
+            payload: Any = json.loads(raw)
+        except ValueError:
+            payload = None
+            shape = "non_json"
+            detail = _short(raw.decode("utf-8", "replace"))
+        else:
+            shape = "other_json"
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                shape = "error_object"
+                if isinstance(err.get("code"), str):
+                    code = err["code"]
+                if isinstance(err.get("param"), str):
+                    param = err["param"]
+                if isinstance(err.get("message"), str):
+                    detail = _short(err["message"])
+            elif isinstance(payload.get("detail"), str):
+                shape = "detail"
+                detail = _short(payload["detail"])
+            if request_id is None and isinstance(
+                payload.get("request_id"), str
+            ):
+                request_id = payload["request_id"]
+    terminal = code in TERMINAL_ERROR_CODES or (
+        code is None and status in TERMINAL_STATUSES_WITHOUT_CODE
+    )
+    parts = [code or "no code", f"body={shape}"]
+    if param:
+        parts.append(f"param={param}")
+    if request_id:
+        parts.append(f"request_id={request_id}")
+    message = f"Responses API returned HTTP {status} ({', '.join(parts)})"
+    if detail:
+        message += f": {detail}"
+    if terminal:
+        message += " [not retried: the same request cannot succeed]"
     return ChatGptPlanError(
-        f"Responses API returned HTTP {response.status_code} "
-        f"({code or 'no code'})",
-        status_code=response.status_code,
+        message,
+        status_code=status,
         code=code,
+        terminal=terminal,
+        request_id=request_id,
+        body_shape=shape,
+        detail=detail,
+        param=param,
     )
 
 
@@ -450,6 +560,7 @@ class OpenAIChatGptPlanApiClient:
                         "Run the login command again.",
                         status_code=401,
                         code="unauthorized",
+                        terminal=True,
                     )
             assert isinstance(outcome, ResponsesResult)
             return CompletionResult(
@@ -458,7 +569,11 @@ class OpenAIChatGptPlanApiClient:
                 client_latency_ms=int((self._clock() - start) * 1000),
                 prior_attempts=rejected,
             )
-        except UsageBudgetExceeded:
+        except UsageBudgetExceeded as exc:
+            # The cap refused the refresh retry after the 401 was already
+            # counted in memory. Hand the 401 row to the caller's usage
+            # logger so a resumed game restores the same call count.
+            exc.prior_attempts = (*exc.prior_attempts, *rejected)
             raise
         except Exception as exc:
             failed = _failed_result(

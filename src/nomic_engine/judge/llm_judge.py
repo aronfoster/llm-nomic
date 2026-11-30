@@ -26,7 +26,12 @@ from ..llm.parsers import (
 )
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
-from ..usage_budget import LlmCallOptions, UsageBudgetGuard
+from ..usage_budget import (
+    LlmCallOptions,
+    UsageBudgetExceeded,
+    UsageBudgetGuard,
+    log_refused_attempts,
+)
 from .base_judge import BaseJudge
 
 if TYPE_CHECKING:
@@ -481,9 +486,15 @@ class LLMJudge(BaseJudge):
             ChatMessage(role="user", content=update_prompt)
         ]
 
-        result = self.api_client.get_completion(
-            messages, use_cache_control=False
-        )
+        try:
+            result = self.api_client.get_completion(
+                messages, use_cache_control=False
+            )
+        except UsageBudgetExceeded as exc:
+            log_refused_attempts(
+                exc, lambda r: self._log_usage(r, "memory_update")
+            )
+            raise
         self._log_usage(result, "memory_update")
         response = result.text
 

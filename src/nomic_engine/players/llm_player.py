@@ -34,7 +34,12 @@ from ..llm import (
 from ..llm.parsers import ProposalResponse, RevisionResponse, VoteResponse
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
-from ..usage_budget import LlmCallOptions, UsageBudgetGuard
+from ..usage_budget import (
+    LlmCallOptions,
+    UsageBudgetExceeded,
+    UsageBudgetGuard,
+    log_refused_attempts,
+)
 from ..utils.player_label import assemble_player_label
 from .base_player import BasePlayer
 
@@ -624,9 +629,15 @@ class LLMPlayer(BasePlayer):
             ChatMessage(role="user", content=update_prompt)
         )
 
-        result = self.api_client.get_completion(
-            self.turn_history, use_cache_control=False
-        )
+        try:
+            result = self.api_client.get_completion(
+                self.turn_history, use_cache_control=False
+            )
+        except UsageBudgetExceeded as exc:
+            log_refused_attempts(
+                exc, lambda r: self._log_usage(r, "memory_update")
+            )
+            raise
         self._log_usage(result, "memory_update")
         response = result.text
 

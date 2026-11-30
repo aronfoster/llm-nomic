@@ -17,10 +17,13 @@ from src.nomic_engine.llm import api_clients
 from src.nomic_engine.llm.chatgpt_plan_client import (
     PROVIDER,
     RESPONSES_URL,
+    TERMINAL_ERROR_CODES,
     UNSUPPORTED_FIELDS,
     OpenAIChatGptPlanApiClient,
+    _error_from,
     build_request_body,
 )
+from src.nomic_engine.llm.retry_helper import llm_retry_loop
 from src.nomic_engine.usage_budget import (
     LlmCallOptions,
     UsageBudgetExceeded,
@@ -195,10 +198,10 @@ def test_plan_usage_limit_is_quota() -> None:
     assert result.error_kind == "quota"
 
 
-def test_unsupported_capability_is_api_error() -> None:
+def test_unsupported_capability_is_terminal() -> None:
     err = {"error": {"code": "subscription_sharing_unsupported_capability"}}
     server = Server([httpx.Response(400, json=err)])
-    assert _client(server).get_completion(MESSAGES).error_kind == "api_error"
+    assert _client(server).get_completion(MESSAGES).error_kind == "terminal"
 
 
 def test_response_failed_event_is_an_error() -> None:
@@ -483,5 +486,161 @@ def test_401_retry_restores_as_two_calls_from_the_usage_log(
         assert rows[0]["player_name"] == "Ada"
         assert rows[0]["call_type"] == "propose"
         assert rows[0]["move_number"] == 2
+    finally:
+        api_clients.clear_chatgpt_plan_token_provider()
+
+
+def _retry(
+    client: Any,
+    log_usage: Any = None,
+    max_retries: int = 3,
+) -> str:
+    return llm_retry_loop(
+        history=list(MESSAGES),
+        api_client=client,
+        parse_fn=lambda text: text,
+        max_retries=max_retries,
+        retry_template="{validation_error}",
+        actor_label="Ada",
+        action_description="proposing",
+        log_usage=log_usage,
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (403, "subscription_sharing_user_not_eligible"),
+        (400, "subscription_sharing_unsupported_capability"),
+        (403, "subscription_sharing_route_not_supported"),
+        (401, "subscription_sharing_invalid_user"),
+        (403, "chatpass_v2_scope_not_authorized"),
+        (403, "chatpass_v2_invalid_authorization_context"),
+    ],
+)
+def test_terminal_plan_errors_are_not_retried(status: int, code: str) -> None:
+    assert code in TERMINAL_ERROR_CODES
+    err = {"error": {"code": code}}
+    # A 401 status reaches the refresh path first; the second reply is
+    # the structured error after the refresh.
+    replies = [httpx.Response(status, json=err)] * 3
+    if status == 401:
+        replies = [httpx.Response(401)] + [httpx.Response(403, json=err)] * 3
+    server = Server(replies)
+    with pytest.raises(RuntimeError, match="retry cannot fix"):
+        _retry(_client(server))
+    assert len(server.requests) == (2 if status == 401 else 1)
+
+
+def test_refreshed_token_rejected_again_is_not_retried() -> None:
+    tokens = Tokens()
+    server = Server([httpx.Response(401)] * 6)
+    with pytest.raises(RuntimeError, match="retry cannot fix"):
+        _retry(_client(server, tokens))
+    assert len(server.requests) == 2 and tokens.refreshes == 1
+
+
+def test_temporary_503_is_still_retried_within_the_limit() -> None:
+    err = {"error": {"code": "subscription_sharing_usage_unavailable"}}
+    server = Server(
+        [
+            httpx.Response(503, json=err),
+            httpx.Response(503, json={"detail": "direct routing off"}),
+            httpx.Response(200, content=_completed()),
+        ]
+    )
+    assert _retry(_client(server)) == "hi"
+    assert len(server.requests) == 3
+
+
+def test_admission_detail_body_keeps_diagnostics() -> None:
+    response = httpx.Response(
+        403,
+        json={"detail": "region unavailable"},
+        headers={"x-request-id": "req_abc"},
+    )
+    error = _error_from(response)
+    assert error.status_code == 403 and error.code is None
+    assert error.body_shape == "detail"
+    assert error.detail == "region unavailable"
+    assert error.request_id == "req_abc"
+    assert error.terminal is True
+    text = str(error)
+    assert "HTTP 403" in text and "region unavailable" in text
+    assert "request_id=req_abc" in text and "body=detail" in text
+
+
+def test_structured_error_keeps_code_param_and_message() -> None:
+    response = httpx.Response(
+        400,
+        json={
+            "error": {
+                "code": "subscription_sharing_unsupported_capability",
+                "param": "tools",
+                "message": "tools are not supported",
+            }
+        },
+        headers={"x-request-id": "req_def"},
+    )
+    error = _error_from(response)
+    assert error.body_shape == "error_object"
+    assert error.param == "tools"
+    assert "param=tools" in str(error) and "request_id=req_def" in str(error)
+    assert "tools are not supported" in str(error)
+
+
+def test_non_json_and_empty_bodies_are_described() -> None:
+    html = _error_from(
+        httpx.Response(502, content=b"<html>bad gateway</html>")
+    )
+    assert html.body_shape == "non_json" and html.terminal is False
+    assert "bad gateway" in str(html)
+    empty = _error_from(httpx.Response(503))
+    assert empty.body_shape == "empty" and empty.terminal is False
+    long = _error_from(httpx.Response(503, json={"detail": "x" * 5000}))
+    assert long.detail is not None and len(long.detail) <= 300
+
+
+def test_cap_refusal_after_401_logs_the_rejected_attempt(
+    tmp_path: Any,
+) -> None:
+    """The 401 row is written even when the cap refuses the retry."""
+    from src.nomic_engine.players.llm_player import LLMPlayer
+    from src.nomic_engine.utils.token_usage_logger import TokenUsageLogger
+
+    log_path = tmp_path / "token_usage.jsonl"
+    server = Server(
+        [httpx.Response(401), httpx.Response(200, content=_completed())]
+    )
+    try:
+        client, guard, tokens = _budgeted(
+            server, UsageBudget(max_calls_per_game=1)
+        )
+        player = LLMPlayer.__new__(LLMPlayer)
+        player.token_usage_logger = TokenUsageLogger(log_path)
+        player.model_config = MODEL
+        player._current_move_number = 3
+        player.player_name = "Ada"
+        with pytest.raises(UsageBudgetExceeded) as raised:
+            _retry(
+                client,
+                log_usage=lambda r: player._log_usage(r, "propose"),
+            )
+        assert len(raised.value.prior_attempts) == 1
+        assert len(server.requests) == 1 and tokens.refreshes == 0
+        assert guard.calls == 1
+        rows = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        assert len(rows) == 1
+        assert rows[0]["input_tokens"] == 0 and rows[0]["output_tokens"] == 0
+        assert rows[0]["call_type"] == "propose"
+        restored = UsageBudgetGuard(
+            UsageBudget(max_calls_per_game=1), log_path=log_path
+        )
+        assert restored.calls == 1
+        with pytest.raises(UsageBudgetExceeded):
+            restored.before_call()
     finally:
         api_clients.clear_chatgpt_plan_token_provider()
