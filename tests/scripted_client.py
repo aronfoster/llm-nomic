@@ -28,6 +28,13 @@ _PHASE_MARKERS: tuple[tuple[str, str], ...] = (
 )
 
 
+# Both production memory writers drop a reply whose stripped text is
+# under 50 characters, so the scripted note is longer than that and
+# carries a marker the tests look for in the saved memory files.
+MEMORY_MARKER = "scripted memory note"
+MEMORY_MIN_CHARS = 50
+
+
 class ScriptedApiClient:
     """Answers every engine prompt with a fixed, valid, cheap reply.
 
@@ -75,7 +82,13 @@ class ScriptedApiClient:
 
     def _reply(self, phase: str, messages: list[ChatMessage]) -> str:
         if phase == "memory":
-            return f"{self.owner}: scripted memory note."
+            note = (
+                f"{self.owner}: {MEMORY_MARKER} "
+                f"#{self.calls['memory']}. Keep proposals short and "
+                "polite so they pass."
+            )
+            assert len(note.strip()) >= MEMORY_MIN_CHARS
+            return note
         body: dict[str, Any]
         if phase == "propose":
             self._proposal_count += 1

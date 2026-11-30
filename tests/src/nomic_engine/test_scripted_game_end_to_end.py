@@ -4,7 +4,10 @@ Every model call is answered by ``ScriptedApiClient``. No credentials,
 network, or paid inference are involved. The test creates a real game
 directory with ``create_game_files``, runs the real ``run_game`` entry
 point (players, judge, turn loop, rule application, scoring, state
-files), and checks the saved results on disk.
+files, memory updates), and checks the saved results on disk: scores,
+rules, and the memory files the production writers saved for each
+player and the judge. A second test stops after one turn and resumes
+from those files.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from src.nomic_engine.game_creator import (
     load_initial_rules,
 )
 from src.nomic_engine.main import run_game
-from tests.scripted_client import ScriptedApiClient
+from tests.scripted_client import MEMORY_MARKER, ScriptedApiClient
 
 SCRIPTED_MODEL = ModelDefinition(
     id="scripted-model",
@@ -109,12 +112,28 @@ def _rule_texts(game_dir: Path) -> list[str]:
     ]
 
 
+def _memory(game_dir: Path, name: str) -> str:
+    return (game_dir / "memories" / f"{name}_MEMORY.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def _note(owner: str, number: int) -> str:
+    """The scripted memory reply ``number`` for ``owner``'s clients."""
+    return (
+        f"{owner}: {MEMORY_MARKER} #{number}. Keep proposals short and "
+        "polite so they pass."
+    )
+
+
 def test_scripted_game_runs_to_victory(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     game_dir = tmp_path / "scripted-game"
     _make_game(game_dir)
     rules_before = len(_rule_texts(game_dir))
+    for name in (*PLAYERS, "Judge"):
+        assert MEMORY_MARKER not in _memory(game_dir, name)
 
     player_calls, judge_calls = _run(game_dir, max_turns=10)
 
@@ -132,13 +151,26 @@ def test_scripted_game_runs_to_victory(
     assert len(new_rules) == 3
     assert len(_rule_texts(game_dir)) == rules_before + 3
 
-    # Every phase of the engine was exercised, for players and judge.
+    # Every player and judge phase ran, including revision and both
+    # memory paths. Two players, three turns: the proposer revises once
+    # per turn, every player votes and updates memory every turn, and
+    # the judge updates memory once per turn.
     assert player_calls["propose"] == 3
-    assert player_calls["vote"] >= 3
-    assert player_calls["discuss"] >= 3
+    assert player_calls["discuss"] == 3
+    assert player_calls["revise"] == 3
+    assert player_calls["vote"] == 6
+    assert player_calls["memory"] == 6
     assert judge_calls["judge_veto"] == 3
     assert judge_calls["judge_score"] == 3
     assert judge_calls["judge_maintain_state"] == 3
+    assert judge_calls["memory"] == 3
+
+    # The production writers accepted and saved the latest notes. The
+    # players share one call counter, so on the last turn Ada wrote
+    # note 5 and Grace note 6; the judge wrote its third note.
+    assert _memory(game_dir, "Ada") == _note("player", 5)
+    assert _memory(game_dir, "Grace") == _note("player", 6)
+    assert _memory(game_dir, "Judge") == _note("judge", 3)
 
 
 def test_scripted_game_is_resumable_from_saved_state(
@@ -152,7 +184,19 @@ def test_scripted_game_is_resumable_from_saved_state(
     after_one = _load_state(game_dir)
     assert after_one.scores == {"Ada": SCORE_DELTA, "Grace": 0}
     assert after_one.current_player_name == "Grace"
+    # Memory written in the first run is on disk before the restart.
+    assert _memory(game_dir, "Ada") == _note("player", 1)
+    assert _memory(game_dir, "Grace") == _note("player", 2)
+    assert _memory(game_dir, "Judge") == _note("judge", 1)
 
-    _run(game_dir, max_turns=10)
+    player_calls, judge_calls = _run(game_dir, max_turns=10)
     final = _load_state(game_dir)
     assert final.scores == {"Ada": 2 * SCORE_DELTA, "Grace": SCORE_DELTA}
+    # The resumed run played the remaining two turns and replaced the
+    # memory files with its own notes (its counters start again at 1).
+    assert player_calls["propose"] == 2
+    assert player_calls["memory"] == 4
+    assert judge_calls["memory"] == 2
+    assert _memory(game_dir, "Ada") == _note("player", 3)
+    assert _memory(game_dir, "Grace") == _note("player", 4)
+    assert _memory(game_dir, "Judge") == _note("judge", 2)

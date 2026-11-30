@@ -37,7 +37,12 @@ defects. No new competitive features are needed for this loop.
 ### P0 — Subscription-backed execution, OpenAI first (existing LN-1)
 
 Container setup, bounded API game support (LN-5), and offline test
-isolation (LN-7) are implemented. Live subscription acceptance is
+isolation (LN-7) are implemented. An offline scripted game (LN-12,
+LN-13) runs the real `run_game` to victory with every player and judge
+phase, including revision and both memory writers, and checks scores,
+rules and saved memory files on disk; a second run stops after one turn
+and resumes from those files. This is offline engine coverage only, not
+subscription-backed game acceptance. Live subscription acceptance is
 not established. Follow the owner decisions recorded in the
 [updated PR #152 review](https://github.com/aronfoster/llm-nomic/pull/152#issuecomment-7203821808)
 and the later virtual-first correction: the first live sign-in and
