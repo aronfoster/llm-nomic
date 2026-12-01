@@ -55,6 +55,10 @@ class FakeAuthServer:
         self.discovery_status = 200
         self.discovery_raw: bytes | None = None
         self.discovery_disconnect = False
+        self.discovery_requests = 0
+        self.revoke_status = 200
+        self.revoke_disconnect = False
+        self.revoke_script: list[int] = []
         self.jwks_status = 200
         self.token_raw: bytes | None = None
         self.token_counter = 0
@@ -81,6 +85,7 @@ class FakeAuthServer:
         path = request.url.path
         if request.method == "GET":
             if path == "/.well-known/openid-configuration":
+                self.discovery_requests += 1
                 if self.discovery_disconnect:
                     raise httpx.ConnectError("discovery down", request=request)
                 if self.discovery_raw is not None:
@@ -108,8 +113,16 @@ class FakeAuthServer:
             return httpx.Response(status, json=payload)
         if path == "/revoke":
             self.revocations.append(form)
-            self.refresh_tokens.discard(form.get("token", ""))
-            return httpx.Response(200)
+            if self.revoke_disconnect:
+                raise httpx.ConnectError("revoke down", request=request)
+            status = (
+                self.revoke_script.pop(0)
+                if self.revoke_script
+                else self.revoke_status
+            )
+            if status == 200:
+                self.refresh_tokens.discard(form.get("token", ""))
+            return httpx.Response(status)
         return httpx.Response(404, json={"error": "not_found"})
 
     def discovery(self) -> dict[str, Any]:

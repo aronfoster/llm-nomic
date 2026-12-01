@@ -9,9 +9,11 @@ a signed-in ChatGPT plan instead of an API key:
   ``client_id=dynamic_agent_client``. The callback returns the issued
   ``client_id``, which is saved and reused for every later sign-in and
   refresh. ``dynamic_agent_client`` is never saved or used for tokens.
-  If that first login fails after the callback (code exchange, ID-token
-  validation, or a missing plan-usage grant), the issued client ID is
-  still saved and the next login does not register again.
+  If that first login fails after the callback (code exchange or
+  ID-token validation), the issued client ID is still saved and the
+  next login does not register again. A completed exchange with a
+  valid ID token that omits ``chatgpt.tokens.use.direct`` is saved
+  in full and marked plan-disabled.
 * Authorization-code exchange and ``refresh_token`` grants against the
   documented token endpoint. Refresh tokens rotate; the access token,
   expiry, scopes and replacement refresh token are saved together.
@@ -72,6 +74,13 @@ LOCK_FILENAME = "chatgpt_credentials.lock"
 
 # Refresh this long before the access token expires.
 REFRESH_MARGIN_SECONDS = 300
+
+# Transient revocation failures (network, HTTP 5xx) are retried this
+# many times while the refresh token is still stored. The wait doubles
+# from the initial delay and is capped. Tests inject sleep and clock.
+REVOKE_MAX_ATTEMPTS = 4
+REVOKE_BACKOFF_INITIAL_SECONDS = 0.5
+REVOKE_BACKOFF_MAX_SECONDS = 4.0
 
 # PyJWT rejects an ID token whose ``iat`` is even a second in the
 # future. A laptop clock a few seconds behind the issuer would fail
@@ -834,8 +843,10 @@ def sign_in(
     ``id_token_hint`` on a returning sign-in. ``notify`` receives that
     URL with ``id_token_hint`` removed, so a pasted terminal URL stays
     valid. If the first sign-in fails after the callback returned an
-    issued client ID, that ID is saved with an empty subject and no
-    tokens.
+    issued client ID and before a credential could be validated, that
+    ID is saved with an empty subject and no tokens. A valid ID token
+    that omits plan usage is saved with the identity and tokens, and
+    plan usage stays disabled.
     """
     owns_http = http is None
     client = http or httpx.Client(timeout=30.0)
@@ -921,13 +932,13 @@ def sign_in(
                 earliest_refresh_at=_earliest(token_data),
             )
             if PLAN_USAGE_SCOPE not in scopes:
-                if previous is not None:
-                    # A returning user declined plan usage. Replace the
-                    # old token set with this plan-disabled grant, so the
-                    # token provider (which checks the scope on every
-                    # load) stops handing out the previous token.
-                    with store.refresh_lock():
-                        store.save(credential)
+                # The ID token is valid, but plan usage was not granted.
+                # Keep the sign-in (identity, ID token, and both tokens)
+                # and refuse inference. This includes the first
+                # authorization, which has no previous session to
+                # replace. The handler below only writes the empty
+                # client record when nothing was saved.
+                _retain_plan_disabled_sign_in(store, credential, previous)
                 raise ChatGptAuthError(
                     "ChatGPT plan usage was not granted "
                     f"({PLAN_USAGE_SCOPE} missing). Enable it and sign in "
@@ -935,11 +946,12 @@ def sign_in(
                 )
             return _commit_sign_in(store, credential, previous, notify)
         except ChatGptAuthError:
-            # A first registration that dies after the callback still
-            # has an issued client ID. Save it so the retry does not
-            # call dynamic_agent_client again. An existing session
-            # (previous is not None) is left untouched, and so is one
-            # another process saved while this sign-in was running.
+            # A first registration that dies after the callback, and
+            # before a credential was saved, still has an issued client
+            # ID. Save it so the retry does not call
+            # dynamic_agent_client again. A plan-disabled sign-in is
+            # already stored by then, and so is a session another
+            # process saved; neither is replaced.
             if previous is None:
                 with store.refresh_lock():
                     if store.load() is None:
@@ -953,6 +965,32 @@ def sign_in(
     finally:
         if owns_http:
             client.close()
+
+
+def _retain_plan_disabled_sign_in(
+    store: CredentialStore,
+    credential: ChatGptCredential,
+    previous: ChatGptCredential | None,
+) -> None:
+    """Save a completed sign-in whose scopes omit plan usage.
+
+    The identity, ID token, and access and refresh tokens stay, so a
+    later sign-in can reuse the issued client and the account hints.
+    ``has_plan_usage`` is false and the token provider refuses the
+    grant. A first sign-in does not replace a usable session another
+    process already stored under a different issued client.
+    """
+    with store.refresh_lock():
+        if previous is None:
+            current = store.load()
+            if (
+                current is not None
+                and current.access_token
+                and current.subject
+                and current.client_id != credential.client_id
+            ):
+                return
+        store.save(credential)
 
 
 def _commit_sign_in(
@@ -1057,9 +1095,10 @@ def _remember_issued_client(
 ) -> None:
     """Save the issued client when a first sign-in fails after the callback.
 
-    Covers a refused code exchange, an ID-token validation failure, and
-    a user who did not grant plan usage. The next sign-in must reuse
-    this client instead of registering again with
+    Covers a refused code exchange and an ID-token validation failure.
+    A valid ID token that lacks plan usage is saved by
+    ``_retain_plan_disabled_sign_in`` instead, tokens included. The next
+    sign-in must reuse this client instead of registering again with
     ``dynamic_agent_client``. No account is verified yet, so ``subject``
     is empty and no tokens are stored.
     """
@@ -1083,18 +1122,84 @@ def _remember_issued_client(
     )
 
 
+def _wait_backoff(
+    delay: float,
+    *,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Pause between revocation attempts.
+
+    The deadline comes from ``clock``. ``sleep`` is called once with the
+    time still left, so a test can record the delay and advance the
+    clock instead of waiting on wall time.
+    """
+    remaining = clock() + delay - clock()
+    if remaining > 0:
+        sleep(remaining)
+
+
+def _revoke_refresh_token(
+    http: httpx.Client,
+    endpoints: OAuthEndpoints,
+    credential: ChatGptCredential,
+) -> bool:
+    """POST the refresh token to the discovered revocation endpoint.
+
+    True when the server returns HTTP 200. False when discovery has no
+    endpoint or the server returns a non-transient status (HTTP 4xx).
+    A network failure or HTTP 5xx raises ``TransientAuthError`` so the
+    caller can retry without clearing the stored token.
+    """
+    refresh = credential.refresh_token
+    if not isinstance(refresh, str) or not refresh:
+        return True
+    endpoint = IdTokenValidator(http, endpoints).revocation_endpoint()
+    if not endpoint:
+        return False
+    try:
+        response = http.post(
+            endpoint,
+            data={
+                "token": refresh,
+                "token_type_hint": "refresh_token",
+                "client_id": credential.client_id,
+            },
+        )
+    except httpx.HTTPError as exc:
+        raise TransientAuthError(
+            f"Revocation endpoint unreachable: {type(exc).__name__}"
+        ) from None
+    if response.status_code >= 500:
+        raise TransientAuthError(
+            f"Revocation endpoint returned HTTP {response.status_code}."
+        )
+    return response.status_code == 200
+
+
 def sign_out(
     store: CredentialStore,
     *,
     endpoints: OAuthEndpoints = PRODUCTION_ENDPOINTS,
     http: httpx.Client,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> bool:
     """Revoke the refresh token, then clear tokens. True if revoked.
 
     Load, revocation, and the local clear share the refresh lock so a
-    refresh in another process cannot write a new session after sign-out
-    returns. Access, refresh, and ID tokens are cleared. The issued
-    client ID, host ID, and account mapping (subject and email) stay.
+    refresh in another process cannot rotate the token while sign-out
+    is retrying. Access, refresh, and ID tokens are cleared only after
+    revocation is confirmed or the server refuses it with a
+    non-transient status. The issued client ID, host ID, and account
+    mapping (subject and email) stay.
+
+    A network failure or HTTP 5xx from discovery or revocation is
+    retried with bounded backoff while the refresh token is still in
+    the credential file. ``sleep`` and ``clock`` are injectable so
+    tests do not wait on wall time. If those retries still fail, the
+    tokens stay stored and ``TransientAuthError`` is raised. HTTP 4xx
+    is not retried: the tokens are cleared and this returns false.
     """
     with store.refresh_lock():
         current = store.load()
@@ -1102,22 +1207,29 @@ def sign_out(
             return True
         revoked = current.refresh_token is None
         if current.refresh_token:
-            try:
-                endpoint = IdTokenValidator(
-                    http, endpoints
-                ).revocation_endpoint()
-                if endpoint:
-                    response = http.post(
-                        endpoint,
-                        data={
-                            "token": current.refresh_token,
-                            "token_type_hint": "refresh_token",
-                            "client_id": current.client_id,
-                        },
-                    )
-                    revoked = response.status_code == 200
-            except (httpx.HTTPError, ChatGptAuthError):
-                revoked = False
+            delay = REVOKE_BACKOFF_INITIAL_SECONDS
+            last_transient: TransientAuthError | None = None
+            for attempt in range(REVOKE_MAX_ATTEMPTS):
+                try:
+                    revoked = _revoke_refresh_token(http, endpoints, current)
+                except TransientAuthError as exc:
+                    last_transient = exc
+                    if attempt + 1 >= REVOKE_MAX_ATTEMPTS:
+                        break
+                    _wait_backoff(delay, sleep=sleep, clock=clock)
+                    delay = min(delay * 2, REVOKE_BACKOFF_MAX_SECONDS)
+                    continue
+                except ChatGptAuthError:
+                    revoked = False
+                    break
+                last_transient = None
+                break
+            if last_transient is not None:
+                raise TransientAuthError(
+                    "Remote revocation was not confirmed after "
+                    f"retries ({last_transient}). The saved sign-in "
+                    "was kept so sign-out can be retried."
+                ) from None
         current.access_token = None
         current.refresh_token = None
         current.id_token = None

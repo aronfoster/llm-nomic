@@ -123,22 +123,43 @@ def test_reauth_as_other_account_is_refused(
     assert saved.access_token == first.access_token
 
 
-def test_missing_plan_scope_keeps_issued_client(
+def test_first_sign_in_without_plan_scope_is_retained_disabled(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
+    """A first authorization without plan usage is kept, not discarded.
+
+    The ID token is valid, so the identity and both tokens stay in the
+    credential file with plan usage disabled. Inference is refused and
+    the access token is not sent. The next sign-in reuses the issued
+    client and the saved account hints.
+    """
     with pytest.raises(oauth.ChatGptAuthError, match="plan usage"):
         _sign_in(store, fake, scope_override="openid email profile")
     saved = store.load()
     assert saved is not None
     assert saved.client_id == fake.issued_client_id
-    assert saved.subject == ""
-    assert saved.access_token is None
-    assert saved.refresh_token is None
-    assert saved.id_token is None
+    assert saved.subject == fake.subject
+    assert saved.email == fake.email
+    assert saved.id_token
+    assert saved.access_token
+    assert saved.refresh_token
+    assert not saved.has_plan_usage()
+    assert oauth.PLAN_USAGE_SCOPE not in saved.scopes
+    sent = len(fake.token_requests)
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.ReauthRequired, match="sign in again"),
+    ):
+        oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        ).access_token()
+    assert len(fake.token_requests) == sent
     cred = _sign_in(store, fake)
     params = fake.authorize_params[-1]
     assert params["client_id"] == fake.issued_client_id
     assert "agent_name_hint" not in params
+    assert params["id_token_hint"] == saved.id_token
+    assert params["login_hint"] == fake.email
     assert cred.subject == fake.subject
     assert cred.has_plan_usage()
 
@@ -654,23 +675,208 @@ def test_discovery_and_jwks_failures_are_transient(
             )
 
 
-def test_sign_out_clears_tokens_when_discovery_is_not_json(
+class _ManualClock:
+    """Clock and sleep that record backoff delays without waiting."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.delays: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, delay: float) -> None:
+        self.delays.append(delay)
+        self.now += delay
+
+
+def _assert_sign_in_kept(
+    store: oauth.CredentialStore, cred: oauth.ChatGptCredential
+) -> None:
+    saved = store.load()
+    assert saved is not None
+    assert saved.access_token == cred.access_token
+    assert saved.refresh_token == cred.refresh_token
+    assert saved.id_token == cred.id_token
+    assert saved.client_id == cred.client_id
+
+
+def test_sign_out_retries_discovery_then_revokes(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
+    """A transient discovery failure is retried while the token is stored.
+
+    Two HTTP 503s are backed off, then discovery succeeds and the
+    refresh token is revoked. The credential file still holds that
+    token on every wait.
+    """
     cred = _sign_in(store, fake)
-    assert cred.id_token
-    fake.discovery_raw = b"not-json"
+    assert cred.refresh_token
+    clock = _ManualClock()
+    fake.discovery_status = 503
+    discoveries = fake.discovery_requests
+
+    def sleep(delay: float) -> None:
+        _assert_sign_in_kept(store, cred)
+        clock.sleep(delay)
+        if len(clock.delays) == 2:
+            fake.discovery_status = 200
+
     with fake.client() as http:
         assert (
-            oauth.sign_out(store, endpoints=fake.endpoints, http=http) is False
+            oauth.sign_out(
+                store,
+                endpoints=fake.endpoints,
+                http=http,
+                sleep=sleep,
+                clock=clock.clock,
+            )
+            is True
         )
+    assert clock.delays == [
+        oauth.REVOKE_BACKOFF_INITIAL_SECONDS,
+        oauth.REVOKE_BACKOFF_INITIAL_SECONDS * 2,
+    ]
+    assert clock.now == sum(clock.delays)
+    assert fake.discovery_requests == discoveries + 3
+    assert len(fake.revocations) == 1
+    assert fake.revocations[0]["token"] == cred.refresh_token
     saved = store.load()
     assert saved is not None
     assert saved.access_token is None
     assert saved.refresh_token is None
     assert saved.id_token is None
-    assert saved.client_id == fake.issued_client_id
+    assert saved.client_id == cred.client_id
+
+
+def test_sign_out_keeps_token_when_revocation_stays_down(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """Network and HTTP 5xx exhaustion leave the refresh token stored."""
+    cases: tuple[tuple[str, str], ...] = (
+        ("discovery-down", "unreachable"),
+        ("discovery-503", "HTTP 503"),
+        ("revoke-503", "HTTP 503"),
+        ("revoke-down", "unreachable"),
+    )
+    for name, match in cases:
+        fake.discovery_status = 200
+        fake.discovery_disconnect = False
+        fake.discovery_raw = None
+        fake.revoke_status = 200
+        fake.revoke_disconnect = False
+        fresh = _sign_in(store, fake)
+        assert fresh.refresh_token and fresh.access_token
+        fake.discovery_status = 503 if name == "discovery-503" else 200
+        fake.discovery_disconnect = name == "discovery-down"
+        fake.revoke_status = 503 if name == "revoke-503" else 200
+        fake.revoke_disconnect = name == "revoke-down"
+        fake.revocations.clear()
+        clock = _ManualClock()
+        with (
+            fake.client() as http,
+            pytest.raises(
+                oauth.TransientAuthError, match="not confirmed"
+            ) as raised,
+        ):
+            oauth.sign_out(
+                store,
+                endpoints=fake.endpoints,
+                http=http,
+                sleep=clock.sleep,
+                clock=clock.clock,
+            )
+        assert match in str(raised.value)
+        assert fresh.refresh_token not in str(raised.value)
+        assert fresh.access_token not in str(raised.value)
+        _assert_sign_in_kept(store, fresh)
+        delay = oauth.REVOKE_BACKOFF_INITIAL_SECONDS
+        expected: list[float] = []
+        for _attempt in range(oauth.REVOKE_MAX_ATTEMPTS - 1):
+            expected.append(delay)
+            delay = min(delay * 2, oauth.REVOKE_BACKOFF_MAX_SECONDS)
+        assert clock.delays == expected
+        if name.startswith("revoke"):
+            assert len(fake.revocations) == oauth.REVOKE_MAX_ATTEMPTS
+            assert fresh.refresh_token in fake.refresh_tokens
+        else:
+            assert fake.revocations == []
+
+
+def test_sign_out_4xx_clears_tokens_without_retry(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """HTTP 4xx is not a transient revocation failure."""
+    cred = _sign_in(store, fake)
+    clock = _ManualClock()
+    fake.revoke_status = 400
+    with fake.client() as http:
+        assert (
+            oauth.sign_out(
+                store,
+                endpoints=fake.endpoints,
+                http=http,
+                sleep=clock.sleep,
+                clock=clock.clock,
+            )
+            is False
+        )
+    assert clock.delays == []
+    assert len(fake.revocations) == 1
+    saved = store.load()
+    assert saved is not None
+    assert saved.access_token is None
+    assert saved.refresh_token is None
+    assert saved.id_token is None
+    assert saved.client_id == cred.client_id
+    cred = _sign_in(store, fake)
+    fake.revoke_status = 200
+    fake.discovery_status = 401
+    clock = _ManualClock()
+    before = fake.discovery_requests
+    with fake.client() as http:
+        assert (
+            oauth.sign_out(
+                store,
+                endpoints=fake.endpoints,
+                http=http,
+                sleep=clock.sleep,
+                clock=clock.clock,
+            )
+            is False
+        )
+    assert clock.delays == []
+    assert fake.discovery_requests == before + 1
+    assert len(fake.revocations) == 1
+    saved = store.load()
+    assert saved is not None and saved.refresh_token is None
+    assert saved.access_token is None
+
+
+def test_sign_out_keeps_tokens_when_discovery_is_not_json(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """A non-JSON discovery document is transient, so the token stays."""
+    cred = _sign_in(store, fake)
+    assert cred.id_token and cred.refresh_token
+    fake.discovery_raw = b"not-json"
+    clock = _ManualClock()
+    discoveries = fake.discovery_requests
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.TransientAuthError, match="not confirmed"),
+    ):
+        oauth.sign_out(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            sleep=clock.sleep,
+            clock=clock.clock,
+        )
+    _assert_sign_in_kept(store, cred)
     assert fake.revocations == []
+    assert len(clock.delays) == oauth.REVOKE_MAX_ATTEMPTS - 1
+    assert fake.discovery_requests == (discoveries + oauth.REVOKE_MAX_ATTEMPTS)
 
 
 def test_non_json_token_response_is_an_auth_error(
@@ -867,6 +1073,36 @@ def test_sign_in_binds_callback_state_before_the_browser(
     assert seen["closed"] == "yes"
     parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(seen["url"]).query)
     assert parsed["state"] == [seen["state"]]
+
+
+def test_plan_disabled_first_sign_in_keeps_a_concurrent_session(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """A plan-disabled first sign-in must not replace another session."""
+
+    def _open(url: str) -> None:
+        _other_session(store)
+        fake.authorize(url, scope_override="openid email profile")
+
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.ChatGptAuthError, match="plan usage"),
+    ):
+        oauth.sign_in(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            open_browser=_open,
+            port=0,
+            timeout_seconds=10,
+            notify=_silent,
+            listener_factory=fake.listener_factory,
+        )
+    saved = store.load()
+    assert saved is not None
+    assert saved.client_id == "other-issued-client"
+    assert saved.access_token == "other-access"
+    assert saved.has_plan_usage()
 
 
 def test_reauth_that_declines_plan_usage_disables_the_saved_session(
