@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import tempfile
 import threading
 import time
@@ -67,6 +68,10 @@ REQUESTED_SCOPES = IDENTITY_SCOPES + PLAN_SCOPES
 PLAN_USAGE_SCOPE = "chatgpt.tokens.use.direct"
 CALLBACK_PATH = "/auth/callback"
 DEFAULT_CALLBACK_PORT = 1455
+# Header read on one accepted loopback socket. The listener is a
+# single thread; without this, a client that never finishes the
+# request blocks ``serve_forever``, and ``shutdown`` waits with it.
+CALLBACK_READ_TIMEOUT_SECONDS = 2.0
 CONFIG_DIR_ENV = "LLM_NOMIC_CONFIG_DIR"
 CREDENTIAL_FILENAME = "chatgpt_credentials.json"
 HOST_ID_FILENAME = "chatgpt_host_id"
@@ -75,9 +80,10 @@ LOCK_FILENAME = "chatgpt_credentials.lock"
 # Refresh this long before the access token expires.
 REFRESH_MARGIN_SECONDS = 300
 
-# Transient revocation failures (network, HTTP 5xx) are retried this
-# many times while the refresh token is still stored. The wait doubles
-# from the initial delay and is capped. Tests inject sleep and clock.
+# Transient revocation failures (network, HTTP 429, HTTP 5xx) are
+# retried this many times while the refresh token is still stored.
+# The wait doubles from the initial delay and is capped. Tests inject
+# sleep and clock.
 REVOKE_MAX_ATTEMPTS = 4
 REVOKE_BACKOFF_INITIAL_SECONDS = 0.5
 REVOKE_BACKOFF_MAX_SECONDS = 4.0
@@ -169,6 +175,11 @@ class ChatGptCredential:
     ``subject`` is empty when the issued client ID was saved after a
     first sign-in failed following the callback and no account has been
     verified yet.
+
+    ``revocation_pending`` is set when sign-out could not confirm
+    remote revocation. The refresh token stays so sign-out can be
+    retried. The access token and ID token are cleared, and the
+    provider must not use or refresh the session.
     """
 
     client_id: str
@@ -185,6 +196,7 @@ class ChatGptCredential:
     scopes: list[str]
     saved_at: str
     earliest_refresh_at: float | None = None
+    revocation_pending: bool = False
 
     def has_plan_usage(self) -> bool:
         return PLAN_USAGE_SCOPE in self.scopes
@@ -570,15 +582,29 @@ class LoopbackListener:
     A request whose ``state`` does not match the current attempt is
     answered and ignored, so a stale tab or another local client cannot
     end the sign-in.
+
+    Each accepted socket has a read timeout. The server is one thread,
+    so a client that connects and never finishes the headers would
+    otherwise block ``serve_forever``, and ``close`` would wait in
+    ``shutdown`` for that read. ``close`` also drops accepted sockets
+    before asking the server to stop, so a stall cannot outlive the
+    call by the whole read timeout.
     """
 
     def __init__(self, port: int = DEFAULT_CALLBACK_PORT) -> None:
         self._result: dict[str, str] | None = None
         self._expected_state: str | None = None
         self._event = threading.Event()
+        self._accepted: set[socket.socket] = set()
+        self._accepted_lock = threading.Lock()
+        self._closed = False
         listener = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            # StreamRequestHandler.setup applies this to the accepted
+            # socket before header parsing.
+            timeout = CALLBACK_READ_TIMEOUT_SECONDS
+
             # N802: BaseHTTPRequestHandler dispatches by method name and
             # calls do_GET for GET. A lowercase alias would never run,
             # and a wrapper the stdlib does not look up cannot replace
@@ -597,6 +623,25 @@ class LoopbackListener:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def setup(self) -> None:
+                super().setup()
+                with listener._accepted_lock:
+                    listener._accepted.add(self.connection)
+
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except OSError:
+                    # close() shuts this socket so a stalled header
+                    # read cannot keep shutdown() waiting. The client
+                    # going away is the same end state.
+                    return
+
+            def finish(self) -> None:
+                with listener._accepted_lock:
+                    listener._accepted.discard(self.connection)
+                super().finish()
 
             def log_message(self, *args: Any) -> None:  # no code in logs
                 return
@@ -643,9 +688,44 @@ class LoopbackListener:
         assert self._result is not None
         return self._result
 
+    def _has_accepted(self) -> bool:
+        """True while a request handler is still using a socket."""
+        with self._accepted_lock:
+            return bool(self._accepted)
+
+    def _close_accepted(self) -> None:
+        """Wake a handler blocked in header parsing."""
+        with self._accepted_lock:
+            connections = list(self._accepted)
+        for conn in connections:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                conn.close()
+
     def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+        """Stop the listener. A stalled client cannot hold this call.
+
+        Accepted sockets are closed first, so a handler blocked in
+        ``readline`` wakes and ``HTTPServer.shutdown`` can return. If
+        that still does not finish (a client accepted after the
+        snapshot), the wait is capped at the per-connection read
+        timeout instead of blocking until the client goes away.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._close_accepted()
+        stopper = threading.Thread(
+            target=self._server.shutdown,
+            name="chatgpt-oauth-shutdown",
+            daemon=True,
+        )
+        stopper.start()
+        stopper.join(CALLBACK_READ_TIMEOUT_SECONDS)
+        with contextlib.suppress(OSError):
+            self._server.server_close()
+        self._thread.join(CALLBACK_READ_TIMEOUT_SECONDS)
 
 
 # --------------------------------------------------------------------------
@@ -1004,14 +1084,17 @@ def _commit_sign_in(
     A first sign-in re-reads the store first. If another first sign-in
     already saved a usable session, that one is kept and returned:
     overwriting it would orphan its issued client registration and lose
-    its tokens. Only one of two concurrent registrations can be kept;
-    the first to commit wins.
+    its tokens. Usable means the record has plan usage, an access
+    token, and a verified subject. A plan-disabled record is not a
+    winning session; this attempt overwrites it. Only one of two
+    concurrent registrations can be kept; the first usable one wins.
     """
     with store.refresh_lock():
         if previous is None:
             current = store.load()
             if (
                 current is not None
+                and current.has_plan_usage()
                 and current.access_token
                 and current.subject
                 and current.client_id != credential.client_id
@@ -1042,6 +1125,12 @@ def refresh_credential(
         current = store.load()
         if current is None:
             raise ReauthRequired("No saved ChatGPT sign-in. Run login first.")
+        if current.revocation_pending:
+            # Outside the terminal-refresh handler below: that path
+            # deletes the refresh token, and sign-out still needs it.
+            raise ReauthRequired(
+                "Saved sign-in is pending revocation. Run sign-out again."
+            )
         if (
             current.access_token
             and current.access_token != stale_access_token
@@ -1147,9 +1236,10 @@ def _revoke_refresh_token(
     """POST the refresh token to the discovered revocation endpoint.
 
     True when the server returns HTTP 200. False when discovery has no
-    endpoint or the server returns a non-transient status (HTTP 4xx).
-    A network failure or HTTP 5xx raises ``TransientAuthError`` so the
-    caller can retry without clearing the stored token.
+    endpoint or the server returns a non-transient status (HTTP 4xx
+    other than 429). A network failure, HTTP 429, or HTTP 5xx raises
+    ``TransientAuthError`` so the caller can retry. A 429 is a rate
+    limit, not a refusal of this refresh token.
     """
     refresh = credential.refresh_token
     if not isinstance(refresh, str) or not refresh:
@@ -1170,7 +1260,7 @@ def _revoke_refresh_token(
         raise TransientAuthError(
             f"Revocation endpoint unreachable: {type(exc).__name__}"
         ) from None
-    if response.status_code >= 500:
+    if response.status_code >= 500 or response.status_code == 429:
         raise TransientAuthError(
             f"Revocation endpoint returned HTTP {response.status_code}."
         )
@@ -1189,17 +1279,21 @@ def sign_out(
 
     Load, revocation, and the local clear share the refresh lock so a
     refresh in another process cannot rotate the token while sign-out
-    is retrying. Access, refresh, and ID tokens are cleared only after
+    is retrying. Access, refresh, and ID tokens are cleared after
     revocation is confirmed or the server refuses it with a
     non-transient status. The issued client ID, host ID, and account
     mapping (subject and email) stay.
 
-    A network failure or HTTP 5xx from discovery or revocation is
-    retried with bounded backoff while the refresh token is still in
-    the credential file. ``sleep`` and ``clock`` are injectable so
-    tests do not wait on wall time. If those retries still fail, the
-    tokens stay stored and ``TransientAuthError`` is raised. HTTP 4xx
-    is not retried: the tokens are cleared and this returns false.
+    A network failure, HTTP 429, or HTTP 5xx from revocation (and a
+    network failure or HTTP 5xx from discovery) is retried with bounded
+    backoff while the refresh token is still in the credential file.
+    ``sleep`` and ``clock`` are injectable so tests do not wait on wall
+    time. If those retries still fail, the access token and ID token
+    are cleared and the record is marked ``revocation_pending``. The
+    refresh token stays so a later ``sign_out`` can retry revocation.
+    The provider will not use or refresh that record.
+    ``TransientAuthError`` is still raised. Other HTTP 4xx is not
+    retried: the tokens are cleared and this returns false.
     """
     with store.refresh_lock():
         current = store.load()
@@ -1225,14 +1319,25 @@ def sign_out(
                 last_transient = None
                 break
             if last_transient is not None:
+                # Stop local use, but keep the refresh token. OpenAI's
+                # profiles-and-sessions guidance says not to keep
+                # sending requests while revocation is unconfirmed, and
+                # not to forget the refresh token when the remote call
+                # never succeeded.
+                current.access_token = None
+                current.id_token = None
+                current.revocation_pending = True
+                store.save(current)
                 raise TransientAuthError(
                     "Remote revocation was not confirmed after "
-                    f"retries ({last_transient}). The saved sign-in "
-                    "was kept so sign-out can be retried."
+                    f"retries ({last_transient}). The access token "
+                    "was disabled; the refresh token was kept so "
+                    "sign-out can be retried."
                 ) from None
         current.access_token = None
         current.refresh_token = None
         current.id_token = None
+        current.revocation_pending = False
         store.save(current)
         return revoked
 
@@ -1263,10 +1368,16 @@ class ChatGptTokenProvider:
         The store is the source of truth. A ``sign_out`` in this process
         or another one clears the saved tokens, and an in-memory copy
         would keep handing out the old access token until it expired.
-        Reading a small 0600 file per request is cheap next to the
-        request itself.
+        A revocation-pending record still has a refresh token; it must
+        not be used or refreshed. Reading a small 0600 file per request
+        is cheap next to the request itself.
         """
         loaded = self._store.load()
+        if loaded is not None and loaded.revocation_pending:
+            self._credential = None
+            raise ReauthRequired(
+                "Saved sign-in is pending revocation. Run sign-out again."
+            )
         if loaded is None or not loaded.access_token:
             self._credential = None
             raise ReauthRequired(

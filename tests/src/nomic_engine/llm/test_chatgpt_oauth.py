@@ -8,6 +8,8 @@ import multiprocessing
 import os
 import socket
 import stat
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -699,6 +701,21 @@ def _assert_sign_in_kept(
     assert saved.refresh_token == cred.refresh_token
     assert saved.id_token == cred.id_token
     assert saved.client_id == cred.client_id
+    assert saved.revocation_pending is False
+
+
+def _assert_revocation_pending(
+    store: oauth.CredentialStore, cred: oauth.ChatGptCredential
+) -> None:
+    """Refresh token kept; access and ID tokens are not usable."""
+    saved = store.load()
+    assert saved is not None
+    assert saved.revocation_pending is True
+    assert saved.refresh_token == cred.refresh_token
+    assert saved.access_token is None
+    assert saved.id_token is None
+    assert saved.client_id == cred.client_id
+    assert saved.subject == cred.subject
 
 
 def test_sign_out_retries_discovery_then_revokes(
@@ -752,7 +769,7 @@ def test_sign_out_retries_discovery_then_revokes(
 def test_sign_out_keeps_token_when_revocation_stays_down(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
-    """Network and HTTP 5xx exhaustion leave the refresh token stored."""
+    """Network and HTTP 5xx exhaustion keep only a pending refresh token."""
     cases: tuple[tuple[str, str], ...] = (
         ("discovery-down", "unreachable"),
         ("discovery-503", "HTTP 503"),
@@ -789,7 +806,7 @@ def test_sign_out_keeps_token_when_revocation_stays_down(
         assert match in str(raised.value)
         assert fresh.refresh_token not in str(raised.value)
         assert fresh.access_token not in str(raised.value)
-        _assert_sign_in_kept(store, fresh)
+        _assert_revocation_pending(store, fresh)
         delay = oauth.REVOKE_BACKOFF_INITIAL_SECONDS
         expected: list[float] = []
         for _attempt in range(oauth.REVOKE_MAX_ATTEMPTS - 1):
@@ -856,7 +873,7 @@ def test_sign_out_4xx_clears_tokens_without_retry(
 def test_sign_out_keeps_tokens_when_discovery_is_not_json(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
-    """A non-JSON discovery document is transient, so the token stays."""
+    """Non-JSON discovery is transient, so the refresh token stays."""
     cred = _sign_in(store, fake)
     assert cred.id_token and cred.refresh_token
     fake.discovery_raw = b"not-json"
@@ -873,10 +890,112 @@ def test_sign_out_keeps_tokens_when_discovery_is_not_json(
             sleep=clock.sleep,
             clock=clock.clock,
         )
-    _assert_sign_in_kept(store, cred)
+    _assert_revocation_pending(store, cred)
     assert fake.revocations == []
     assert len(clock.delays) == oauth.REVOKE_MAX_ATTEMPTS - 1
     assert fake.discovery_requests == (discoveries + oauth.REVOKE_MAX_ATTEMPTS)
+
+
+def _assert_provider_refuses_pending(
+    fake: FakeAuthServer,
+    store: oauth.CredentialStore,
+    cred: oauth.ChatGptCredential,
+) -> None:
+    """Pending sign-out must not issue or refresh an access token."""
+    assert cred.refresh_token
+    requests_before = len(fake.token_requests)
+    with fake.client() as http:
+        provider = oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        )
+        with pytest.raises(oauth.ReauthRequired, match="pending revocation"):
+            provider.access_token()
+        with pytest.raises(oauth.ReauthRequired, match="pending revocation"):
+            provider.force_refresh(cred.access_token or "")
+    assert len(fake.token_requests) == requests_before
+    _assert_revocation_pending(store, cred)
+
+
+def _sign_out_again(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> bool:
+    fake.discovery_status = 200
+    fake.discovery_disconnect = False
+    fake.discovery_raw = None
+    fake.revoke_status = 200
+    fake.revoke_disconnect = False
+    with fake.client() as http:
+        return oauth.sign_out(store, endpoints=fake.endpoints, http=http)
+
+
+def test_exhausted_sign_out_blocks_tokens_until_revocation_retries(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """After retries fail, the provider stops and a later sign-out retries."""
+    cred = _sign_in(store, fake)
+    assert cred.refresh_token and cred.access_token
+    fake.revoke_status = 503
+    clock = _ManualClock()
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.TransientAuthError, match="not confirmed"),
+    ):
+        oauth.sign_out(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            sleep=clock.sleep,
+            clock=clock.clock,
+        )
+    assert len(fake.revocations) == oauth.REVOKE_MAX_ATTEMPTS
+    _assert_provider_refuses_pending(fake, store, cred)
+    before = len(fake.revocations)
+    assert _sign_out_again(fake, store) is True
+    assert len(fake.revocations) == before + 1
+    assert fake.revocations[-1]["token"] == cred.refresh_token
+    saved = store.load()
+    assert saved is not None
+    assert saved.refresh_token is None
+    assert saved.access_token is None
+    assert saved.revocation_pending is False
+    assert saved.client_id == cred.client_id
+
+
+def test_revocation_429_is_retried_then_pending(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """HTTP 429 is transient, like a 5xx, and then disables local tokens."""
+    cred = _sign_in(store, fake)
+    assert cred.refresh_token
+    fake.revoke_status = 429
+    clock = _ManualClock()
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.TransientAuthError, match="HTTP 429") as raised,
+    ):
+        oauth.sign_out(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            sleep=clock.sleep,
+            clock=clock.clock,
+        )
+    assert cred.refresh_token not in str(raised.value)
+    delay = oauth.REVOKE_BACKOFF_INITIAL_SECONDS
+    expected: list[float] = []
+    for _attempt in range(oauth.REVOKE_MAX_ATTEMPTS - 1):
+        expected.append(delay)
+        delay = min(delay * 2, oauth.REVOKE_BACKOFF_MAX_SECONDS)
+    assert clock.delays == expected
+    assert len(fake.revocations) == oauth.REVOKE_MAX_ATTEMPTS
+    _assert_provider_refuses_pending(fake, store, cred)
+    before = len(fake.revocations)
+    assert _sign_out_again(fake, store) is True
+    assert fake.revocations[-1]["token"] == cred.refresh_token
+    assert len(fake.revocations) == before + 1
+    saved = store.load()
+    assert saved is not None and saved.revocation_pending is False
+    assert saved.refresh_token is None
 
 
 def test_non_json_token_response_is_an_auth_error(
@@ -932,6 +1051,105 @@ def test_loopback_ignores_callback_with_the_wrong_state() -> None:
         assert query["code"] == "real"
         assert query["state"] == "good-state"
     finally:
+        listener.close()
+
+
+def test_loopback_handler_times_out_a_partial_request() -> None:
+    """A partial request must not block the handler past the read timeout."""
+    listener = oauth.LoopbackListener(0)
+    assert (
+        listener.handler_class.timeout == oauth.CALLBACK_READ_TIMEOUT_SECONDS
+    )
+    client, server_sock = socket.socketpair()
+    done = threading.Event()
+
+    def run() -> None:
+        listener.handler_class(server_sock, ("127.0.0.1", 0), listener._server)
+        done.set()
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        client.sendall(b"GET /auth/callback?code=partial HTTP/1.1")
+        limit = oauth.CALLBACK_READ_TIMEOUT_SECONDS + 1
+        started = time.monotonic()
+        assert done.wait(limit)
+        elapsed = time.monotonic() - started
+        # Returned because the socket timed out, not because the
+        # partial request was treated as a finished one.
+        assert elapsed >= oauth.CALLBACK_READ_TIMEOUT_SECONDS - 0.25
+    finally:
+        client.close()
+        worker.join(oauth.CALLBACK_READ_TIMEOUT_SECONDS + 1)
+        server_sock.close()
+        listener.close()
+
+
+# The in-process guard blocks socket.connect, including 127.0.0.1. This
+# child is a new interpreter, so it can open a TCP client to the
+# listener only. It never names another host.
+_PARTIAL_REQUEST_CLIENT = """\
+import socket
+import sys
+import time
+from pathlib import Path
+
+port = int(sys.argv[1])
+ready = Path(sys.argv[2])
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.settimeout(5)
+sock.connect(("127.0.0.1", port))
+sock.settimeout(None)
+sock.sendall(b"GET /auth/callback?code=partial HTTP/1.1")
+ready.write_text("held\\n")
+time.sleep(30)
+sock.close()
+"""
+
+
+def test_loopback_close_does_not_wait_on_a_partial_request(
+    tmp_path: Path,
+) -> None:
+    """close() returns while a local client holds an unfinished request."""
+    listener = oauth.LoopbackListener(0)
+    port = int(listener._server.server_address[1])
+    ready = tmp_path / "held"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _PARTIAL_REQUEST_CLIENT, str(port), str(ready)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    closer: threading.Thread | None = None
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            if proc.poll() is not None:
+                err = b""
+                if proc.stderr is not None:
+                    err = proc.stderr.read()
+                raise AssertionError(
+                    "loopback client exited before sending: "
+                    + err.decode("utf-8", "replace")
+                )
+            if time.monotonic() > deadline:
+                raise AssertionError("partial request was not sent")
+            time.sleep(0.01)
+        accept_deadline = time.monotonic() + 2
+        while not listener._has_accepted():
+            if time.monotonic() > accept_deadline:
+                raise AssertionError("listener did not accept the client")
+            time.sleep(0.01)
+        bound = oauth.CALLBACK_READ_TIMEOUT_SECONDS / 2
+        closer = threading.Thread(target=listener.close)
+        closer.start()
+        closer.join(bound)
+        assert not closer.is_alive()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=2)
+        if closer is not None and closer.is_alive():
+            closer.join(oauth.CALLBACK_READ_TIMEOUT_SECONDS + 1)
         listener.close()
 
 
@@ -1179,6 +1397,59 @@ def test_concurrent_first_sign_in_keeps_the_session_saved_first(
     saved = store.load()
     assert saved is not None and saved.access_token == "other-access"
     assert any("finished first" in m for m in messages)
+
+
+def test_concurrent_first_sign_in_rejects_a_plan_disabled_session(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """A stored plan-disabled record is not a usable session to keep."""
+    messages: list[str] = []
+
+    def _open(url: str) -> None:
+        store.save(
+            oauth.ChatGptCredential(
+                client_id="disabled-issued-client",
+                ext_agent_host_id=store.host_id(),
+                issuer="https://auth.example",
+                subject="disabled-sub",
+                email=None,
+                id_token="disabled-id",
+                access_token="disabled-access",
+                refresh_token="disabled-refresh",
+                token_type="Bearer",
+                expires_in=3600,
+                expires_at=time.time() + 3600,
+                scopes=["openid", "email", "profile"],
+                saved_at="2026-11-30T00:00:00Z",
+            )
+        )
+        fake.authorize(url)
+
+    with fake.client() as http:
+        result = oauth.sign_in(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            open_browser=_open,
+            port=0,
+            timeout_seconds=10,
+            notify=messages.append,
+            listener_factory=fake.listener_factory,
+        )
+    assert result.has_plan_usage()
+    assert result.client_id == fake.issued_client_id
+    assert result.access_token != "disabled-access"
+    assert not any("finished first" in message for message in messages)
+    saved = store.load()
+    assert saved is not None
+    assert saved.client_id == result.client_id
+    assert saved.access_token == result.access_token
+    assert saved.has_plan_usage()
+    with fake.client() as http:
+        token = oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        ).access_token()
+    assert token == result.access_token
 
 
 def test_failed_first_sign_in_does_not_overwrite_a_concurrent_session(
