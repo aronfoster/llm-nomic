@@ -100,6 +100,7 @@ def llm_retry_loop(
             raise
         if log_usage is not None:
             log_usage(result)
+        result.check_provider_stop()
         response_text = result.text
         finish_reason = observed_finish_reason(result.raw_response)
         # Reasoning models can spend the whole output cap on hidden

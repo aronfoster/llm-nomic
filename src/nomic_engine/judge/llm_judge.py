@@ -496,6 +496,7 @@ class LLMJudge(BaseJudge):
             )
             raise
         self._log_usage(result, "memory_update")
+        result.check_provider_stop()
         response = result.text
 
         if response is None:

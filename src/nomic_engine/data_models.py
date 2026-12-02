@@ -525,6 +525,10 @@ class JudgeDecisions(BaseModel):
 # --- LLM API Result and Token Usage Models ---
 
 
+class ProviderStopped(Exception):
+    """Provider requires operator action. Propagate through game fallbacks."""
+
+
 @dataclass
 class CompletionResult:
     """Result of a single LLM API call.
@@ -542,6 +546,12 @@ class CompletionResult:
     # before the refresh retry. The usage logger writes these rows. The
     # live guard must not count them again.
     prior_attempts: tuple["CompletionResult", ...] = ()
+    provider_call_sent: bool = True
+    stop_reason: str | None = None
+
+    def check_provider_stop(self) -> None:
+        if self.stop_reason:
+            raise ProviderStopped(self.stop_reason)
 
 
 class TokenUsageRecord(BaseModel):

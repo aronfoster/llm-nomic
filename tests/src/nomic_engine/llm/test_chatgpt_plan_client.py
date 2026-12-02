@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 
 import httpx
 import pytest
@@ -11,6 +11,7 @@ import pytest
 from src.nomic_engine.data_models import (
     ChatMessage,
     ModelDefinition,
+    ProviderStopped,
     UsageBudget,
 )
 from src.nomic_engine.llm import api_clients
@@ -98,7 +99,7 @@ def _client(
     return OpenAIChatGptPlanApiClient(
         MODEL,
         tokens or Tokens(),
-        http_client=httpx.Client(transport=httpx.MockTransport(server)),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(server)),
         **kw,
     )
 
@@ -229,7 +230,7 @@ def test_factory_builds_budgeted_client_when_registered() -> None:
         assert isinstance(client, api_clients.BudgetedApiClient)
         inner = client._inner
         assert isinstance(inner, OpenAIChatGptPlanApiClient)
-        inner._http = httpx.Client(
+        inner._http = httpx.AsyncClient(
             transport=httpx.MockTransport(
                 Server([httpx.Response(200, content=_completed())])
             )
@@ -256,6 +257,7 @@ def test_response_incomplete_is_not_a_successful_completion() -> None:
                 "id": "resp_1",
                 "status": "incomplete",
                 "incomplete_details": {"reason": "max_output_tokens"},
+                "usage": {"input_tokens": 9, "output_tokens": 3},
             },
         },
     )
@@ -263,6 +265,7 @@ def test_response_incomplete_is_not_a_successful_completion() -> None:
     result = _client(server).get_completion(MESSAGES)
     assert result.text is None
     assert result.error_kind == "api_error"
+    assert api_clients.observe_token_usage(result, PROVIDER) == (True, 9, 3)
 
 
 def test_stream_error_event_reads_top_level_code() -> None:
@@ -297,7 +300,7 @@ def test_response_failed_reads_nested_error_code() -> None:
     assert _client(server).get_completion(MESSAGES).error_kind == "quota"
 
 
-class _RecordingClient(httpx.Client):
+class _RecordingClient(httpx.AsyncClient):
     def __init__(self, server: Server) -> None:
         super().__init__(
             transport=httpx.MockTransport(server),
@@ -326,35 +329,27 @@ def test_default_client_has_no_timeout_and_is_shared() -> None:
     assert first._http.timeout == httpx.Timeout(None)
 
 
-class _Clock:
-    """``early`` for the first ``keep`` reads, then ``late``."""
+def test_per_call_timeout_cancels_even_before_a_complete_sse_line() -> None:
+    import anyio
 
-    def __init__(self, keep: int, early: float, late: float) -> None:
-        self._keep = keep
-        self._early = early
-        self._late = late
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
 
-    def __call__(self) -> float:
-        if self._keep > 0:
-            self._keep -= 1
-            return self._early
-        return self._late
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"data:"
+            await anyio.sleep_forever()
+            yield b"never"
 
+        async def aclose(self) -> None:
+            self.closed = True
 
-def test_per_call_timeout_is_wall_clock_across_sse_lines() -> None:
-    server = Server([httpx.Response(200, content=_completed())])
-    http = _RecordingClient(server)
-    # start, then the deadline sample, then the first SSE line is late.
-    result = OpenAIChatGptPlanApiClient(
-        MODEL,
-        Tokens(),
-        call_options=LlmCallOptions(per_call_timeout_seconds=30),
-        http_client=http,
-        clock=_Clock(keep=2, early=0.0, late=50.0),
+    stream = SlowStream()
+    server = Server([httpx.Response(200, stream=stream)])
+    result = _client(
+        server, call_options=LlmCallOptions(per_call_timeout_seconds=0.05)
     ).get_completion(MESSAGES)
-    assert result.text is None
-    assert result.error_kind == "timeout"
-    assert http.seen == [30]
+    assert result.text is None and result.error_kind == "timeout"
+    assert stream.closed
 
 
 def test_stream_inside_the_per_call_timeout_succeeds() -> None:
@@ -378,7 +373,7 @@ def _budgeted(
     assert isinstance(client, api_clients.BudgetedApiClient)
     inner = client._inner
     assert isinstance(inner, OpenAIChatGptPlanApiClient)
-    inner._http = httpx.Client(transport=httpx.MockTransport(server))
+    inner._http = httpx.AsyncClient(transport=httpx.MockTransport(server))
     return client, guard, tokens
 
 
@@ -527,7 +522,7 @@ def test_terminal_plan_errors_are_not_retried(status: int, code: str) -> None:
     if status == 401:
         replies = [httpx.Response(401)] + [httpx.Response(403, json=err)] * 3
     server = Server(replies)
-    with pytest.raises(RuntimeError, match="retry cannot fix"):
+    with pytest.raises(ProviderStopped, match="retry cannot fix"):
         _retry(_client(server))
     assert len(server.requests) == (2 if status == 401 else 1)
 
@@ -535,7 +530,7 @@ def test_terminal_plan_errors_are_not_retried(status: int, code: str) -> None:
 def test_refreshed_token_rejected_again_is_not_retried() -> None:
     tokens = Tokens()
     server = Server([httpx.Response(401)] * 6)
-    with pytest.raises(RuntimeError, match="retry cannot fix"):
+    with pytest.raises(ProviderStopped, match="retry cannot fix"):
         _retry(_client(server, tokens))
     assert len(server.requests) == 2 and tokens.refreshes == 1
 
@@ -679,3 +674,69 @@ def test_refreshed_bare_401_is_unauthorized_and_terminal() -> None:
     error = _refreshed_401_error(httpx.Response(401))
     assert error.code == "unauthorized" and error.terminal is True
     assert error.body_shape == "empty"
+
+
+@pytest.mark.parametrize(
+    "stage, expected", [("access_token", 0), ("force_refresh", 1)]
+)
+def test_auth_failure_counts_only_sent_responses(
+    stage: str,
+    expected: int,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from src.nomic_engine.utils.token_usage_logger import TokenUsageLogger
+
+    server = Server([httpx.Response(401)])
+    budget = UsageBudget(max_calls_per_game=2, max_total_tokens_per_game=100)
+    client, guard, tokens = _budgeted(server, budget)
+
+    def unavailable(*_args: object) -> str:
+        raise ConnectionError("auth unavailable")
+
+    monkeypatch.setattr(tokens, stage, unavailable)
+    try:
+        result = client.get_completion(MESSAGES)
+        assert result.error_kind == "api_error"
+        path = tmp_path / "usage.jsonl"
+        api_clients.log_token_usage(
+            TokenUsageLogger(path), result, MODEL, "vote", 1, "Ada"
+        )
+        restored = UsageBudgetGuard(budget, log_path=path)
+        assert (
+            len(server.requests) == guard.calls == restored.calls == expected
+        )
+        assert guard.zero_token_calls == restored.zero_token_calls == expected
+        guard.before_call()
+        restored.before_call()
+    finally:
+        api_clients.clear_chatgpt_plan_token_provider()
+
+
+@pytest.mark.parametrize("kind", ["error", "response.failed"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "subscription_sharing_unsupported_capability",
+        "subscription_sharing_usage_limit_exceeded",
+    ],
+)
+def test_stream_refusal_stops_game(kind: str, code: str) -> None:
+    error = {"code": code, "message": "refusal"}
+    event = (
+        dict(type=kind, **error)
+        if kind == "error"
+        else {"type": kind, "response": {"error": error}}
+    )
+    server = Server([httpx.Response(200, content=_sse(event))])
+    with pytest.raises(ProviderStopped):
+        _retry(_client(server))
+    assert len(server.requests) == 1
+
+
+def test_malformed_frame_cannot_turn_partial_text_into_a_move() -> None:
+    body = b"data: not-json\n\n" + _completed(text="valid-looking suffix")
+    result = _client(
+        Server([httpx.Response(200, content=body)])
+    ).get_completion(MESSAGES)
+    assert result.text is None and result.error_kind == "api_error"

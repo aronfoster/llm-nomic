@@ -39,11 +39,14 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Protocol
+from typing import Any, AsyncIterator, Callable, Protocol
 
 import httpx
+from anyio import fail_after
+from anyio.from_thread import BlockingPortal, start_blocking_portal
 
 from ..data_models import ChatMessage, CompletionResult, ModelDefinition
 from ..usage_budget import (
@@ -61,19 +64,30 @@ RESPONSES_URL = "https://api.openai.com/v1/responses"
 # use a 5s timeout and would never be closed. ``timeout=None`` matches
 # the other providers, which send no timeout unless the game set one.
 # Closed when the process exits.
-_SHARED_HTTP: httpx.Client | None = None
+_SHARED_HTTP: httpx.AsyncClient | None = None
+_PORTAL: BlockingPortal | None = None
+_NETWORK_LOCK = threading.RLock()
 
 
-def _shared_http_client() -> httpx.Client:
-    """Return the process-wide client, creating it on first use."""
+def _network_portal() -> BlockingPortal:
+    """Run cancellable HTTP I/O for the synchronous game engine."""
+    global _PORTAL
+    with _NETWORK_LOCK:
+        if _PORTAL is None:
+            context = start_blocking_portal()
+            _PORTAL = context.__enter__()
+            atexit.register(context.__exit__, None, None, None)
+        return _PORTAL
+
+
+def _shared_http_client() -> httpx.AsyncClient:
     global _SHARED_HTTP
-    existing = _SHARED_HTTP
-    if existing is not None:
-        return existing
-    client = httpx.Client(timeout=None)
-    atexit.register(client.close)
-    _SHARED_HTTP = client
-    return client
+    with _NETWORK_LOCK:
+        if _SHARED_HTTP is None:
+            portal = _network_portal()
+            _SHARED_HTTP = httpx.AsyncClient(timeout=None)
+            atexit.register(portal.call, _SHARED_HTTP.aclose)
+        return _SHARED_HTTP
 
 
 # Documented as rejected on this route. Never sent.
@@ -158,20 +172,12 @@ class ChatGptPlanError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
-        self.terminal = terminal
+        self.terminal = terminal or code in TERMINAL_ERROR_CODES
         self.request_id = request_id
         self.body_shape = body_shape
         self.detail = detail
         self.param = param
-
-
-class PerCallTimeout(ChatGptPlanError):
-    """Raised when an SSE stream outlives ``per_call_timeout_seconds``.
-
-    ``classify_provider_error`` treats a type name containing "timeout"
-    as a timeout. httpx applies its timeout per read, so a steady stream
-    needs this wall-clock check as well.
-    """
+        self.response_result: ResponsesResult | None = None
 
 
 @dataclass
@@ -218,7 +224,7 @@ def build_request_body(
 
 
 def _int_or_none(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return int(value)
 
@@ -239,31 +245,22 @@ def _usage_from(payload: Any) -> ResponsesUsage | None:
     return out
 
 
-def _sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
-    """Yield JSON ``data:`` payloads from a server-sent event stream."""
+async def _sse_events(
+    lines: AsyncIterator[str],
+) -> AsyncIterator[dict[str, Any]]:
+    """Read one SSE data frame at a time. Corrupt text must fail the call."""
     data: list[str] = []
-    for line in lines:
-        if line == "":
-            if data:
-                joined = "\n".join(data)
-                data = []
-                if joined.strip() == "[DONE]":
-                    return
-                try:
-                    event = json.loads(joined)
-                except ValueError:
-                    continue
-                if isinstance(event, dict):
-                    yield event
-            continue
+    async for line in lines:
         if line.startswith("data:"):
             data.append(line[5:].lstrip())
-    if data:
-        try:
-            event = json.loads("\n".join(data))
-        except ValueError:
-            return
-        if isinstance(event, dict):
+        elif not line and data:
+            joined = "\n".join(data)
+            data.clear()
+            if joined.strip() == "[DONE]":
+                return
+            event = json.loads(joined)
+            if not isinstance(event, dict):
+                raise ValueError("Invalid Responses stream event")
             yield event
 
 
@@ -294,7 +291,7 @@ def _failed_event_code(event: dict[str, Any]) -> str | None:
     return None
 
 
-def parse_stream(lines: Iterator[str]) -> ResponsesResult:
+async def parse_stream(lines: AsyncIterator[str]) -> ResponsesResult:
     """Collect text deltas and the final ``response.completed`` event.
 
     ``response.incomplete`` is a failure: a partial proposal must not be
@@ -303,8 +300,7 @@ def parse_stream(lines: Iterator[str]) -> ResponsesResult:
     """
     result = ResponsesResult()
     parts: list[str] = []
-    completed = False
-    for event in _sse_events(lines):
+    async for event in _sse_events(lines):
         kind = str(event.get("type", ""))
         result.events.append(kind)
         if kind == "response.output_text.delta":
@@ -313,32 +309,49 @@ def parse_stream(lines: Iterator[str]) -> ResponsesResult:
                 parts.append(delta)
         elif kind == "response.completed":
             response = event.get("response")
-            if isinstance(response, dict):
-                rid = response.get("id")
-                result.id = rid if isinstance(rid, str) else None
-                status = response.get("status")
-                result.status = status if isinstance(status, str) else kind
-                details = response.get("incomplete_details")
-                if isinstance(details, dict):
-                    reason = details.get("reason")
-                    if isinstance(reason, str):
-                        result.incomplete_reason = reason
-                result.usage = _usage_from(response.get("usage"))
-            completed = True
+            if (
+                not isinstance(response, dict)
+                or response.get("status") != "completed"
+            ):
+                raise ValueError("Malformed response.completed event")
+            rid = response.get("id")
+            result.id = rid if isinstance(rid, str) else None
+            status = response.get("status")
+            result.status = status if isinstance(status, str) else kind
+            details = response.get("incomplete_details")
+            if isinstance(details, dict):
+                reason = details.get("reason")
+                if isinstance(reason, str):
+                    result.incomplete_reason = reason
+            result.usage = _usage_from(response.get("usage"))
+            result.text = "".join(parts)
+            return result
         elif kind == "response.incomplete":
             reason = _incomplete_reason(event)
             detail = f": {reason}" if reason else ""
-            raise ChatGptPlanError(
+            error = ChatGptPlanError(
                 f"Response incomplete{detail}",
                 status_code=None,
                 code="response_incomplete",
             )
+            response = event.get("response")
+            if isinstance(response, dict):
+                rid = response.get("id")
+                error.response_result = ResponsesResult(
+                    id=rid if isinstance(rid, str) else None,
+                    status="incomplete",
+                    incomplete_reason=reason,
+                    usage=_usage_from(response.get("usage")),
+                )
+            raise error
         elif kind == "error":
             code = event.get("code")
             message = event.get("message")
             code_str = code if isinstance(code, str) else None
             message_str = message if isinstance(message, str) else None
-            detail = message_str or code_str or "unknown_error"
+            detail = code_str or "unknown_error"
+            if message_str:
+                detail += f": {_short(message_str)}"
             raise ChatGptPlanError(
                 f"Response stream error: {detail}",
                 status_code=None,
@@ -351,14 +364,11 @@ def parse_stream(lines: Iterator[str]) -> ResponsesResult:
                 status_code=None,
                 code=code_str,
             )
-    if not completed:
-        raise ChatGptPlanError(
-            "Stream ended without response.completed",
-            status_code=None,
-            code="stream_incomplete",
-        )
-    result.text = "".join(parts)
-    return result
+    raise ChatGptPlanError(
+        "Stream ended without response.completed",
+        status_code=None,
+        code="stream_incomplete",
+    )
 
 
 def _short(text: str) -> str:
@@ -459,7 +469,7 @@ def _refreshed_401_error(response: httpx.Response) -> ChatGptPlanError:
 class OpenAIChatGptPlanApiClient:
     """``ApiClientProtocol`` implementation for ChatGPT plan usage.
 
-    Production instances share one ``httpx.Client`` (``timeout=None``),
+    Production instances share one ``httpx.AsyncClient`` (``timeout=None``),
     closed at process exit. Tests may inject ``http_client`` and
     ``clock``.
     """
@@ -470,7 +480,7 @@ class OpenAIChatGptPlanApiClient:
         token_provider: AccessTokenProvider,
         call_options: LlmCallOptions | None = None,
         *,
-        http_client: httpx.Client | None = None,
+        http_client: httpx.AsyncClient | None = None,
         url: str = RESPONSES_URL,
         usage_guard: UsageBudgetGuard | None = None,
         clock: Callable[[], float] | None = None,
@@ -527,52 +537,35 @@ class OpenAIChatGptPlanApiClient:
             client_latency_ms=max(0, elapsed),
         )
 
-    def _iter_lines(
-        self, response: httpx.Response, deadline: float | None
-    ) -> Iterator[str]:
-        for line in response.iter_lines():
-            if deadline is not None and self._clock() >= deadline:
-                raise PerCallTimeout(
-                    "Stream exceeded per_call_timeout_seconds",
-                    status_code=None,
-                    code=None,
-                )
-            yield line
-
-    def _post(
-        self,
-        token: str,
-        body: dict[str, Any],
-        *,
-        refresh_on_401: bool = True,
+    async def _post(
+        self, token: str, body: dict[str, Any], refresh_on_401: bool
     ) -> ResponsesResult | int:
-        """Send one request. ``401`` asks the caller to refresh once.
-
-        With ``refresh_on_401=False`` (the request after a refresh) a 401
-        raises a terminal error that keeps the response's code, body
-        shape, detail and request ID, such as
-        ``subscription_sharing_invalid_user``.
+        """Cancel the entire HTTP exchange on timeout, including headers
+        and a stream that never yields a complete line. Context exit releases
+        the connection before control returns to the synchronous caller.
         """
         timeout = self._options.per_call_timeout_seconds
-        deadline = None if timeout is None else self._clock() + timeout
-        with self._http.stream(
-            "POST",
-            self._url,
-            json=body,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "text/event-stream",
-            },
-            timeout=(httpx.USE_CLIENT_DEFAULT if timeout is None else timeout),
-        ) as response:
-            if response.status_code == 401:
-                if not refresh_on_401:
-                    raise _refreshed_401_error(response)
-                response.read()
-                return 401
-            if response.status_code != 200:
-                raise _error_from(response)
-            return parse_stream(self._iter_lines(response, deadline))
+        with fail_after(timeout):
+            async with self._http.stream(
+                "POST",
+                self._url,
+                json=body,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "text/event-stream",
+                },
+                timeout=(
+                    httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
+                ),
+            ) as response:
+                if response.status_code == 401 and refresh_on_401:
+                    return 401
+                if response.status_code != 200:
+                    await response.aread()
+                    if response.status_code == 401:
+                        raise _refreshed_401_error(response)
+                    raise _error_from(response)
+                return await parse_stream(response.aiter_lines())
 
     def get_completion(
         self, messages: list[ChatMessage], *, use_cache_control: bool = True
@@ -582,14 +575,23 @@ class OpenAIChatGptPlanApiClient:
         start = self._clock()
         body = build_request_body(self.model_id_for_api, messages)
         rejected: tuple[CompletionResult, ...] = ()
+        sent = False
         try:
             token = self._tokens.access_token()
-            outcome = self._post(token, body)
+            portal = _network_portal()
+            if self._usage_guard is not None:
+                self._usage_guard.before_call()
+            sent = True
+            outcome = portal.call(self._post, token, body, True)
             if outcome == 401:
                 rejected = (self._rejected_401(start),)
+                sent = False
                 self._admit_refresh_retry()
                 token = self._tokens.force_refresh(token)
-                outcome = self._post(token, body, refresh_on_401=False)
+                if self._usage_guard is not None:
+                    self._usage_guard.before_call()
+                sent = True
+                outcome = portal.call(self._post, token, body, False)
             assert isinstance(outcome, ResponsesResult)
             return CompletionResult(
                 text=outcome.text,
@@ -610,7 +612,25 @@ class OpenAIChatGptPlanApiClient:
                 started=start,
                 timeout_seconds=self._options.per_call_timeout_seconds,
             )
+            if isinstance(exc, ChatGptPlanError):
+                failed.raw_response = exc.response_result
+            failed.provider_call_sent = sent
             failed.prior_attempts = rejected
+            if failed.error_kind == "terminal":
+                failed.stop_reason = (
+                    f"Provider refused the request; a retry cannot fix it: "
+                    f"{exc}"
+                )
+            elif (
+                getattr(exc, "code", None)
+                == "subscription_sharing_usage_limit_exceeded"
+            ):
+                failed.stop_reason = (
+                    "ChatGPT plan usage limit reached. "
+                    "Check ChatGPT Settings → Usage."
+                )
+            if sent and getattr(exc, "status_code", None) == 401:
+                failed.raw_response = self._rejected_401(start).raw_response
             return failed
 
 

@@ -943,6 +943,8 @@ def log_token_usage(
     the row does not call the guard again.
     """
     for attempt in (*result.prior_attempts, result):
+        if not attempt.provider_call_sent:
+            continue
         usage_logger.log(
             build_token_usage_record(
                 result=attempt,
@@ -1042,6 +1044,8 @@ class BudgetedApiClient:
                 output_tokens=None,
             )
             raise
+        if not result.provider_call_sent:
+            return result
         try:
             available, input_tokens, output_tokens = observe_token_usage(
                 result, self._provider
