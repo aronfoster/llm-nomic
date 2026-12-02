@@ -34,6 +34,7 @@ import base64
 import contextlib
 import dataclasses
 import datetime
+import errno
 import hashlib
 import hmac
 import http.server
@@ -48,7 +49,7 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator
 
 import httpx
 import jwt
@@ -207,6 +208,8 @@ class ChatGptCredential:
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "ChatGptCredential":
         names = {f.name for f in dataclasses.fields(cls)}
+        if not isinstance(data, dict):
+            raise ValueError("Credential record must be an object")
         return cls(**{k: v for k, v in data.items() if k in names})
 
     def __repr__(self) -> str:  # never print tokens
@@ -597,7 +600,7 @@ class LoopbackListener:
     call by the whole read timeout.
     """
 
-    def __init__(self, port: int = DEFAULT_CALLBACK_PORT) -> None:
+    def __init__(self, port: int | None = None) -> None:
         self._result: dict[str, str] | None = None
         self._expected_state: str | None = None
         self._event = threading.Event()
@@ -624,16 +627,18 @@ class LoopbackListener:
                 query = dict(urllib.parse.parse_qsl(parsed.query))
                 accepted = listener._take_callback(query)
                 body = _ACCEPTED_PAGE if accepted else _IGNORED_PAGE
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
                 # ``sign_in`` closes this socket as soon as ``wait``
                 # returns. Flush the page first, then wake it. A client
                 # that goes away mid-write still wakes ``wait``: the
                 # code is already recorded, and leaving it unsignaled
                 # would hang the attempt until the callback timeout.
                 try:
+                    self.send_response(200)
+                    self.send_header(
+                        "Content-Type", "text/html; charset=utf-8"
+                    )
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
                     self.wfile.write(body)
                     self.wfile.flush()
                 finally:
@@ -663,12 +668,20 @@ class LoopbackListener:
                 return
 
         self.handler_class = Handler
+        bind_port = DEFAULT_CALLBACK_PORT if port is None else port
         try:
             self._server = http.server.HTTPServer(
-                ("127.0.0.1", port), self.handler_class
+                ("127.0.0.1", bind_port),
+                self.handler_class,
             )
-        except OSError:
-            # Only the port may vary between sign-ins.
+        except OSError as exc:
+            if port is not None or exc.errno != errno.EADDRINUSE:
+                raise ChatGptAuthError(
+                    f"Cannot bind callback port {bind_port} "
+                    f"on 127.0.0.1 ({exc.strerror}). For an SSH forward, "
+                    "use --port N and ssh -L N:127.0.0.1:N."
+                ) from None
+            # Only the implicit default may fall back when busy.
             self._server = http.server.HTTPServer(
                 ("127.0.0.1", 0), self.handler_class
             )
@@ -782,7 +795,7 @@ def _post_token(
         raise TransientAuthError(
             f"Token endpoint unreachable: {type(exc).__name__}"
         ) from None
-    if response.status_code >= 500:
+    if response.status_code >= 500 or response.status_code == 429:
         raise TransientAuthError(
             f"Token endpoint returned HTTP {response.status_code}."
         )
@@ -863,9 +876,12 @@ class IdTokenValidator:
             jwks_uri = self._discovery().get("jwks_uri")
             if not isinstance(jwks_uri, str):
                 raise ChatGptAuthError("OpenID configuration has no jwks_uri.")
-            self._jwks = jwt.PyJWKSet.from_dict(
-                _get_json(self._http, jwks_uri, "JWKS")
-            )
+            data = _get_json(self._http, jwks_uri, "JWKS")
+            if not isinstance(data, dict) or not isinstance(
+                data.get("keys"), list
+            ):
+                raise ChatGptAuthError("JWKS has no key list.")
+            self._jwks = jwt.PyJWKSet.from_dict(data)
         return self._jwks
 
     def revocation_endpoint(self) -> str | None:
@@ -906,10 +922,10 @@ class IdTokenValidator:
 
 
 def _scopes(token_data: dict[str, Any], fallback: list[str]) -> list[str]:
-    scope = token_data.get("scope")
-    if isinstance(scope, str) and scope.strip():
-        return sorted(scope.split())
-    return list(fallback)
+    if "scope" not in token_data:
+        return list(fallback)
+    scope = token_data["scope"]
+    return sorted(scope.split()) if isinstance(scope, str) else []
 
 
 def _expiry(token_data: dict[str, Any], now: float) -> tuple[int, float]:
@@ -946,16 +962,35 @@ def _refuse_pending_sign_in(credential: ChatGptCredential | None) -> None:
         raise ChatGptAuthError(_PENDING_SIGN_IN_REFUSAL)
 
 
+def _check_login_snapshot(
+    previous: ChatGptCredential | None, current: ChatGptCredential | None
+) -> None:
+    """Reject a concurrent logout or login while allowing refresh rotation.
+
+    Each login verifies its own nonce-bound ID token. Rotation preserves
+    that token and logout clears it.
+    """
+    _refuse_pending_sign_in(current)
+    if previous is not None and (
+        current is None
+        or (current.client_id, current.id_token)
+        != (previous.client_id, previous.id_token)
+    ):
+        raise ChatGptAuthError(
+            "Saved sign-in changed during login. Run login again."
+        )
+
+
 def sign_in(
     store: CredentialStore,
     *,
     endpoints: OAuthEndpoints = PRODUCTION_ENDPOINTS,
     http: httpx.Client | None = None,
     open_browser: Callable[[str], Any] | None = None,
-    port: int = DEFAULT_CALLBACK_PORT,
+    port: int | None = None,
     timeout_seconds: float = 300.0,
     notify: Callable[[str], None] = print,
-    listener_factory: Callable[[int], Any] = LoopbackListener,
+    listener_factory: Callable[[int], Any] | None = None,
 ) -> ChatGptCredential:
     """Run the browser sign-in once and save the credential file.
 
@@ -985,12 +1020,18 @@ def sign_in(
 
         open_browser = webbrowser.open
     try:
-        host_id = store.host_id()
         previous = store.load()
         _refuse_pending_sign_in(previous)
         issued = previous.client_id if previous else None
-        listener = listener_factory(port)
+        listener = (
+            LoopbackListener(port)
+            if listener_factory is None
+            else listener_factory(
+                DEFAULT_CALLBACK_PORT if port is None else port
+            )
+        )
         try:
+            host_id = store.host_id()
             attempt = new_attempt(listener.redirect_uri)
             expect_state = getattr(listener, "expect_state", None)
             if expect_state is not None:
@@ -1042,6 +1083,8 @@ def sign_in(
                     "saved registration. Use a different config directory "
                     "for it."
                 )
+            # SIWC requires plan permission from the token response. A
+            # requested scope or a browser callback is not proof of consent.
             scopes = _scopes(token_data, [])
             now = _utc_now()
             expires_in, expires_at = _expiry(token_data, now)
@@ -1119,7 +1162,7 @@ def _retain_plan_disabled_sign_in(
     _refuse_pending_sign_in(previous)
     with store.refresh_lock():
         current = store.load()
-        _refuse_pending_sign_in(current)
+        _check_login_snapshot(previous, current)
         if (
             previous is None
             and current is not None
@@ -1153,7 +1196,7 @@ def _commit_sign_in(
     _refuse_pending_sign_in(previous)
     with store.refresh_lock():
         current = store.load()
-        _refuse_pending_sign_in(current)
+        _check_login_snapshot(previous, current)
         if (
             previous is None
             and current is not None
@@ -1365,38 +1408,28 @@ def sign_out(
         revoked = current.refresh_token is None
         if current.refresh_token:
             delay = REVOKE_BACKOFF_INITIAL_SECONDS
-            last_transient: TransientAuthError | None = None
+            # Disable local use before the first network operation. If the
+            # process is interrupted, the next logout can resume revocation.
+            current.access_token = None
+            current.id_token = None
+            current.revocation_pending = True
+            store.save(current)
             for attempt in range(REVOKE_MAX_ATTEMPTS):
                 try:
                     revoked = _revoke_refresh_token(http, endpoints, current)
+                    break
                 except TransientAuthError as exc:
-                    last_transient = exc
-                    if attempt + 1 >= REVOKE_MAX_ATTEMPTS:
-                        break
+                    if attempt + 1 == REVOKE_MAX_ATTEMPTS:
+                        raise TransientAuthError(
+                            "Remote revocation was not confirmed after "
+                            f"retries ({exc}). "
+                            "The access token was disabled; run logout again."
+                        ) from None
                     _wait_backoff(delay, sleep=sleep, clock=clock)
                     delay = min(delay * 2, REVOKE_BACKOFF_MAX_SECONDS)
-                    continue
                 except ChatGptAuthError:
                     revoked = False
                     break
-                last_transient = None
-                break
-            if last_transient is not None:
-                # Stop local use, but keep the refresh token. OpenAI's
-                # profiles-and-sessions guidance says not to keep
-                # sending requests while revocation is unconfirmed, and
-                # not to forget the refresh token when the remote call
-                # never succeeded.
-                current.access_token = None
-                current.id_token = None
-                current.revocation_pending = True
-                store.save(current)
-                raise TransientAuthError(
-                    "Remote revocation was not confirmed after "
-                    f"retries ({last_transient}). The access token "
-                    "was disabled; the refresh token was kept so "
-                    "sign-out can be retried."
-                ) from None
         current.access_token = None
         current.refresh_token = None
         current.id_token = None
@@ -1423,7 +1456,6 @@ class ChatGptTokenProvider:
         self._endpoints = endpoints
         self._http = http or httpx.Client(timeout=30.0)
         self._lock = threading.Lock()
-        self._credential: Optional[ChatGptCredential] = None
 
     def _current(self) -> ChatGptCredential:
         """Load the saved sign-in on every call.
@@ -1437,17 +1469,14 @@ class ChatGptTokenProvider:
         """
         loaded = self._store.load()
         if loaded is not None and loaded.revocation_pending:
-            self._credential = None
             raise ReauthRequired(
                 "Saved sign-in is pending revocation. Run sign-out again."
             )
         if loaded is None or not loaded.access_token:
-            self._credential = None
             raise ReauthRequired(
                 "No usable ChatGPT sign-in. Run the login command first."
             )
-        self._credential = self._require_plan_usage(loaded)
-        return self._credential
+        return self._require_plan_usage(loaded)
 
     @staticmethod
     def _require_plan_usage(
@@ -1488,9 +1517,7 @@ class ChatGptTokenProvider:
         inference, so it is refused as needing a new sign-in instead of
         being sent and rejected.
         """
-        self._credential = None
         refreshed = refresh_credential(
             self._store, stale, endpoints=self._endpoints, http=self._http
         )
-        self._credential = self._require_plan_usage(refreshed)
-        return self._credential
+        return self._require_plan_usage(refreshed)

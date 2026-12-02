@@ -692,18 +692,6 @@ class _ManualClock:
         self.now += delay
 
 
-def _assert_sign_in_kept(
-    store: oauth.CredentialStore, cred: oauth.ChatGptCredential
-) -> None:
-    saved = store.load()
-    assert saved is not None
-    assert saved.access_token == cred.access_token
-    assert saved.refresh_token == cred.refresh_token
-    assert saved.id_token == cred.id_token
-    assert saved.client_id == cred.client_id
-    assert saved.revocation_pending is False
-
-
 def _assert_revocation_pending(
     store: oauth.CredentialStore, cred: oauth.ChatGptCredential
 ) -> None:
@@ -734,7 +722,7 @@ def test_sign_out_retries_discovery_then_revokes(
     discoveries = fake.discovery_requests
 
     def sleep(delay: float) -> None:
-        _assert_sign_in_kept(store, cred)
+        _assert_revocation_pending(store, cred)
         clock.sleep(delay)
         if len(clock.delays) == 2:
             fake.discovery_status = 200
@@ -1873,3 +1861,107 @@ def test_first_sign_in_commit_waits_and_keeps_the_other_registration(
             if proc.is_alive():
                 proc.terminate()
                 proc.join(2)
+
+
+def test_disconnected_browser_still_delivers_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener = oauth.LoopbackListener(0)
+    try:
+        listener.expect_state("ok")
+
+        def disconnected(_handler: object) -> None:
+            raise BrokenPipeError
+
+        monkeypatch.setattr(
+            listener.handler_class, "end_headers", disconnected
+        )
+        with contextlib.ExitStack() as sockets:
+            client, server = socket.socketpair()
+            sockets.enter_context(client)
+            sockets.enter_context(server)
+            client.sendall(
+                b"GET /auth/callback?state=ok&code=received HTTP/1.0\r\n\r\n"
+            )
+            listener.handler_class(server, ("127.0.0.1", 0), listener._server)
+        assert listener.wait(0)["code"] == "received"
+    finally:
+        listener.close()
+
+
+@pytest.mark.parametrize("scope", [None, "", "   ", []])
+def test_only_granted_scopes_enable_the_plan(
+    fake: FakeAuthServer,
+    store: oauth.CredentialStore,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: object,
+) -> None:
+    token = fake.token
+
+    def grant(form: dict[str, str]) -> tuple[int, dict[str, object]]:
+        status, data = token(form)
+        if scope is None:
+            data.pop("scope")
+        else:
+            data["scope"] = scope
+        return status, data
+
+    monkeypatch.setattr(fake, "token", grant)
+    with pytest.raises(oauth.ChatGptAuthError, match="plan usage"):
+        _sign_in(store, fake)
+    saved = store.load()
+    assert saved is not None and saved.subject and not saved.scopes
+    assert oauth._scopes(
+        {} if scope is None else {"scope": scope}, ["old"]
+    ) == (["old"] if scope is None else [])
+
+
+def test_permanent_discovery_result_ends_revocation_retry(
+    fake: FakeAuthServer,
+    store: oauth.CredentialStore,
+) -> None:
+    _sign_in(store, fake)
+    fake.discovery_status = 503
+
+    def recovered(_delay: float) -> None:
+        fake.discovery_status = 401
+
+    with fake.client() as http:
+        assert not oauth.sign_out(
+            store, endpoints=fake.endpoints, http=http, sleep=recovered
+        )
+    saved = store.load()
+    assert saved is not None and not saved.revocation_pending
+    assert saved.access_token is saved.refresh_token is saved.id_token is None
+
+
+@pytest.mark.parametrize(
+    "scopes", ["openid", "openid chatgpt.tokens.use.direct"]
+)
+def test_returning_login_cannot_undo_completed_logout(
+    fake: FakeAuthServer,
+    store: oauth.CredentialStore,
+    scopes: str,
+) -> None:
+    _sign_in(store, fake)
+    with fake.client() as http:
+
+        def browse(url: str) -> None:
+            assert oauth.sign_out(store, endpoints=fake.endpoints, http=http)
+            fake.authorize(url, scope_override=scopes)
+
+        with pytest.raises(
+            oauth.ChatGptAuthError, match="changed during login"
+        ):
+            oauth.sign_in(
+                store,
+                endpoints=fake.endpoints,
+                http=http,
+                open_browser=browse,
+                notify=_silent,
+                listener_factory=fake.listener_factory,
+            )
+    saved = store.load()
+    assert (
+        saved is not None and saved.access_token is saved.refresh_token is None
+    )
