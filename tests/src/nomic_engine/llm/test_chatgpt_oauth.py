@@ -782,6 +782,12 @@ def test_sign_out_keeps_token_when_revocation_stays_down(
         fake.discovery_raw = None
         fake.revoke_status = 200
         fake.revoke_disconnect = False
+        # The previous case left a revocation-pending record. Sign-in
+        # will not replace it. Revoke that token now that the server
+        # answers, then start this case from a new sign-in.
+        pending = store.load()
+        if pending is not None and pending.revocation_pending:
+            assert _sign_out_again(fake, store) is True
         fresh = _sign_in(store, fake)
         assert fresh.refresh_token and fresh.access_token
         fake.discovery_status = 503 if name == "discovery-503" else 200
@@ -928,6 +934,30 @@ def _sign_out_again(
         return oauth.sign_out(store, endpoints=fake.endpoints, http=http)
 
 
+def _leave_revocation_pending(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> oauth.ChatGptCredential:
+    """Sign in, then exhaust revocation so the refresh token stays."""
+    cred = _sign_in(store, fake)
+    assert cred.refresh_token and cred.access_token
+    fake.revoke_status = 503
+    clock = _ManualClock()
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.TransientAuthError, match="not confirmed"),
+    ):
+        oauth.sign_out(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            sleep=clock.sleep,
+            clock=clock.clock,
+        )
+    fake.revoke_status = 200
+    _assert_revocation_pending(store, cred)
+    return cred
+
+
 def test_exhausted_sign_out_blocks_tokens_until_revocation_retries(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
@@ -998,6 +1028,173 @@ def test_revocation_429_is_retried_then_pending(
     assert saved.refresh_token is None
 
 
+def test_sign_in_refuses_while_revocation_is_pending(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """Signing in must not replace the only copy of an unrevoked token.
+
+    The browser is not opened. A later sign-out can still revoke the
+    refresh token that the pending record kept.
+    """
+    cred = _leave_revocation_pending(fake, store)
+    assert cred.refresh_token
+    opened: list[str] = []
+    authorize_before = len(fake.authorize_params)
+    tokens_before = len(fake.token_requests)
+
+    def _open(url: str) -> None:
+        opened.append(url)
+        fake.authorize(url)
+
+    with (
+        fake.client() as http,
+        pytest.raises(
+            oauth.ChatGptAuthError,
+            match="Run sign-out before signing in again",
+        ) as raised,
+    ):
+        oauth.sign_in(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            open_browser=_open,
+            port=0,
+            timeout_seconds=10,
+            notify=_silent,
+            listener_factory=fake.listener_factory,
+        )
+    assert cred.refresh_token not in str(raised.value)
+    assert opened == []
+    assert fake.authorize_params[authorize_before:] == []
+    assert fake.token_requests[tokens_before:] == []
+    _assert_revocation_pending(store, cred)
+    revocations_before = len(fake.revocations)
+    assert _sign_out_again(fake, store) is True
+    assert len(fake.revocations) == revocations_before + 1
+    assert fake.revocations[-1]["token"] == cred.refresh_token
+    saved = store.load()
+    assert saved is not None and saved.revocation_pending is False
+    assert saved.refresh_token is None
+
+
+def test_plan_disabled_sign_in_keeps_pending_refresh_token(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """The plan-disabled save must not drop a pending refresh token.
+
+    ``sign_in`` refuses before the browser when the loaded record is
+    pending, including a grant that would omit plan usage.
+    ``_retain_plan_disabled_sign_in`` and ``_commit_sign_in`` refuse
+    too, so neither save overwrites that token. A previous object that
+    has lost the flag still loses to the pending file.
+    """
+    cred = _leave_revocation_pending(fake, store)
+    assert cred.refresh_token
+    pending = store.load()
+    assert pending is not None and pending.revocation_pending
+    replacement = oauth.ChatGptCredential.from_json(pending.to_json())
+    replacement.revocation_pending = False
+    replacement.refresh_token = "replacement-refresh-token"
+    replacement.access_token = "replacement-access-token"
+    replacement.id_token = "replacement-id-token"
+    replacement.scopes = ["openid", "email"]
+    stale = oauth.ChatGptCredential.from_json(pending.to_json())
+    stale.revocation_pending = False
+    with pytest.raises(
+        oauth.ChatGptAuthError, match="Run sign-out before signing in again"
+    ):
+        oauth._retain_plan_disabled_sign_in(store, replacement, pending)
+    _assert_revocation_pending(store, cred)
+    with pytest.raises(
+        oauth.ChatGptAuthError, match="Run sign-out before signing in again"
+    ):
+        oauth._retain_plan_disabled_sign_in(store, replacement, stale)
+    _assert_revocation_pending(store, cred)
+    with pytest.raises(
+        oauth.ChatGptAuthError, match="Run sign-out before signing in again"
+    ):
+        oauth._commit_sign_in(store, replacement, pending, _silent)
+    _assert_revocation_pending(store, cred)
+    with pytest.raises(
+        oauth.ChatGptAuthError, match="Run sign-out before signing in again"
+    ):
+        oauth._commit_sign_in(store, replacement, stale, _silent)
+    _assert_revocation_pending(store, cred)
+    raw = store.credential_path.read_text(encoding="utf-8")
+    assert "replacement-refresh-token" not in raw
+    assert cred.refresh_token in raw
+
+    opened: list[str] = []
+
+    def _open(url: str) -> None:
+        opened.append(url)
+        fake.authorize(url, scope_override="openid email profile")
+
+    with (
+        fake.client() as http,
+        pytest.raises(
+            oauth.ChatGptAuthError,
+            match="Run sign-out before signing in again",
+        ),
+    ):
+        oauth.sign_in(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            open_browser=_open,
+            port=0,
+            timeout_seconds=10,
+            notify=_silent,
+            listener_factory=fake.listener_factory,
+        )
+    assert opened == []
+    _assert_revocation_pending(store, cred)
+
+
+def test_discovery_429_on_sign_out_is_retried_then_pending(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    """HTTP 429 from discovery is transient, same as revocation.
+
+    A rate limit is not a refusal of the refresh token. Sign-out retries
+    it, then keeps the token as revocation-pending. No revocation
+    request is sent until discovery succeeds.
+    """
+    cred = _sign_in(store, fake)
+    assert cred.refresh_token
+    fake.discovery_status = 429
+    clock = _ManualClock()
+    discoveries = fake.discovery_requests
+    with (
+        fake.client() as http,
+        pytest.raises(oauth.TransientAuthError, match="HTTP 429") as raised,
+    ):
+        oauth.sign_out(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            sleep=clock.sleep,
+            clock=clock.clock,
+        )
+    assert cred.refresh_token not in str(raised.value)
+    delay = oauth.REVOKE_BACKOFF_INITIAL_SECONDS
+    expected: list[float] = []
+    for _attempt in range(oauth.REVOKE_MAX_ATTEMPTS - 1):
+        expected.append(delay)
+        delay = min(delay * 2, oauth.REVOKE_BACKOFF_MAX_SECONDS)
+    assert clock.delays == expected
+    assert fake.discovery_requests == discoveries + oauth.REVOKE_MAX_ATTEMPTS
+    assert fake.revocations == []
+    _assert_provider_refuses_pending(fake, store, cred)
+    before = len(fake.revocations)
+    assert _sign_out_again(fake, store) is True
+    assert len(fake.revocations) == before + 1
+    assert fake.revocations[-1]["token"] == cred.refresh_token
+    saved = store.load()
+    assert saved is not None and saved.revocation_pending is False
+    assert saved.refresh_token is None
+
+
 def test_non_json_token_response_is_an_auth_error(
     fake: FakeAuthServer, store: oauth.CredentialStore
 ) -> None:
@@ -1047,6 +1244,72 @@ def test_loopback_ignores_callback_with_the_wrong_state() -> None:
             listener, "code=real&state=good-state&client_id=abc"
         )
         assert b"sign-in finished" in matched
+        query = listener.wait(1)
+        assert query["code"] == "real"
+        assert query["state"] == "good-state"
+    finally:
+        listener.close()
+
+
+def _read_callback_response(
+    listener: oauth.LoopbackListener, query: str
+) -> bytes:
+    """Drive one callback and read until the server side closes.
+
+    ``socketpair`` stays in-process. The offline guard blocks
+    ``connect``, including loopback.
+    """
+    raw = (
+        f"GET {oauth.CALLBACK_PATH}?{query} HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "\r\n"
+    ).encode()
+    client, server_sock = socket.socketpair()
+    try:
+        client.settimeout(2)
+        client.sendall(raw)
+        client.shutdown(socket.SHUT_WR)
+        listener.handler_class(server_sock, ("127.0.0.1", 0), listener._server)
+        chunks: list[bytes] = []
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        client.close()
+        server_sock.close()
+
+
+def test_callback_completion_page_is_written_before_close() -> None:
+    """The browser gets the full page even if close runs when wait wakes.
+
+    ``sign_in`` calls ``listener.close`` in a ``finally`` as soon as
+    ``wait`` returns, and ``close`` shuts the accepted socket. Closing
+    at the moment the waiter is signaled is that race. The completion
+    page has to already be flushed, or the client reads nothing.
+    """
+    listener = oauth.LoopbackListener(0)
+    try:
+        listener.expect_state("good-state")
+        real_set = listener._event.set
+
+        def close_when_signaled() -> None:
+            listener._close_accepted()
+            real_set()
+
+        listener._event.set = close_when_signaled
+        page = _read_callback_response(
+            listener, "code=real&state=good-state&client_id=abc"
+        )
+        head, separator, body = page.partition(b"\r\n\r\n")
+        assert separator == b"\r\n\r\n"
+        assert head.startswith(b"HTTP/1.0 200")
+        assert f"Content-Length: {len(oauth._ACCEPTED_PAGE)}".encode() in head
+        assert body == oauth._ACCEPTED_PAGE
+        assert b"llm-nomic sign-in finished." in body
+        assert body.endswith(b"</html>")
         query = listener.wait(1)
         assert query["code"] == "real"
         assert query["state"] == "good-state"

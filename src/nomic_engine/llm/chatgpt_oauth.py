@@ -123,7 +123,7 @@ class ReauthRequired(ChatGptAuthError):
 
 
 class TransientAuthError(ChatGptAuthError):
-    """A network failure or 5xx; the saved tokens are kept for a retry.
+    """A network failure, HTTP 429, or HTTP 5xx; tokens stay for a retry.
 
     ``terminal`` is false so that classifier keeps retrying. It is set
     explicitly so a flag on the base class cannot make a network error
@@ -583,6 +583,12 @@ class LoopbackListener:
     answered and ignored, so a stale tab or another local client cannot
     end the sign-in.
 
+    A matching callback is stored before the response is written, and
+    ``wait`` is woken only after that response is flushed. ``sign_in``
+    closes the listener as soon as ``wait`` returns. Waking it earlier
+    lets that close reset the browser connection while the completion
+    page is still being sent.
+
     Each accepted socket has a read timeout. The server is one thread,
     so a client that connects and never finishes the headers would
     otherwise block ``serve_forever``, and ``close`` would wait in
@@ -622,7 +628,17 @@ class LoopbackListener:
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                # ``sign_in`` closes this socket as soon as ``wait``
+                # returns. Flush the page first, then wake it. A client
+                # that goes away mid-write still wakes ``wait``: the
+                # code is already recorded, and leaving it unsignaled
+                # would hang the attempt until the callback timeout.
+                try:
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                finally:
+                    if accepted:
+                        listener._signal_callback()
 
             def setup(self) -> None:
                 super().setup()
@@ -666,14 +682,21 @@ class LoopbackListener:
         self._expected_state = state
 
     def _take_callback(self, query: dict[str, str]) -> bool:
-        """Record ``query`` when it belongs to this attempt."""
+        """Record ``query`` when it belongs to this attempt.
+
+        Does not wake ``wait``. The handler does that after the
+        response is flushed, so ``close`` cannot drop the page.
+        """
         if self._result is not None:
             return False
         if not _callback_matches(query, self._expected_state):
             return False
         self._result = query
-        self._event.set()
         return True
+
+    def _signal_callback(self) -> None:
+        """Wake ``wait`` after the callback response has been flushed."""
+        self._event.set()
 
     @property
     def redirect_uri(self) -> str:
@@ -791,14 +814,21 @@ def _post_token(
 
 
 def _get_json(http: httpx.Client, url: str, what: str) -> Any:
-    """GET JSON. Network errors, HTTP 5xx, and bad bodies are transient."""
+    """GET JSON. Network errors, HTTP 429, HTTP 5xx, and bad bodies.
+
+    HTTP 429 is a rate limit, not a refusal of the saved refresh token.
+    Sign-out discovers the revocation endpoint through here. A 429 or
+    5xx must be ``TransientAuthError`` so the retry and
+    ``revocation_pending`` path runs, the same as revocation itself.
+    Any other HTTP status is a plain auth error.
+    """
     try:
         response = http.get(url, headers={"Accept": "application/json"})
     except httpx.HTTPError as exc:
         raise TransientAuthError(
             f"{what} unreachable: {type(exc).__name__}"
         ) from None
-    if response.status_code >= 500:
+    if response.status_code >= 500 or response.status_code == 429:
         raise TransientAuthError(
             f"{what} returned HTTP {response.status_code}."
         )
@@ -902,6 +932,20 @@ def _earliest(token_data: dict[str, Any]) -> float | None:
 # --------------------------------------------------------------------------
 
 
+# Shown when sign-in would replace a revocation-pending record. The
+# refresh token in that file is the only handle left for sign-out.
+_PENDING_SIGN_IN_REFUSAL = (
+    "Saved sign-in is pending revocation. Run sign-out before "
+    "signing in again."
+)
+
+
+def _refuse_pending_sign_in(credential: ChatGptCredential | None) -> None:
+    """Refuse to replace a refresh token sign-out still has to revoke."""
+    if credential is not None and credential.revocation_pending:
+        raise ChatGptAuthError(_PENDING_SIGN_IN_REFUSAL)
+
+
 def sign_in(
     store: CredentialStore,
     *,
@@ -927,6 +971,12 @@ def sign_in(
     ID is saved with an empty subject and no tokens. A valid ID token
     that omits plan usage is saved with the identity and tokens, and
     plan usage stays disabled.
+
+    A record with ``revocation_pending`` is refused before the browser
+    opens. That file is the only copy of a refresh token sign-out has
+    not revoked. Replacing it, including from the plan-disabled save,
+    would drop that token. The message tells the user to run sign-out
+    first.
     """
     owns_http = http is None
     client = http or httpx.Client(timeout=30.0)
@@ -937,6 +987,7 @@ def sign_in(
     try:
         host_id = store.host_id()
         previous = store.load()
+        _refuse_pending_sign_in(previous)
         issued = previous.client_id if previous else None
         listener = listener_factory(port)
         try:
@@ -1059,17 +1110,24 @@ def _retain_plan_disabled_sign_in(
     ``has_plan_usage`` is false and the token provider refuses the
     grant. A first sign-in does not replace a usable session another
     process already stored under a different issued client.
+
+    A revocation-pending record is not a session to replace. Saving
+    over it would drop the refresh token sign-out still has to revoke.
+    The check covers both the record ``sign_in`` loaded and whatever
+    is in the file now, under the lock.
     """
+    _refuse_pending_sign_in(previous)
     with store.refresh_lock():
-        if previous is None:
-            current = store.load()
-            if (
-                current is not None
-                and current.access_token
-                and current.subject
-                and current.client_id != credential.client_id
-            ):
-                return
+        current = store.load()
+        _refuse_pending_sign_in(current)
+        if (
+            previous is None
+            and current is not None
+            and current.access_token
+            and current.subject
+            and current.client_id != credential.client_id
+        ):
+            return
         store.save(credential)
 
 
@@ -1088,22 +1146,27 @@ def _commit_sign_in(
     token, and a verified subject. A plan-disabled record is not a
     winning session; this attempt overwrites it. Only one of two
     concurrent registrations can be kept; the first usable one wins.
+
+    A revocation-pending record is refused instead. It holds the only
+    copy of a refresh token that has not been revoked.
     """
+    _refuse_pending_sign_in(previous)
     with store.refresh_lock():
-        if previous is None:
-            current = store.load()
-            if (
-                current is not None
-                and current.has_plan_usage()
-                and current.access_token
-                and current.subject
-                and current.client_id != credential.client_id
-            ):
-                notify(
-                    "Another sign-in on this computer finished first; "
-                    "keeping that one."
-                )
-                return current
+        current = store.load()
+        _refuse_pending_sign_in(current)
+        if (
+            previous is None
+            and current is not None
+            and current.has_plan_usage()
+            and current.access_token
+            and current.subject
+            and current.client_id != credential.client_id
+        ):
+            notify(
+                "Another sign-in on this computer finished first; "
+                "keeping that one."
+            )
+            return current
         store.save(credential)
     return credential
 
@@ -1284,9 +1347,9 @@ def sign_out(
     non-transient status. The issued client ID, host ID, and account
     mapping (subject and email) stay.
 
-    A network failure, HTTP 429, or HTTP 5xx from revocation (and a
-    network failure or HTTP 5xx from discovery) is retried with bounded
-    backoff while the refresh token is still in the credential file.
+    A network failure, HTTP 429, or HTTP 5xx from revocation or from
+    discovery is retried with bounded backoff while the refresh token
+    is still in the credential file.
     ``sleep`` and ``clock`` are injectable so tests do not wait on wall
     time. If those retries still fail, the access token and ID token
     are cleared and the record is marked ``revocation_pending``. The
