@@ -54,6 +54,8 @@ from typing import Any, Callable, Iterator
 import httpx
 import jwt
 
+from .refresh_deadline import current_refresh_deadline
+
 logger = logging.getLogger(__name__)
 
 APP_NAME = "llm-nomic"
@@ -433,7 +435,17 @@ class CredentialStore:
             self.directory / LOCK_FILENAME, os.O_RDWR | os.O_CREAT, 0o600
         )
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = current_refresh_deadline.get()
+            if deadline is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    remaining = deadline.remaining()
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(min(0.025, remaining))
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -820,15 +832,30 @@ def _token_error(response: httpx.Response) -> str:
 
 
 def _post_token(
-    http: httpx.Client, endpoints: OAuthEndpoints, form: dict[str, str]
+    http: httpx.Client,
+    endpoints: OAuthEndpoints,
+    form: dict[str, str],
+    *,
+    refresh_client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> dict[str, Any]:
     try:
-        response = http.post(
-            endpoints.token_url,
-            data=form,
-            headers={"Accept": "application/json"},
-        )
+        deadline = current_refresh_deadline.get()
+        if deadline is not None and form.get("grant_type") == "refresh_token":
+            response = deadline.portal.call(
+                deadline.post,
+                refresh_client_factory or httpx.AsyncClient,
+                endpoints.token_url,
+                form,
+            )
+        else:
+            response = http.post(
+                endpoints.token_url,
+                data=form,
+                headers={"Accept": "application/json"},
+            )
     except httpx.HTTPError as exc:
+        if deadline is not None and isinstance(exc, httpx.TimeoutException):
+            raise TimeoutError("ChatGPT token request timed out") from None
         raise TransientAuthError(
             f"Token endpoint unreachable: {type(exc).__name__}"
         ) from None
@@ -1237,6 +1264,7 @@ def refresh_credential(
     *,
     endpoints: OAuthEndpoints = PRODUCTION_ENDPOINTS,
     http: httpx.Client,
+    refresh_client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> ChatGptCredential:
     """Refresh under the cross-process lock and save the rotated tokens.
 
@@ -1276,6 +1304,7 @@ def refresh_credential(
                     "refresh_token": current.refresh_token,
                     "resource": RESOURCE,
                 },
+                refresh_client_factory=refresh_client_factory,
             )
         except ReauthRequired:
             current.access_token = None
@@ -1470,11 +1499,12 @@ class ChatGptTokenProvider:
         *,
         endpoints: OAuthEndpoints = PRODUCTION_ENDPOINTS,
         http: httpx.Client | None = None,
+        refresh_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         self._store = store
         self._endpoints = endpoints
+        self._refresh_client_factory = refresh_client_factory
         self._http = http or httpx.Client(timeout=30.0)
-        self._lock = threading.Lock()
 
     def _current(self) -> ChatGptCredential:
         """Load the saved sign-in on every call.
@@ -1508,25 +1538,25 @@ class ChatGptTokenProvider:
         return credential
 
     def access_token(self) -> str:
-        with self._lock:
-            credential = self._current()
-            now = _utc_now()
-            near_expiry = credential.expires_at - REFRESH_MARGIN_SECONDS <= now
-            too_early = (
-                credential.earliest_refresh_at is not None
-                and now < credential.earliest_refresh_at
-                and credential.expires_at > now
-            )
-            if near_expiry and not too_early:
-                credential = self._refresh(credential.access_token)
-            assert credential.access_token is not None
-            return credential.access_token
+        # Reads observe an atomic snapshot. All refreshes, including
+        # threads in this process, serialize using the store's file lock.
+        credential = self._current()
+        now = _utc_now()
+        near_expiry = credential.expires_at - REFRESH_MARGIN_SECONDS <= now
+        too_early = (
+            credential.earliest_refresh_at is not None
+            and now < credential.earliest_refresh_at
+            and credential.expires_at > now
+        )
+        if near_expiry and not too_early:
+            credential = self._refresh(credential.access_token)
+        assert credential.access_token is not None
+        return credential.access_token
 
     def force_refresh(self, rejected_token: str) -> str:
-        with self._lock:
-            credential = self._refresh(rejected_token)
-            assert credential.access_token is not None
-            return credential.access_token
+        credential = self._refresh(rejected_token)
+        assert credential.access_token is not None
+        return credential.access_token
 
     def _refresh(self, stale: str | None) -> ChatGptCredential:
         """Refresh, then re-check plan usage on the refreshed grant.
@@ -1537,7 +1567,11 @@ class ChatGptTokenProvider:
         being sent and rejected.
         """
         refreshed = refresh_credential(
-            self._store, stale, endpoints=self._endpoints, http=self._http
+            self._store,
+            stale,
+            endpoints=self._endpoints,
+            http=self._http,
+            refresh_client_factory=self._refresh_client_factory,
         )
         if refreshed.expires_at <= _utc_now():
             raise TransientAuthError("The refreshed access token has expired.")

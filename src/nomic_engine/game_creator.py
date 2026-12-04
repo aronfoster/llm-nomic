@@ -159,9 +159,28 @@ def get_target_score(default: int = 100) -> int | None:
             print("Please enter a whole number, or 'none' to disable.")
 
 
+# Providers that only a dedicated entry point can use. The ChatGPT-plan
+# client needs a signed-in token provider that only ``live_run``
+# registers, so offering it in the New Game picker would build a game
+# that fails at its first call.
+LIVE_RUN_ONLY_PROVIDERS = frozenset({"openai_chatgpt_plan"})
+
+
+def pickable_models(model_library: ModelLibrary) -> list[ModelDefinition]:
+    """Models offered in the interactive picker (live-run-only hidden)."""
+    return [
+        model
+        for model in model_library.models
+        if model.provider not in LIVE_RUN_ONLY_PROVIDERS
+    ]
+
+
 def choose_llm_model(model_library: ModelLibrary) -> str:
     """
     Display available LLM models and let the user choose one.
+
+    Models whose provider is in ``LIVE_RUN_ONLY_PROVIDERS`` are not
+    listed and cannot be chosen by name.
 
     Args:
         model_library: The ModelLibrary containing available models
@@ -169,29 +188,27 @@ def choose_llm_model(model_library: ModelLibrary) -> str:
     Returns:
         The chosen model's ID
     """
+    models = pickable_models(model_library)
     print("\nAvailable LLM models:")
-    for idx, model in enumerate(model_library.models, start=1):
+    for idx, model in enumerate(models, start=1):
         print(f"  {idx}. {model.id} ({model.provider})")
 
-    model_ids = [model.id for model in model_library.models]
+    model_ids = [model.id for model in models]
     while True:
         choice = input("Choose a model by number or name: ").strip()
         try:
             choice_idx = int(choice) - 1
-            if 0 <= choice_idx < len(model_library.models):
-                return model_library.models[choice_idx].id
+            if 0 <= choice_idx < len(models):
+                return models[choice_idx].id
             else:
-                print(
-                    "Please enter a number between 1 and "
-                    f"{len(model_library.models)}"
-                )
+                print(f"Please enter a number between 1 and {len(models)}")
                 continue
         except ValueError:
             pass
         if choice in model_ids:
             return choice
         print(
-            f"Please enter a number between 1 and {len(model_library.models)}"
+            f"Please enter a number between 1 and {len(models)}"
             " or a valid model name."
         )
 

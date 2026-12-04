@@ -62,6 +62,10 @@ in three PRs awaiting independent review and integration:
    under LN-A-1; no self-merge. Do not make integration depend on the
    Grok CLI workstream.
 
+The integrated branch includes both dependency heads and exercises a
+two-turn game with fake OAuth and Responses servers. The first real
+workspace sign-in and game on the Grok Bot VM are still pending.
+
 Before live execution, require offline fake-provider full-game and
 dry-run evidence, bounded retries and timeouts, isolated credentials,
 distinct game directories, logging, usage accounting, and clean refusal
@@ -75,7 +79,8 @@ sign-in in that browser (the coordinator hands him the box desktop for
 this step). The credential file stays on the VM
 (``~/.config/llm-nomic/``). Then run the documented dry-run and first
 bounded game on that same VM, following docs/LIVE_RUN.md. The target is
-the enabled ChatGPT Business plan without an API key. For a headless
+the enabled ChatGPT Business plan without an API key. Confirm workspace
+credit settings and available included usage before starting. For a headless
 VM, forward port 1455 over SSH and open the printed URL in a browser
 that can reach the forwarded loopback. Record actual billing mode,
 model, completed turns, stop reason and sanitized usage in LN-3/LN-1.
