@@ -23,8 +23,8 @@ from ..data_models import (
 )
 from ..llm import (
     PromptBuilder,
-    build_token_usage_record,
     create_api_client,
+    log_token_usage,
     parse_discussion_response,
     parse_proposal_response,
     parse_revision_response,
@@ -34,7 +34,12 @@ from ..llm import (
 from ..llm.parsers import ProposalResponse, RevisionResponse, VoteResponse
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
-from ..usage_budget import LlmCallOptions, UsageBudgetGuard
+from ..usage_budget import (
+    LlmCallOptions,
+    UsageBudgetExceeded,
+    UsageBudgetGuard,
+    log_refused_attempts,
+)
 from ..utils.player_label import assemble_player_label
 from .base_player import BasePlayer
 
@@ -146,14 +151,14 @@ class LLMPlayer(BasePlayer):
         if not isinstance(result, CompletionResult):
             return
         try:
-            record = build_token_usage_record(
-                result=result,
-                model_config=self.model_config,
-                call_type=call_type,
-                move_number=self._current_move_number,
-                player_name=self.player_name,
+            log_token_usage(
+                self.token_usage_logger,
+                result,
+                self.model_config,
+                call_type,
+                self._current_move_number,
+                self.player_name,
             )
-            self.token_usage_logger.log(record)
         except Exception as exc:
             logger.warning(
                 "%s: failed to build/log token usage record: %s",
@@ -624,10 +629,17 @@ class LLMPlayer(BasePlayer):
             ChatMessage(role="user", content=update_prompt)
         )
 
-        result = self.api_client.get_completion(
-            self.turn_history, use_cache_control=False
-        )
+        try:
+            result = self.api_client.get_completion(
+                self.turn_history, use_cache_control=False
+            )
+        except UsageBudgetExceeded as exc:
+            log_refused_attempts(
+                exc, lambda r: self._log_usage(r, "memory_update")
+            )
+            raise
         self._log_usage(result, "memory_update")
+        result.check_provider_stop()
         response = result.text
 
         if response is None:

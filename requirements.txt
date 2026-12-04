@@ -6,6 +6,8 @@ python-json-logger==4.0.0
 cffi==2.0.0
 
 # API Clients
+# Cancellable network deadlines for the synchronous plan client.
+anyio==4.16.0
 # HTTPX needs this optional dependency in SOCKS-proxied containers.
 socksio==1.0.0
 # Sign in with ChatGPT imports httpx directly. openai also depends on

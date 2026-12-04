@@ -28,6 +28,7 @@ from ..usage_budget import (
     UsageBudgetGuard,
     is_truncated_finish_reason,
 )
+from ..utils.token_usage_logger import TokenUsageLogger
 
 logger = logging.getLogger(__name__)
 
@@ -138,10 +139,12 @@ def _openai_output_limit_kwargs(
 
 
 def classify_provider_error(exc: BaseException) -> str:
-    """Classify a provider exception as timeout, quota, or api_error.
+    """Classify a provider exception as timeout, quota, terminal, or api_error.
 
-    Quota covers HTTP 429 and rate-limit exception types. The engine
-    does not fall back to another provider.
+    Quota covers HTTP 429 and rate-limit exception types. ``terminal`` is
+    an error the provider documents as "do not repeat the same request"
+    (an exception with ``terminal = True``); the retry loop stops on it.
+    The engine does not fall back to another provider.
     """
     status = getattr(exc, "status_code", None)
     if status == 429:
@@ -151,8 +154,11 @@ def classify_provider_error(exc: BaseException) -> str:
         "insufficient_quota",
         "rate_limit_exceeded",
         "billing_hard_limit_reached",
+        "subscription_sharing_usage_limit_exceeded",
     }:
         return "quota"
+    if getattr(exc, "terminal", False) is True:
+        return "terminal"
     name = type(exc).__name__.lower()
     if "timeout" in name:
         return "timeout"
@@ -178,6 +184,14 @@ def _failed_result(
         logger.error(
             "Provider quota or rate limit for %s "
             "(counted against the usage budget; no fallback provider): %s",
+            provider,
+            exc,
+        )
+    elif kind == "terminal":
+        logger.error(
+            "Provider %s refused the request in a way a retry cannot fix "
+            "(counted against the usage budget; not retried; no fallback "
+            "provider): %s",
             provider,
             exc,
         )
@@ -631,6 +645,22 @@ class GoogleApiClient:
         return config
 
 
+# Opt-in token source for provider "openai_chatgpt_plan". Unset means the
+# provider is refused, so no game can reach a ChatGPT plan by accident.
+_CHATGPT_PLAN_TOKENS: Any = None
+
+
+def register_chatgpt_plan_token_provider(provider: Any) -> None:
+    """Enable ``openai_chatgpt_plan`` with this ``AccessTokenProvider``."""
+    global _CHATGPT_PLAN_TOKENS
+    _CHATGPT_PLAN_TOKENS = provider
+
+
+def clear_chatgpt_plan_token_provider() -> None:
+    global _CHATGPT_PLAN_TOKENS
+    _CHATGPT_PLAN_TOKENS = None
+
+
 def create_api_client(
     model_config: ModelDefinition,
     *,
@@ -661,6 +691,20 @@ def create_api_client(
         client = AnthropicApiClient(model_config, call_options=options)
     elif model_config.provider == "google":
         client = GoogleApiClient(model_config, call_options=options)
+    elif model_config.provider == "openai_chatgpt_plan":
+        if _CHATGPT_PLAN_TOKENS is None:
+            raise ValueError(
+                "Provider openai_chatgpt_plan needs a ChatGPT sign-in; "
+                "start it through the live-run entry point."
+            )
+        from .chatgpt_plan_client import OpenAIChatGptPlanApiClient
+
+        client = OpenAIChatGptPlanApiClient(
+            model_config,
+            _CHATGPT_PLAN_TOKENS,
+            call_options=options,
+            usage_guard=usage_guard,
+        )
     else:
         raise ValueError(f"Unknown provider: {model_config.provider}")
     if usage_guard is None:
@@ -884,6 +928,34 @@ def build_token_usage_record(
     )
 
 
+def log_token_usage(
+    usage_logger: TokenUsageLogger,
+    result: CompletionResult,
+    model_config: ModelDefinition,
+    call_type: str,
+    move_number: int,
+    player_name: str,
+) -> None:
+    """Append a completion and any attempts the client already counted.
+
+    ``prior_attempts`` holds calls such as a ChatGPT-plan 401 that the
+    guard has counted and that this logger still needs to persist. Writing
+    the row does not call the guard again.
+    """
+    for attempt in (*result.prior_attempts, result):
+        if not attempt.provider_call_sent:
+            continue
+        usage_logger.log(
+            build_token_usage_record(
+                result=attempt,
+                model_config=model_config,
+                call_type=call_type,
+                move_number=move_number,
+                player_name=player_name,
+            )
+        )
+
+
 def _metadata_for_result(
     result: CompletionResult, provider: str
 ) -> dict[str, Any]:
@@ -898,6 +970,10 @@ def _metadata_for_result(
         )
     if provider == "google":
         return _extract_google_metadata(result.raw_response)
+    if provider == "openai_chatgpt_plan":
+        from .chatgpt_plan_client import extract_metadata
+
+        return extract_metadata(result.raw_response, _empty_usage_meta())
     return _empty_usage_meta()
 
 
@@ -968,6 +1044,8 @@ class BudgetedApiClient:
                 output_tokens=None,
             )
             raise
+        if not result.provider_call_sent:
+            return result
         try:
             available, input_tokens, output_tokens = observe_token_usage(
                 result, self._provider
