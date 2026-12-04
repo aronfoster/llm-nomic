@@ -177,8 +177,8 @@ class ChatGptCredential:
     first sign-in failed following the callback and no account has been
     verified yet.
 
-    ``revocation_pending`` is set when sign-out could not confirm
-    remote revocation. The refresh token stays so sign-out can be
+    ``revocation_pending`` is set while revocation is in progress.
+    The refresh token stays so sign-out can be
     retried. The access token and ID token are cleared, and the
     provider must not use or refresh the session.
     """
@@ -470,6 +470,7 @@ def build_authorize_url(
     issued_client_id: str | None = None,
     id_token_hint: str | None = None,
     login_hint: str | None = None,
+    request_consent: bool = False,
 ) -> str:
     """Authorization URL for first registration or reauthorization."""
     params: dict[str, str] = {
@@ -484,6 +485,8 @@ def build_authorize_url(
         "code_challenge_method": "S256",
         "code_challenge": attempt.code_challenge,
     }
+    if request_consent:
+        params["prompt"] = "consent"
     if issued_client_id is None:
         params["agent_name_hint"] = APP_NAME
     else:
@@ -534,9 +537,8 @@ def parse_callback(
     if not hmac.compare_digest(state.encode(), attempt.state.encode()):
         raise ChatGptAuthError("Sign-in callback state did not match.")
     if "error" in query:
-        detail = query.get("error_description") or ""
         raise ChatGptAuthError(
-            f"Sign-in was not completed: {query['error']} {detail}".strip()
+            f"Sign-in was not completed: {_safe_oauth_error(query['error'])}"
         )
     code = query.get("code")
     if not code:
@@ -774,17 +776,36 @@ class LoopbackListener:
 # --------------------------------------------------------------------------
 
 
-def _token_error(response: httpx.Response) -> tuple[str, str]:
+def _safe_oauth_error(value: object) -> str:
+    known = {
+        "access_denied",
+        "invalid_request",
+        "invalid_client",
+        "invalid_scope",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_target",
+        "server_error",
+        "temporarily_unavailable",
+        "consent_required",
+        "login_required",
+    }
+    if isinstance(value, str) and (
+        value in known or value in TERMINAL_REFRESH_ERRORS
+    ):
+        return value
+    return "unknown_error"
+
+
+def _token_error(response: httpx.Response) -> str:
     try:
         data = response.json()
     except ValueError:
-        return "", ""
-    if not isinstance(data, dict):
-        return "", ""
-    err = data.get("error")
-    if isinstance(err, dict):
-        return str(err.get("code") or ""), str(err.get("message") or "")
-    return str(err or ""), str(data.get("error_description") or "")
+        return "unknown_error"
+    error = data.get("error") if isinstance(data, dict) else None
+    return _safe_oauth_error(
+        error.get("code") if isinstance(error, dict) else error
+    )
 
 
 def _post_token(
@@ -805,7 +826,7 @@ def _post_token(
             f"Token endpoint returned HTTP {response.status_code}."
         )
     if response.status_code != 200:
-        code, message = _token_error(response)
+        code = _token_error(response)
         # These codes mean the refresh token is dead. An authorization
         # code that is rejected is not a refresh failure: the caller
         # still has the issued client ID from the callback and must
@@ -820,7 +841,7 @@ def _post_token(
             )
         raise ChatGptAuthError(
             f"Token endpoint returned HTTP {response.status_code} "
-            f"{code} {message}".strip()
+            f"({code})."
         )
     try:
         data = response.json()
@@ -836,8 +857,7 @@ def _get_json(http: httpx.Client, url: str, what: str) -> Any:
 
     HTTP 429 is a rate limit, not a refusal of the saved refresh token.
     Sign-out discovers the revocation endpoint through here. A 429 or
-    5xx must be ``TransientAuthError`` so the retry and
-    ``revocation_pending`` path runs, the same as revocation itself.
+    5xx enters the same bounded retry path as revocation itself.
     Any other HTTP status is a plain auth error.
     """
     try:
@@ -976,6 +996,10 @@ def _check_login_snapshot(
     that token and logout clears it.
     """
     _refuse_pending_sign_in(current)
+    if previous is None and current is not None:
+        raise ChatGptAuthError(
+            "Another sign-in changed the saved registration. Run login again."
+        )
     if previous is not None and (
         current is None
         or (current.client_id, current.id_token)
@@ -994,6 +1018,7 @@ def sign_in(
     open_browser: Callable[[str], Any] | None = None,
     port: int | None = None,
     timeout_seconds: float = 300.0,
+    request_consent: bool = False,
     notify: Callable[[str], None] = print,
     listener_factory: Callable[[int], Any] | None = None,
 ) -> ChatGptCredential:
@@ -1048,6 +1073,7 @@ def sign_in(
                 issued_client_id=issued,
                 id_token_hint=previous.id_token if previous else None,
                 login_hint=previous.email if previous else None,
+                request_consent=request_consent,
             )
             notify(
                 "Opening your browser for Sign in with ChatGPT. If it does "
@@ -1114,24 +1140,14 @@ def sign_in(
                 saved_at=_iso(now),
                 earliest_refresh_at=_earliest(token_data),
             )
-            if PLAN_USAGE_SCOPE not in scopes:
-                # The ID token is valid, but plan usage was not granted.
-                # Keep the sign-in (identity, ID token, and both tokens)
-                # and refuse inference. This includes the first
-                # authorization, which has no previous session to
-                # replace. The handler below only writes the empty
-                # client record when nothing was saved.
-                if _retain_plan_disabled_sign_in(store, credential, previous):
-                    unclaimed_refresh = None
+            _save_sign_in(store, credential, previous)
+            unclaimed_refresh = None
+            if not credential.has_plan_usage():
                 raise ChatGptAuthError(
-                    "ChatGPT plan usage was not granted "
-                    f"({PLAN_USAGE_SCOPE} missing). Enable it and sign in "
-                    "again."
+                    f"ChatGPT plan usage was not granted ({PLAN_USAGE_SCOPE} "
+                    "missing). Run login --enable-plan to request consent."
                 )
-            saved = _commit_sign_in(store, credential, previous, notify)
-            if saved.refresh_token == unclaimed_refresh:
-                unclaimed_refresh = None
-            return saved
+            return credential
         except ChatGptAuthError:
             # A first registration that dies after the callback, and
             # before a credential was saved, still has an issued client
@@ -1155,12 +1171,23 @@ def sign_in(
             ):
                 # A token from a rejected exchange must never replace the
                 # selected session, including when the browser race was lost.
-                try:
-                    revoked = _revoke_refresh_token(
-                        client, endpoints, result.client_id, unclaimed_refresh
-                    )
-                except (ChatGptAuthError, httpx.HTTPError):
-                    revoked = False
+                selected = store.load()
+                shares_registration = previous is not None or (
+                    selected is not None
+                    and selected.refresh_token
+                    and selected.client_id == result.client_id
+                )
+                revoked = False
+                if not shares_registration:
+                    try:
+                        revoked = _revoke_refresh_token(
+                            client,
+                            endpoints,
+                            result.client_id,
+                            unclaimed_refresh,
+                        )
+                    except (ChatGptAuthError, httpx.HTTPError):
+                        pass
                 if not revoked:
                     notify(
                         "Remote revocation of the discarded sign-in was "
@@ -1171,78 +1198,15 @@ def sign_in(
             client.close()
 
 
-def _retain_plan_disabled_sign_in(
+def _save_sign_in(
     store: CredentialStore,
     credential: ChatGptCredential,
     previous: ChatGptCredential | None,
-) -> bool:
-    """Save a completed sign-in whose scopes omit plan usage.
-
-    The identity, ID token, and access and refresh tokens stay, so a
-    later sign-in can reuse the issued client and the account hints.
-    ``has_plan_usage`` is false and the token provider refuses the
-    grant. A first sign-in does not replace a usable session another
-    process already stored under a different issued client.
-
-    A revocation-pending record is not a session to replace. Saving
-    over it would drop the refresh token sign-out still has to revoke.
-    The check covers both the record ``sign_in`` loaded and whatever
-    is in the file now, under the lock.
-    """
-    _refuse_pending_sign_in(previous)
+) -> None:
+    """Commit only against the registration this browser flow started with."""
     with store.refresh_lock():
-        current = store.load()
-        _check_login_snapshot(previous, current)
-        if (
-            previous is None
-            and current is not None
-            and current.access_token
-            and current.subject
-            and current.client_id != credential.client_id
-        ):
-            return False
+        _check_login_snapshot(previous, store.load())
         store.save(credential)
-        return True
-
-
-def _commit_sign_in(
-    store: CredentialStore,
-    credential: ChatGptCredential,
-    previous: ChatGptCredential | None,
-    notify: Callable[[str], None],
-) -> ChatGptCredential:
-    """Save a successful sign-in under the cross-process lock.
-
-    A first sign-in re-reads the store first. If another first sign-in
-    already saved a usable session, that one is kept and returned:
-    overwriting it would orphan its issued client registration and lose
-    its tokens. Usable means the record has plan usage, an access
-    token, and a verified subject. A plan-disabled record is not a
-    winning session; this attempt overwrites it. Only one of two
-    concurrent registrations can be kept; the first usable one wins.
-
-    A revocation-pending record is refused instead. It holds the only
-    copy of a refresh token that has not been revoked.
-    """
-    _refuse_pending_sign_in(previous)
-    with store.refresh_lock():
-        current = store.load()
-        _check_login_snapshot(previous, current)
-        if (
-            previous is None
-            and current is not None
-            and current.has_plan_usage()
-            and current.access_token
-            and current.subject
-            and current.client_id != credential.client_id
-        ):
-            notify(
-                "Another sign-in on this computer finished first; "
-                "keeping that one."
-            )
-            return current
-        store.save(credential)
-    return credential
 
 
 def refresh_credential(
@@ -1267,6 +1231,10 @@ def refresh_credential(
             # deletes the refresh token, and sign-out still needs it.
             raise ReauthRequired(
                 "Saved sign-in is pending revocation. Run sign-out again."
+            )
+        if not current.has_plan_usage():
+            raise ReauthRequired(
+                "Saved sign-in lacks plan usage; sign in again."
             )
         if (
             current.access_token
@@ -1323,7 +1291,7 @@ def _remember_issued_client(
 
     Covers a refused code exchange and an ID-token validation failure.
     A valid ID token that lacks plan usage is saved by
-    ``_retain_plan_disabled_sign_in`` instead, tokens included. The next
+    ``_save_sign_in`` instead, tokens included. The next
     sign-in must reuse this client instead of registering again with
     ``dynamic_agent_client``. No account is verified yet, so ``subject``
     is empty and no tokens are stored.
@@ -1422,13 +1390,10 @@ def sign_out(
     A network failure, HTTP 429, or HTTP 5xx from revocation or from
     discovery is retried with bounded backoff while the refresh token
     is still in the credential file.
-    ``sleep`` and ``clock`` are injectable so tests do not wait on wall
-    time. If those retries still fail, the access token and ID token
-    are cleared and the record is marked ``revocation_pending``. The
-    refresh token stays so a later ``sign_out`` can retry revocation.
-    The provider will not use or refresh that record.
-    ``TransientAuthError`` is still raised. Other HTTP 4xx is not
-    retried: the tokens are cleared and this returns false.
+    Local tokens are cleared after the last attempt, regardless of the
+    remote result. An interrupted process leaves a disabled pending
+    record that the next logout can finish. False means local sign-out
+    finished but remote revocation was unconfirmed.
     """
     with store.refresh_lock():
         current = store.load()
@@ -1452,13 +1417,10 @@ def sign_out(
                         current.refresh_token,
                     )
                     break
-                except TransientAuthError as exc:
+                except TransientAuthError:
                     if attempt + 1 == REVOKE_MAX_ATTEMPTS:
-                        raise TransientAuthError(
-                            "Remote revocation was not confirmed after "
-                            f"retries ({exc}). "
-                            "The access token was disabled; run logout again."
-                        ) from None
+                        revoked = False
+                        break
                     _wait_backoff(delay, sleep=sleep, clock=clock)
                     delay = min(delay * 2, REVOKE_BACKOFF_MAX_SECONDS)
                 except ChatGptAuthError:
