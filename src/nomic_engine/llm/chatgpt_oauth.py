@@ -77,6 +77,7 @@ CONFIG_DIR_ENV = "LLM_NOMIC_CONFIG_DIR"
 CREDENTIAL_FILENAME = "chatgpt_credentials.json"
 HOST_ID_FILENAME = "chatgpt_host_id"
 LOCK_FILENAME = "chatgpt_credentials.lock"
+LOGOUT_GENERATION_FILENAME = "chatgpt_logout_generation"
 
 # Refresh this long before the access token expires.
 REFRESH_MARGIN_SECONDS = 300
@@ -393,6 +394,16 @@ class CredentialStore:
                     "after another process created it."
                 )
             return existing
+
+    def logout_generation(self) -> str | None:
+        """Identify the last logout, even when no credential exists."""
+        return self._read_private(self.directory / LOGOUT_GENERATION_FILENAME)
+
+    def cancel_pending_logins(self) -> None:
+        """Called under the refresh lock before clearing or revoking tokens."""
+        self._write_private(
+            self.directory / LOGOUT_GENERATION_FILENAME, uuid.uuid4().hex
+        )
 
     def load(self) -> ChatGptCredential | None:
         text = self._read_private(self.credential_path)
@@ -1050,6 +1061,9 @@ def sign_in(
 
         open_browser = webbrowser.open
     try:
+        # Read the marker first. A logout between these reads or later
+        # changes it, so the locked write refuses this pending flow.
+        generation = store.logout_generation()
         previous = store.load()
         _refuse_pending_sign_in(previous)
         issued = previous.client_id if previous else None
@@ -1140,7 +1154,7 @@ def sign_in(
                 saved_at=_iso(now),
                 earliest_refresh_at=_earliest(token_data),
             )
-            _save_sign_in(store, credential, previous)
+            _save_sign_in(store, credential, previous, generation)
             unclaimed_refresh = None
             if not credential.has_plan_usage():
                 raise ChatGptAuthError(
@@ -1157,7 +1171,10 @@ def sign_in(
             # process saved; neither is replaced.
             if previous is None:
                 with store.refresh_lock():
-                    if store.load() is None:
+                    if (
+                        store.logout_generation() == generation
+                        and store.load() is None
+                    ):
                         _remember_issued_client(
                             store,
                             client_id=result.client_id,
@@ -1202,9 +1219,14 @@ def _save_sign_in(
     store: CredentialStore,
     credential: ChatGptCredential,
     previous: ChatGptCredential | None,
+    generation: str | None,
 ) -> None:
     """Commit only against the registration this browser flow started with."""
     with store.refresh_lock():
+        if store.logout_generation() != generation:
+            raise ChatGptAuthError(
+                "Saved sign-in changed during login (logout). Run login again."
+            )
         _check_login_snapshot(previous, store.load())
         store.save(credential)
 
@@ -1396,6 +1418,7 @@ def sign_out(
     finished but remote revocation was unconfirmed.
     """
     with store.refresh_lock():
+        store.cancel_pending_logins()
         current = store.load()
         if current is None:
             return True

@@ -1758,3 +1758,34 @@ def test_untrusted_oauth_error_fields_are_never_displayed(
     ) as exchange:
         _sign_in(store, fake)
     assert private not in str(exchange.value)
+
+
+@pytest.mark.parametrize("retained_registration", [False, True])
+def test_logout_cancels_open_browser_even_when_already_signed_out(
+    store: oauth.CredentialStore,
+    fake: FakeAuthServer,
+    retained_registration: bool,
+) -> None:
+    with fake.client() as http:
+        if retained_registration:
+            _sign_in(store, fake)
+            assert oauth.sign_out(store, endpoints=fake.endpoints, http=http)
+        before = store.load()
+
+        def browser(url: str) -> None:
+            assert oauth.sign_out(store, endpoints=fake.endpoints, http=http)
+            fake.authorize(url)
+
+        with pytest.raises(
+            oauth.ChatGptAuthError, match="changed during login"
+        ):
+            oauth.sign_in(
+                store,
+                endpoints=fake.endpoints,
+                http=http,
+                open_browser=browser,
+                listener_factory=fake.listener_factory,
+                notify=_silent,
+            )
+        assert store.load() == before
+        assert _sign_in(store, fake).has_plan_usage()
