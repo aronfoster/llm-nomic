@@ -242,6 +242,11 @@ class CredentialStore:
     """Owner-only credential file plus this host's stable host ID."""
 
     def __init__(self, directory: Path | str | None = None) -> None:
+        if os.name != "posix":
+            raise ChatGptAuthError(
+                "ChatGPT plan sign-in requires a POSIX runtime. "
+                "On Windows, run the game inside WSL or a Linux VM."
+            )
         self.directory = (
             Path(directory).expanduser()
             if directory is not None
@@ -930,7 +935,7 @@ def _scopes(token_data: dict[str, Any], fallback: list[str]) -> list[str]:
 
 def _expiry(token_data: dict[str, Any], now: float) -> tuple[int, float]:
     try:
-        expires_in = int(token_data.get("expires_in") or 3600)
+        expires_in = int(token_data.get("expires_in", 3600))
     except (TypeError, ValueError):
         expires_in = 3600
     return expires_in, now + expires_in
@@ -1054,6 +1059,7 @@ def sign_in(
         finally:
             listener.close()
         result = parse_callback(query, attempt, issued_client_id=issued)
+        unclaimed_refresh: str | None = None
         try:
             token_data = _post_token(
                 client,
@@ -1067,6 +1073,9 @@ def sign_in(
                     "resource": RESOURCE,
                 },
             )
+            refresh = token_data.get("refresh_token")
+            if isinstance(refresh, str) and refresh:
+                unclaimed_refresh = refresh
             id_token = token_data.get("id_token")
             if not isinstance(id_token, str):
                 raise ChatGptAuthError("Token response had no id_token.")
@@ -1112,13 +1121,17 @@ def sign_in(
                 # authorization, which has no previous session to
                 # replace. The handler below only writes the empty
                 # client record when nothing was saved.
-                _retain_plan_disabled_sign_in(store, credential, previous)
+                if _retain_plan_disabled_sign_in(store, credential, previous):
+                    unclaimed_refresh = None
                 raise ChatGptAuthError(
                     "ChatGPT plan usage was not granted "
                     f"({PLAN_USAGE_SCOPE} missing). Enable it and sign in "
                     "again."
                 )
-            return _commit_sign_in(store, credential, previous, notify)
+            saved = _commit_sign_in(store, credential, previous, notify)
+            if saved.refresh_token == unclaimed_refresh:
+                unclaimed_refresh = None
+            return saved
         except ChatGptAuthError:
             # A first registration that dies after the callback, and
             # before a credential was saved, still has an issued client
@@ -1136,6 +1149,23 @@ def sign_in(
                             issuer=endpoints.issuer,
                         )
             raise
+        finally:
+            if unclaimed_refresh and (
+                previous is None or previous.refresh_token != unclaimed_refresh
+            ):
+                # A token from a rejected exchange must never replace the
+                # selected session, including when the browser race was lost.
+                try:
+                    revoked = _revoke_refresh_token(
+                        client, endpoints, result.client_id, unclaimed_refresh
+                    )
+                except (ChatGptAuthError, httpx.HTTPError):
+                    revoked = False
+                if not revoked:
+                    notify(
+                        "Remote revocation of the discarded sign-in was "
+                        "unconfirmed. Disconnect that app in ChatGPT Settings."
+                    )
     finally:
         if owns_http:
             client.close()
@@ -1145,7 +1175,7 @@ def _retain_plan_disabled_sign_in(
     store: CredentialStore,
     credential: ChatGptCredential,
     previous: ChatGptCredential | None,
-) -> None:
+) -> bool:
     """Save a completed sign-in whose scopes omit plan usage.
 
     The identity, ID token, and access and refresh tokens stay, so a
@@ -1170,8 +1200,9 @@ def _retain_plan_disabled_sign_in(
             and current.subject
             and current.client_id != credential.client_id
         ):
-            return
+            return False
         store.save(credential)
+        return True
 
 
 def _commit_sign_in(
@@ -1337,7 +1368,8 @@ def _wait_backoff(
 def _revoke_refresh_token(
     http: httpx.Client,
     endpoints: OAuthEndpoints,
-    credential: ChatGptCredential,
+    client_id: str,
+    refresh: str,
 ) -> bool:
     """POST the refresh token to the discovered revocation endpoint.
 
@@ -1347,9 +1379,6 @@ def _revoke_refresh_token(
     ``TransientAuthError`` so the caller can retry. A 429 is a rate
     limit, not a refusal of this refresh token.
     """
-    refresh = credential.refresh_token
-    if not isinstance(refresh, str) or not refresh:
-        return True
     endpoint = IdTokenValidator(http, endpoints).revocation_endpoint()
     if not endpoint:
         return False
@@ -1359,7 +1388,7 @@ def _revoke_refresh_token(
             data={
                 "token": refresh,
                 "token_type_hint": "refresh_token",
-                "client_id": credential.client_id,
+                "client_id": client_id,
             },
         )
     except httpx.HTTPError as exc:
@@ -1416,7 +1445,12 @@ def sign_out(
             store.save(current)
             for attempt in range(REVOKE_MAX_ATTEMPTS):
                 try:
-                    revoked = _revoke_refresh_token(http, endpoints, current)
+                    revoked = _revoke_refresh_token(
+                        http,
+                        endpoints,
+                        current.client_id,
+                        current.refresh_token,
+                    )
                     break
                 except TransientAuthError as exc:
                     if attempt + 1 == REVOKE_MAX_ATTEMPTS:
@@ -1520,4 +1554,6 @@ class ChatGptTokenProvider:
         refreshed = refresh_credential(
             self._store, stale, endpoints=self._endpoints, http=self._http
         )
+        if refreshed.expires_at <= _utc_now():
+            raise TransientAuthError("The refreshed access token has expired.")
         return self._require_plan_usage(refreshed)

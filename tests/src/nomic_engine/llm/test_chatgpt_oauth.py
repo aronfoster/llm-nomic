@@ -1965,3 +1965,32 @@ def test_returning_login_cannot_undo_completed_logout(
     assert (
         saved is not None and saved.access_token is saved.refresh_token is None
     )
+
+
+def test_rejected_account_revokes_only_the_unused_grant(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    first = _sign_in(store, fake)
+    with pytest.raises(
+        oauth.ChatGptAuthError, match="different ChatGPT account"
+    ):
+        _sign_in(store, fake, sub="another-account")
+    assert store.load() == first
+    assert fake.refresh_tokens == {first.refresh_token}
+    assert len(fake.revocations) == 1
+
+
+def test_zero_lifetime_is_expired_even_after_rotation(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    fake.expires_in = 0
+    first = _sign_in(store, fake)
+    assert first.expires_in == 0
+    with fake.client() as http:
+        provider = oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        )
+        with pytest.raises(oauth.TransientAuthError, match="has expired"):
+            provider.access_token()
+        fake.expires_in = 3600
+        assert provider.access_token() != first.access_token
