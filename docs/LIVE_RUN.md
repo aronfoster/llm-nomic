@@ -102,7 +102,11 @@ plays two LLM players (Ada and Grace) and an LLM judge, all on model
 | wall time | 1200 s | `--max-wall-seconds` |
 | per-call timeout | 120 s | `--call-timeout-seconds` |
 
-- Every request is `POST https://api.openai.com/v1/responses` with
+- The call timeout includes waiting for the credential lock, token refresh,
+  the Responses stream, and any permitted resend after a 401. A timeout
+  before the first Responses POST consumes zero inference calls. A timeout
+  during recovery after a 401 leaves exactly one usage row.
+- Every inference request is `POST https://api.openai.com/v1/responses` with
   `store: false` and `stream: true`. The system prompt goes in
   `instructions`.
 - Reported usage is recorded on completed, failed, and incomplete

@@ -55,6 +55,7 @@ from ..usage_budget import (
     UsageBudgetExceeded,
     UsageBudgetGuard,
 )
+from .refresh_deadline import limit_refresh
 
 logger = logging.getLogger(__name__)
 
@@ -580,8 +581,9 @@ class OpenAIChatGptPlanApiClient:
         rejected: tuple[CompletionResult, ...] = ()
         sent = False
         try:
-            token = self._tokens.access_token()
             portal = _network_portal()
+            with limit_refresh(self._remaining_timeout(start), portal):
+                token = self._tokens.access_token()
             if self._usage_guard is not None:
                 self._usage_guard.before_call()
             remaining = self._remaining_timeout(start)
@@ -591,7 +593,8 @@ class OpenAIChatGptPlanApiClient:
                 rejected = (self._rejected_401(start),)
                 sent = False
                 self._admit_refresh_retry()
-                token = self._tokens.force_refresh(token)
+                with limit_refresh(self._remaining_timeout(start), portal):
+                    token = self._tokens.force_refresh(token)
                 if self._usage_guard is not None:
                     self._usage_guard.before_call()
                 remaining = self._remaining_timeout(start)

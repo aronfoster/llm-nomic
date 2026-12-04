@@ -513,18 +513,12 @@ def test_sign_out_waits_for_in_flight_refresh(
     in_token = threading.Event()
     release_token = threading.Event()
     about_to_lock = threading.Semaphore(0)
-    real_post = oauth._post_token
     real_lock = oauth.CredentialStore.refresh_lock
 
-    def blocking_post(
-        http: httpx.Client,
-        endpoints: oauth.OAuthEndpoints,
-        form: dict[str, str],
-    ) -> dict[str, object]:
-        if form.get("grant_type") == "refresh_token":
-            in_token.set()
-            assert release_token.wait(5)
-        return real_post(http, endpoints, form)
+    def blocking_refresh(request: httpx.Request) -> httpx.Response:
+        in_token.set()
+        assert release_token.wait(5)
+        return fake.transport.handle_request(request)
 
     @contextlib.contextmanager
     def tracking_lock(self: oauth.CredentialStore) -> Iterator[None]:
@@ -532,13 +526,14 @@ def test_sign_out_waits_for_in_flight_refresh(
         with real_lock(self):
             yield
 
-    monkeypatch.setattr(oauth, "_post_token", blocking_post)
     monkeypatch.setattr(oauth.CredentialStore, "refresh_lock", tracking_lock)
     errors: list[BaseException] = []
 
     def do_refresh() -> None:
         try:
-            with fake.client() as http:
+            with httpx.Client(
+                transport=httpx.MockTransport(blocking_refresh)
+            ) as http:
                 oauth.refresh_credential(
                     store,
                     cred.access_token,

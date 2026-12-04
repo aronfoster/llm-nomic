@@ -28,8 +28,10 @@ _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _REAL_CLIENT = httpx.Client
 
 
-def _signed_in(config_dir: Path) -> oauth.ChatGptCredential:
-    fake = FakeAuthServer()
+def _signed_in(
+    config_dir: Path, fake: FakeAuthServer | None = None
+) -> oauth.ChatGptCredential:
+    fake = fake or FakeAuthServer()
     return oauth.sign_in(
         oauth.CredentialStore(config_dir),
         endpoints=fake.endpoints,
@@ -436,3 +438,164 @@ def test_models_validates_catalog_at_the_cli(
         assert expected in output.err and len(output.err.splitlines()) == 1
     else:
         assert output.out.strip() == expected
+
+
+@pytest.mark.parametrize("block", ["lock", "token_endpoint"])
+@pytest.mark.parametrize("after_401", [False, True])
+def test_auth_wait_respects_call_deadline_and_journal(
+    tmp_path: Path, block: str, after_401: bool
+) -> None:
+    import threading
+    import time
+
+    import anyio
+
+    from src.nomic_engine.llm.chatgpt_plan_client import (
+        OpenAIChatGptPlanApiClient,
+    )
+    from src.nomic_engine.usage_budget import LlmCallOptions, UsageBudgetGuard
+    from src.nomic_engine.utils.token_usage_logger import TokenUsageLogger
+
+    store = oauth.CredentialStore(tmp_path / "cfg")
+    cred = _signed_in(store.directory)
+    if not after_401:
+        cred.expires_at = 0
+        store.save(cred)
+    auth_requests: list[httpx.Request] = []
+    inference_requests: list[httpx.Request] = []
+    cancelled = threading.Event()
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with store.refresh_lock():
+            held.set()
+            release.wait(3)
+
+    async def stalled(request: httpx.Request) -> httpx.Response:
+        auth_requests.append(request)
+        try:
+            await anyio.sleep(3)
+            return httpx.Response(503)
+        finally:
+            cancelled.set()
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        inference_requests.append(request)
+        return httpx.Response(401)
+
+    model = live_run._library_model()
+    assert not isinstance(model, str)
+    budget = live_run.UsageBudget(max_calls_per_game=2)
+    guard = UsageBudgetGuard(budget)
+    auth = FakeAuthServer()
+    with auth.client() as http:
+        provider = oauth.ChatGptTokenProvider(
+            store,
+            endpoints=auth.endpoints,
+            http=http,
+            refresh_client_factory=lambda: _REAL_ASYNC_CLIENT(
+                transport=httpx.MockTransport(stalled)
+            ),
+        )
+        client = OpenAIChatGptPlanApiClient(
+            model,
+            provider,
+            call_options=LlmCallOptions(per_call_timeout_seconds=0.15),
+            http_client=_REAL_ASYNC_CLIENT(
+                transport=httpx.MockTransport(reject)
+            ),
+            usage_guard=guard,
+        )
+        holder = threading.Thread(target=hold)
+        if block == "lock":
+            holder.start()
+            assert held.wait(2)
+        try:
+            start = time.monotonic()
+            result = client.get_completion(
+                [ChatMessage(role="user", content="Vote")]
+            )
+            assert time.monotonic() - start < 1.5
+        finally:
+            release.set()
+            if holder.is_alive():
+                holder.join(3)
+        assert result.error_kind == "timeout" and not result.provider_call_sent
+        assert len(auth_requests) == (block == "token_endpoint")
+        assert cancelled.is_set() == (block == "token_endpoint")
+        assert len(inference_requests) == int(after_401)
+        journal = tmp_path / "usage.jsonl"
+        api_clients.log_token_usage(
+            TokenUsageLogger(journal), result, model, "vote", 1, "Ada"
+        )
+        restored = UsageBudgetGuard(budget, log_path=journal)
+        assert guard.calls == restored.calls == int(after_401)
+        assert guard.known_total_tokens == restored.known_total_tokens == 0
+        assert store.load() == cred
+        with store.refresh_lock():
+            assert not holder.is_alive()
+
+
+def test_concurrent_bounded_calls_share_one_rotation(tmp_path: Path) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.nomic_engine.llm.chatgpt_plan_client import (
+        OpenAIChatGptPlanApiClient,
+    )
+    from src.nomic_engine.usage_budget import LlmCallOptions
+
+    fake = FakeAuthServer()
+    store = oauth.CredentialStore(tmp_path / "cfg")
+    original = _signed_in(store.directory, fake)
+    original.expires_at = 0
+    store.save(original)
+    bearers: list[str] = []
+
+    def completed(request: httpx.Request) -> httpx.Response:
+        bearers.append(request.headers["authorization"])
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"type":"response.completed",'
+                b'"response":{"status":"completed"}}\n\n'
+            ),
+        )
+
+    model = live_run._library_model()
+    assert not isinstance(model, str)
+    barrier = threading.Barrier(2)
+    with fake.client() as http:
+        provider = oauth.ChatGptTokenProvider(
+            store,
+            endpoints=fake.endpoints,
+            http=http,
+            refresh_client_factory=lambda: _REAL_ASYNC_CLIENT(
+                transport=fake.transport
+            ),
+        )
+        client = OpenAIChatGptPlanApiClient(
+            model,
+            provider,
+            call_options=LlmCallOptions(per_call_timeout_seconds=2),
+            http_client=_REAL_ASYNC_CLIENT(
+                transport=httpx.MockTransport(completed)
+            ),
+        )
+
+        def call() -> str | None:
+            barrier.wait(3)
+            return client.get_completion(
+                [ChatMessage(role="user", content="Vote")]
+            ).error_kind
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(call) for _ in range(2)]
+            assert [a.result(timeout=4) for a in attempts] == [None, None]
+    saved = store.load()
+    assert saved and saved.refresh_token != original.refresh_token
+    assert [f["grant_type"] for f in fake.token_requests].count(
+        "refresh_token"
+    ) == 1
+    assert bearers == [f"Bearer {saved.access_token}"] * 2
