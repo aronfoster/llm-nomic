@@ -740,3 +740,37 @@ def test_malformed_frame_cannot_turn_partial_text_into_a_move() -> None:
         Server([httpx.Response(200, content=body)])
     ).get_completion(MESSAGES)
     assert result.text is None and result.error_kind == "api_error"
+
+
+def test_failed_response_with_known_usage_can_retry_inside_budget() -> None:
+    server = Server(
+        [
+            httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "type": "response.failed",
+                        "response": {
+                            "id": "failed-1",
+                            "error": {"code": "server_error"},
+                            "usage": {"input_tokens": 2, "output_tokens": 1},
+                        },
+                    }
+                ),
+            ),
+            httpx.Response(200, content=_completed()),
+        ]
+    )
+    client, guard, _tokens = _budgeted(
+        server, UsageBudget(max_total_tokens_per_game=50)
+    )
+    try:
+        result = client.get_completion(MESSAGES)
+        assert result.text is None and result.error_kind == "api_error"
+        assert result.raw_response.id == "failed-1"
+        assert result.raw_response.status == "failed"
+        assert guard.known_total_tokens == 3 and guard.unavailable_calls == 0
+        assert client.get_completion(MESSAGES).text == "hi"
+        assert guard.known_total_tokens == 21 and guard.calls == 2
+    finally:
+        api_clients.clear_chatgpt_plan_token_provider()

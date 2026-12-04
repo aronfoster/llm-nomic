@@ -25,6 +25,9 @@ This project runs full games of Nomic with any mix of human and LLM players. The
 - pip (Python package manager)
 - Git
 
+The optional ChatGPT plan sign-in uses POSIX file ownership, permissions,
+and process locks. Run this provider on Linux, macOS, or inside WSL.
+
 ## Installation
 
 1. **Clone the repository:**

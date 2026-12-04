@@ -264,17 +264,19 @@ async def _sse_events(
             yield event
 
 
-def _incomplete_reason(event: dict[str, Any]) -> str | None:
+def _terminal_result(event: dict[str, Any], status: str) -> ResponsesResult:
     response = event.get("response")
     if not isinstance(response, dict):
-        return None
+        response = {}
+    rid = response.get("id")
     details = response.get("incomplete_details")
-    if not isinstance(details, dict):
-        return None
-    reason = details.get("reason")
-    if isinstance(reason, str):
-        return reason
-    return None
+    reason = details.get("reason") if isinstance(details, dict) else None
+    return ResponsesResult(
+        id=rid if isinstance(rid, str) else None,
+        status=status,
+        incomplete_reason=reason if isinstance(reason, str) else None,
+        usage=_usage_from(response.get("usage")),
+    )
 
 
 def _failed_event_code(event: dict[str, Any]) -> str | None:
@@ -314,35 +316,25 @@ async def parse_stream(lines: AsyncIterator[str]) -> ResponsesResult:
                 or response.get("status") != "completed"
             ):
                 raise ValueError("Malformed response.completed event")
-            rid = response.get("id")
-            result.id = rid if isinstance(rid, str) else None
-            status = response.get("status")
-            result.status = status if isinstance(status, str) else kind
-            details = response.get("incomplete_details")
-            if isinstance(details, dict):
-                reason = details.get("reason")
-                if isinstance(reason, str):
-                    result.incomplete_reason = reason
-            result.usage = _usage_from(response.get("usage"))
-            result.text = "".join(parts)
-            return result
-        elif kind == "response.incomplete":
-            reason = _incomplete_reason(event)
-            detail = f": {reason}" if reason else ""
-            error = ChatGptPlanError(
-                f"Response incomplete{detail}",
-                status_code=None,
-                code="response_incomplete",
+            final = _terminal_result(event, "completed")
+            final.text = "".join(parts)
+            final.events = result.events
+            return final
+        elif kind in ("response.incomplete", "response.failed"):
+            status = kind.removeprefix("response.")
+            final = _terminal_result(event, status)
+            code = (
+                _failed_event_code(event)
+                if status == "failed"
+                else "response_incomplete"
             )
-            response = event.get("response")
-            if isinstance(response, dict):
-                rid = response.get("id")
-                error.response_result = ResponsesResult(
-                    id=rid if isinstance(rid, str) else None,
-                    status="incomplete",
-                    incomplete_reason=reason,
-                    usage=_usage_from(response.get("usage")),
-                )
+            detail = final.incomplete_reason or code or "unknown_error"
+            error = ChatGptPlanError(
+                f"Response {status}: {detail}",
+                status_code=None,
+                code=code,
+            )
+            error.response_result = final
             raise error
         elif kind == "error":
             code = event.get("code")
@@ -354,13 +346,6 @@ async def parse_stream(lines: AsyncIterator[str]) -> ResponsesResult:
                 detail += f": {_short(message_str)}"
             raise ChatGptPlanError(
                 f"Response stream error: {detail}",
-                status_code=None,
-                code=code_str,
-            )
-        elif kind == "response.failed":
-            code_str = _failed_event_code(event)
-            raise ChatGptPlanError(
-                f"Response failed: {code_str or 'unknown_error'}",
                 status_code=None,
                 code=code_str,
             )

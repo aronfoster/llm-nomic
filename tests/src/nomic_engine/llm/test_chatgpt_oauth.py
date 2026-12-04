@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import multiprocessing
+import multiprocessing.synchronize
 import os
 import socket
 import stat
@@ -1440,19 +1441,25 @@ def test_reauth_validation_failure_keeps_saved_session(
     assert saved.client_id == cred.client_id
 
 
-def _concurrent_host_id(directory: str, start: str, out: str) -> None:
-    """Wait for ``start``, then write this process's host id to ``out``."""
-    deadline = time.monotonic() + 5
-    while not os.path.exists(start):
-        if time.monotonic() > deadline:
-            raise TimeoutError("host-id workers were not released")
-        time.sleep(0.01)
-    value = oauth.CredentialStore(directory).host_id()
+def _concurrent_host_id(
+    directory: str, start: multiprocessing.synchronize.Barrier, out: str
+) -> None:
+    """Start all workers together and record the host ID each observes."""
+    start.wait(timeout=10)
+    real_uuid4 = uuid.uuid4
+
+    def slow_uuid4() -> uuid.UUID:
+        time.sleep(0.2)
+        return real_uuid4()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(uuid, "uuid4", slow_uuid4)
+        value = oauth.CredentialStore(directory).host_id()
     Path(out).write_text(value + "\n")
 
 
 def test_concurrent_host_id_creation_returns_the_persisted_value(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """Overlapping first creates all return the one persisted host id.
 
@@ -1460,16 +1467,9 @@ def test_concurrent_host_id_creation_returns_the_persisted_value(
     a cross-process lock each worker would persist and return its own id.
     """
     directory = tmp_path / "cfg"
-    real_uuid4 = uuid.uuid4
-
-    def slow_uuid4() -> uuid.UUID:
-        time.sleep(0.2)
-        return real_uuid4()
-
-    monkeypatch.setattr(uuid, "uuid4", slow_uuid4)
-    ctx = multiprocessing.get_context("fork")
-    start = tmp_path / "start"
-    procs: list[multiprocessing.context.ForkProcess] = []
+    ctx = multiprocessing.get_context("spawn")
+    start = ctx.Barrier(4)
+    procs: list[multiprocessing.context.SpawnProcess] = []
     outs: list[Path] = []
     try:
         for index in range(4):
@@ -1477,11 +1477,10 @@ def test_concurrent_host_id_creation_returns_the_persisted_value(
             outs.append(out)
             proc = ctx.Process(
                 target=_concurrent_host_id,
-                args=(str(directory), str(start), str(out)),
+                args=(str(directory), start, str(out)),
             )
             procs.append(proc)
             proc.start()
-        start.write_text("go\n")
         for proc in procs:
             proc.join(10)
         assert [proc.exitcode for proc in procs] == [0, 0, 0, 0]
@@ -1810,7 +1809,7 @@ def test_first_sign_in_commit_waits_and_keeps_the_other_registration(
     release = tmp_path / "release"
     reached = tmp_path / "reached"
     out = tmp_path / "out"
-    ctx = multiprocessing.get_context("fork")
+    ctx = multiprocessing.get_context("spawn")
     holder = ctx.Process(
         target=_hold_refresh_lock,
         args=(str(directory), str(holding), str(release)),
@@ -1965,3 +1964,32 @@ def test_returning_login_cannot_undo_completed_logout(
     assert (
         saved is not None and saved.access_token is saved.refresh_token is None
     )
+
+
+def test_rejected_account_revokes_only_the_unused_grant(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    first = _sign_in(store, fake)
+    with pytest.raises(
+        oauth.ChatGptAuthError, match="different ChatGPT account"
+    ):
+        _sign_in(store, fake, sub="another-account")
+    assert store.load() == first
+    assert fake.refresh_tokens == {first.refresh_token}
+    assert len(fake.revocations) == 1
+
+
+def test_zero_lifetime_is_expired_even_after_rotation(
+    fake: FakeAuthServer, store: oauth.CredentialStore
+) -> None:
+    fake.expires_in = 0
+    first = _sign_in(store, fake)
+    assert first.expires_in == 0
+    with fake.client() as http:
+        provider = oauth.ChatGptTokenProvider(
+            store, endpoints=fake.endpoints, http=http
+        )
+        with pytest.raises(oauth.TransientAuthError, match="has expired"):
+            provider.access_token()
+        fake.expires_in = 3600
+        assert provider.access_token() != first.access_token
