@@ -106,6 +106,12 @@ plays two LLM players (Ada and Grace) and an LLM judge, all on model
   the Responses stream, and any permitted resend after a 401. A timeout
   before the first Responses POST consumes zero inference calls. A timeout
   during recovery after a 401 leaves exactly one usage row.
+- A timeout can happen after the provider rotates a refresh token but
+  before the replacement reaches this machine. The deadline still applies.
+  If the next renewal confirms the saved token was spent or revoked, the
+  game stops and asks you to run `login` again. Use the same config
+  directory on the VM so login reuses its saved client registration.
+  The timed-out call never sends a late inference request.
 - Every inference request is `POST https://api.openai.com/v1/responses` with
   `store: false` and `stream: true`. The system prompt goes in
   `instructions`.

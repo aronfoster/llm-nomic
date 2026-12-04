@@ -440,10 +440,15 @@ def test_models_validates_catalog_at_the_cli(
         assert output.out.strip() == expected
 
 
-@pytest.mark.parametrize("block", ["lock", "token_endpoint"])
+@pytest.mark.parametrize(
+    "block", ["lock", "token_endpoint", "lost_rotated_reply"]
+)
 @pytest.mark.parametrize("after_401", [False, True])
 def test_auth_wait_respects_call_deadline_and_journal(
-    tmp_path: Path, block: str, after_401: bool
+    tmp_path: Path,
+    block: str,
+    after_401: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
     import time
@@ -457,7 +462,8 @@ def test_auth_wait_respects_call_deadline_and_journal(
     from src.nomic_engine.utils.token_usage_logger import TokenUsageLogger
 
     store = oauth.CredentialStore(tmp_path / "cfg")
-    cred = _signed_in(store.directory)
+    auth = FakeAuthServer()
+    cred = _signed_in(store.directory, auth)
     if not after_401:
         cred.expires_at = 0
         store.save(cred)
@@ -474,6 +480,13 @@ def test_auth_wait_respects_call_deadline_and_journal(
 
     async def stalled(request: httpx.Request) -> httpx.Response:
         auth_requests.append(request)
+        if block == "lost_rotated_reply":
+            reply = auth.transport.handle_request(request)
+            if len(auth_requests) > 1:
+                assert reply.json()["error"] == "refresh_token_reused"
+                return reply
+            assert reply.status_code == 200
+            assert cred.refresh_token not in auth.refresh_tokens
         try:
             await anyio.sleep(3)
             return httpx.Response(503)
@@ -488,7 +501,6 @@ def test_auth_wait_respects_call_deadline_and_journal(
     assert not isinstance(model, str)
     budget = live_run.UsageBudget(max_calls_per_game=2)
     guard = UsageBudgetGuard(budget)
-    auth = FakeAuthServer()
     with auth.client() as http:
         provider = oauth.ChatGptTokenProvider(
             store,
@@ -522,8 +534,8 @@ def test_auth_wait_respects_call_deadline_and_journal(
             if holder.is_alive():
                 holder.join(3)
         assert result.error_kind == "timeout" and not result.provider_call_sent
-        assert len(auth_requests) == (block == "token_endpoint")
-        assert cancelled.is_set() == (block == "token_endpoint")
+        assert len(auth_requests) == (block != "lock")
+        assert cancelled.is_set() == (block != "lock")
         assert len(inference_requests) == int(after_401)
         journal = tmp_path / "usage.jsonl"
         api_clients.log_token_usage(
@@ -535,6 +547,25 @@ def test_auth_wait_respects_call_deadline_and_journal(
         assert store.load() == cred
         with store.refresh_lock():
             assert not holder.is_alive()
+        if block == "lost_rotated_reply":
+            # At the next renewal, the issuer can now definitively reject
+            # the spent token. The timed-out call never schedules a resend.
+            monkeypatch.setattr(oauth, "_utc_now", lambda: cred.expires_at + 1)
+            recovery = client.get_completion(
+                [ChatMessage(role="user", content="Vote")]
+            )
+            assert recovery.error_kind == "terminal" and recovery.stop_reason
+            assert "login" in recovery.stop_reason
+            api_clients.log_token_usage(
+                TokenUsageLogger(journal), recovery, model, "vote", 1, "Ada"
+            )
+            assert len(inference_requests) == int(after_401)
+            assert UsageBudgetGuard(budget, log_path=journal).calls == int(
+                after_401
+            )
+            saved = store.load()
+            assert saved and saved.client_id == cred.client_id
+            assert saved.access_token is saved.refresh_token is None
 
 
 def test_concurrent_bounded_calls_share_one_rotation(tmp_path: Path) -> None:
