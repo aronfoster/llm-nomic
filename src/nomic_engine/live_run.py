@@ -17,9 +17,8 @@ at the next call while a token cap is set. See docs/LIVE_RUN.md.
 from __future__ import annotations
 
 import argparse
-import errno
 import logging
-import socket
+import math
 import sys
 import time
 from collections.abc import Sequence
@@ -131,8 +130,11 @@ def resolve_plan(
     for name in ("turns", "max_calls", "max_tokens", "target_score"):
         if getattr(args, name) <= 0:
             return f"--{name.replace('_', '-')} must be positive"
-    if args.max_wall_seconds <= 0 or args.call_timeout_seconds <= 0:
-        return "time limits must be positive"
+    if not all(
+        math.isfinite(t) and t > 0
+        for t in (args.max_wall_seconds, args.call_timeout_seconds)
+    ):
+        return "time limits must be finite and positive"
     model = _library_model()
     if isinstance(model, str):
         return model
@@ -149,11 +151,19 @@ def resolve_plan(
     )
 
 
-def _signed_in(store: oauth.CredentialStore) -> oauth.ChatGptCredential | None:
-    cred = store.load()
-    if cred is None or not cred.refresh_token or not cred.has_plan_usage():
-        return None
-    return cred
+def _sign_in_problem(cred: oauth.ChatGptCredential | None) -> str | None:
+    if cred is not None and cred.revocation_pending:
+        return "Sign-out is pending. Run logout again."
+    if cred is None or not cred.access_token:
+        return "Not signed in. Run login."
+    if not cred.has_plan_usage():
+        return "ChatGPT plan usage is disabled. Run login to grant access."
+    if (
+        not cred.refresh_token
+        and cred.expires_at <= time.time() + oauth.REFRESH_MARGIN_SECONDS
+    ):
+        return "Sign-in needs renewal. Run login."
+    return None
 
 
 def describe(plan: LiveRunPlan, cred: oauth.ChatGptCredential | None) -> str:
@@ -239,29 +249,11 @@ def create_live_game(plan: LiveRunPlan) -> Path:
     return game_dir
 
 
-def port_is_free(port: int) -> bool:
-    """True if 127.0.0.1:``port`` can be bound right now."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        try:
-            probe.bind(("127.0.0.1", port))
-        except OSError as exc:
-            if exc.errno in (errno.EADDRINUSE, errno.EACCES):
-                return False
-            raise
-    return True
-
-
 def _login(args: argparse.Namespace, store: oauth.CredentialStore) -> int:
-    if args.port is not None and not port_is_free(args.port):
-        print(
-            f"refused: port {args.port} on 127.0.0.1 is busy. Pick another "
-            f"port N and use it on both ends: --port N here and "
-            f"ssh -L N:127.0.0.1:N for a forwarded login.",
-            file=sys.stderr,
-        )
+    if args.port is not None and not 1 <= args.port <= 65535:
+        print("refused: --port must be between 1 and 65535", file=sys.stderr)
         return EXIT_REFUSED
-    port = oauth.DEFAULT_CALLBACK_PORT if args.port is None else args.port
-    cred = oauth.sign_in(store, port=port)
+    cred = oauth.sign_in(store, port=args.port)
     print(
         f"Signed in as {cred.email or cred.subject}; plan usage granted. "
         f"Credentials saved to {store.credential_path} (mode 0600)."
@@ -282,16 +274,17 @@ def _logout(store: oauth.CredentialStore) -> int:
 
 
 def _status(store: oauth.CredentialStore) -> int:
-    cred = _signed_in(store)
-    if cred is None:
-        print(f"Not signed in ({store.credential_path}).")
+    cred = store.load()
+    problem = _sign_in_problem(cred)
+    if problem or cred is None:
+        print(f"{problem} ({store.credential_path})")
         return EXIT_REFUSED
     expires = time.strftime(
         "%Y-%m-%d %H:%M %Z", time.localtime(cred.expires_at)
     )
     print(
         f"Signed in as {cred.email or cred.subject}; access token expires "
-        f"{expires} and refreshes automatically. Scopes: "
+        f"{expires}. Scopes: "
         f"{' '.join(cred.scopes)}"
     )
     return 0
@@ -299,12 +292,17 @@ def _status(store: oauth.CredentialStore) -> int:
 
 def _models(store: oauth.CredentialStore) -> int:
     """List the account's model slugs (no inference, no plan usage)."""
-    provider = oauth.ChatGptTokenProvider(store)
-    token = provider.access_token()
     with httpx.Client(timeout=30.0) as http:
+        provider = oauth.ChatGptTokenProvider(store, http=http)
+        token = provider.access_token()
         response = http.get(
             MODELS_URL, headers={"Authorization": f"Bearer {token}"}
         )
+        if response.status_code == 401:
+            token = provider.force_refresh(token)
+            response = http.get(
+                MODELS_URL, headers={"Authorization": f"Bearer {token}"}
+            )
     if response.status_code != 200:
         print(
             f"Model list failed: HTTP {response.status_code}", file=sys.stderr
@@ -318,20 +316,27 @@ def _models(store: oauth.CredentialStore) -> int:
     if not isinstance(data, dict):
         print("Model list failed: unexpected reply shape", file=sys.stderr)
         return 1
-    entries = data.get("models") or data.get("data") or []
+    entries = data.get("models", data.get("data"))
+    if not isinstance(entries, list):
+        print("Model list failed: missing model array", file=sys.stderr)
+        return 1
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         if entry.get("visibility", "list") != "list":
             continue
         slug = entry.get("slug") or entry.get("id")
-        print(f"{slug}\t{entry.get('display_name', '')}")
+        if isinstance(slug, str) and slug:
+            print(f"{slug}\t{entry.get('display_name', '')}")
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.dry_run and args.action != "run":
+            print("refused: --dry-run applies only to a game", file=sys.stderr)
+            return EXIT_REFUSED
         store = _store(args)
         if args.action == "login":
             return _login(args, store)
@@ -345,17 +350,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(plan, str):
             print(f"refused: {plan}", file=sys.stderr)
             return EXIT_REFUSED
-        cred = _signed_in(store)
-        print(describe(plan, cred))
+        cred = store.load()
+        problem = _sign_in_problem(cred)
+        print(describe(plan, None if problem else cred))
         if args.dry_run:
             print("\nDry run: nothing was created and nothing was started.")
             return 0
-        if cred is None:
-            print(
-                "\nrefused: not signed in. Run:\n  python -m "
-                "src.nomic_engine.live_run openai-chatgpt-plan login",
-                file=sys.stderr,
-            )
+        if problem:
+            print(f"refused: {problem}", file=sys.stderr)
             return EXIT_REFUSED
     except oauth.ChatGptAuthError as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -375,11 +377,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     root = logging.getLogger()
     handlers_before = list(root.handlers)
     level_before = root.level
-    setup_logging(str(game_dir))
-    print(f"\nStarting live game in {game_dir}")
-    register_chatgpt_plan_token_provider(oauth.ChatGptTokenProvider(store))
     try:
-        run_game(str(game_dir), max_turns=plan.turns)
+        setup_logging(str(game_dir))
+        print(f"\nStarting live game in {game_dir}")
+        with httpx.Client(timeout=30.0) as http:
+            register_chatgpt_plan_token_provider(
+                oauth.ChatGptTokenProvider(store, http=http)
+            )
+            run_game(str(game_dir), max_turns=plan.turns)
     except SystemExit as exc:
         # run_game exits nonzero when a cap stops the game; state is saved.
         code = exc.code if isinstance(exc.code, int) else 1

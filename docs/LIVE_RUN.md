@@ -48,7 +48,8 @@ python -m src.nomic_engine.live_run openai-chatgpt-plan login
 
 - The first sign-in registers a per-user client. Its issued `client_id`
   is saved and reused, so later logins skip the consent screen.
-- If the plan-usage scope isn't granted, login fails and saves nothing.
+- If the token response omits plan permission, login retains the verified
+  account with plan usage disabled. Run login again to grant access.
 
 Check it:
 
@@ -105,10 +106,10 @@ plays two LLM players (Ada and Grace) and an LLM judge, all on model
 - `--allow-missing-usage` drops the token cap, leaving only the call and
   time caps.
 - The route can't set `max_output_tokens`, so the token cap can overshoot
-  by one call's output.
+  by one call's input and output.
 - If your plan's usage limit is hit (HTTP 429
   `subscription_sharing_usage_limit_exceeded`), the call counts as a
-  quota error. Check ChatGPT Settings → Usage.
+  quota error and stops the game. Check ChatGPT Settings → Usage.
 
 The game directory is a new `games/live-<timestamp>/` (`-2`, `-3`, ...
 is appended if two runs start in the same second; an existing directory
@@ -123,20 +124,9 @@ VM) is a fresh `login` on that machine, so its browser completes the
 loopback and its own credential file is created. If that VM is
 headless, forward port 1455 as in section 1.
 
-The fallback is to copy the credential file. Do not treat a copy as
-the default:
-
-```sh
-ssh other-host 'mkdir -p ~/.config/llm-nomic && chmod 700 ~/.config/llm-nomic'
-scp -p ~/.config/llm-nomic/chatgpt_credentials.json other-host:~/.config/llm-nomic/
-ssh other-host 'chmod 600 ~/.config/llm-nomic/chatgpt_credentials.json'
-```
-
-- Copy only `chatgpt_credentials.json`. The other machine creates its own
-  `chatgpt_host_id`.
-- Refresh tokens rotate, so once copied, **use the sign-in on one machine
-  only**. Whichever machine refreshes first invalidates the other copy
-  (`refresh_token_reused`), and that one must run `login` again.
+A fresh sign-in gives each runtime its own host ID, registration and
+rotating refresh token. Two machines sharing one refresh token can
+invalidate each other's sessions.
 
 ## 5. Sign out
 
@@ -147,3 +137,6 @@ python -m src.nomic_engine.live_run openai-chatgpt-plan logout
 This revokes the refresh token at OpenAI and clears the local tokens. The
 registration (client ID and host ID) is kept for the next login. You can
 also disconnect llm-nomic in ChatGPT Settings.
+
+If revocation is temporarily unavailable, local access is disabled. Run
+`logout` again to revoke the retained refresh token before signing in.

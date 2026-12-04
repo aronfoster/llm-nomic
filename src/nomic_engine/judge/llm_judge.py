@@ -14,8 +14,8 @@ from ..judge_contracts import (
 from ..llm import (
     ApiClientProtocol,
     PromptBuilder,
-    build_token_usage_record,
     create_api_client,
+    log_token_usage,
 )
 from ..llm import prompts as llm_prompts
 from ..llm.api_clients import BudgetedApiClient
@@ -26,7 +26,12 @@ from ..llm.parsers import (
 )
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
-from ..usage_budget import LlmCallOptions, UsageBudgetGuard
+from ..usage_budget import (
+    LlmCallOptions,
+    UsageBudgetExceeded,
+    UsageBudgetGuard,
+    log_refused_attempts,
+)
 from .base_judge import BaseJudge
 
 if TYPE_CHECKING:
@@ -184,14 +189,14 @@ class LLMJudge(BaseJudge):
         if self.token_usage_logger is None:
             return
         try:
-            record = build_token_usage_record(
-                result=result,
-                model_config=self.model_config,
-                call_type=call_type,
-                move_number=self._current_move_number,
-                player_name="Judge",
+            log_token_usage(
+                self.token_usage_logger,
+                result,
+                self.model_config,
+                call_type,
+                self._current_move_number,
+                "Judge",
             )
-            self.token_usage_logger.log(record)
         except Exception as exc:
             logger.warning(
                 "Judge: failed to build/log token usage record: %s", exc
@@ -481,10 +486,17 @@ class LLMJudge(BaseJudge):
             ChatMessage(role="user", content=update_prompt)
         ]
 
-        result = self.api_client.get_completion(
-            messages, use_cache_control=False
-        )
+        try:
+            result = self.api_client.get_completion(
+                messages, use_cache_control=False
+            )
+        except UsageBudgetExceeded as exc:
+            log_refused_attempts(
+                exc, lambda r: self._log_usage(r, "memory_update")
+            )
+            raise
         self._log_usage(result, "memory_update")
+        result.check_provider_stop()
         response = result.text
 
         if response is None:

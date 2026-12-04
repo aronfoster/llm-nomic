@@ -525,6 +525,10 @@ class JudgeDecisions(BaseModel):
 # --- LLM API Result and Token Usage Models ---
 
 
+class ProviderStopped(Exception):
+    """Provider requires operator action. Propagate through game fallbacks."""
+
+
 @dataclass
 class CompletionResult:
     """Result of a single LLM API call.
@@ -538,6 +542,16 @@ class CompletionResult:
     client_latency_ms: int
     raw_http: Any = None
     error_kind: str | None = None
+    # Attempts already counted by the client, such as a ChatGPT-plan 401
+    # before the refresh retry. The usage logger writes these rows. The
+    # live guard must not count them again.
+    prior_attempts: tuple["CompletionResult", ...] = ()
+    provider_call_sent: bool = True
+    stop_reason: str | None = None
+
+    def check_provider_stop(self) -> None:
+        if self.stop_reason:
+            raise ProviderStopped(self.stop_reason)
 
 
 class TokenUsageRecord(BaseModel):
@@ -595,7 +609,9 @@ class TokenUsageRecord(BaseModel):
     error_kind: Optional[str] = Field(
         default=None,
         description=(
-            "timeout, quota, or api_error when the call failed. "
+            "timeout, quota, terminal, or api_error when the call "
+            "failed. terminal means the provider said the same request "
+            "cannot succeed, so it was not retried. "
             "Null when the provider returned a completion."
         ),
     )

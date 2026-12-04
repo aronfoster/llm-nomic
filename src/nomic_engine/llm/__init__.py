@@ -8,6 +8,7 @@ from .api_clients import (
     OpenAICompatibleApiClient,
     build_token_usage_record,
     create_api_client,
+    log_token_usage,
 )
 from .parsers import (
     parse_discussion_response,
@@ -30,6 +31,7 @@ __all__ = [
     "PromptBuilder",
     "build_token_usage_record",
     "create_api_client",
+    "log_token_usage",
     "load_personality",
     "parse_section_fields",
     "parse_discussion_response",

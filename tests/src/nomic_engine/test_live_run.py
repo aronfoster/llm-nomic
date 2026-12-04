@@ -24,6 +24,7 @@ from src.nomic_engine.llm import chatgpt_oauth as oauth
 from tests.fake_chatgpt_auth import FakeAuthServer
 from tests.scripted_client import ScriptedApiClient
 
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 _REAL_CLIENT = httpx.Client
 
 
@@ -83,12 +84,16 @@ def responses(monkeypatch: pytest.MonkeyPatch) -> FakeResponses:
         return _REAL_CLIENT(transport=transport)
 
     monkeypatch.setattr(httpx, "Client", client)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **_kw: _REAL_ASYNC_CLIENT(transport=transport),
+    )
     # The plan client caches one process-wide httpx.Client. Drop it so
     # this test's fake transport is used, not a previous test's.
     from src.nomic_engine.llm import chatgpt_plan_client
 
-    if hasattr(chatgpt_plan_client, "_SHARED_HTTP"):
-        monkeypatch.setattr(chatgpt_plan_client, "_SHARED_HTTP", None)
+    monkeypatch.setattr(chatgpt_plan_client, "_SHARED_HTTP", None)
     return fake
 
 
@@ -223,7 +228,6 @@ def test_explicit_busy_port_refuses_login(tmp_path: Path, capsys: Any) -> None:
         held.bind(("127.0.0.1", 0))
         held.listen(1)
         port = held.getsockname()[1]
-        assert not live_run.port_is_free(port)
         code = live_run.main(_args(tmp_path, "login", "--port", str(port)))
     assert code == live_run.EXIT_REFUSED
     err = capsys.readouterr().err
@@ -261,3 +265,67 @@ def test_network_error_is_one_line(
     monkeypatch.setattr(httpx, "Client", client)
     assert live_run.main(_args(tmp_path, "models")) == 1
     assert "network error (ConnectError)" in capsys.readouterr().err
+
+
+def test_dry_run_logout_preserves_credentials(tmp_path: Path) -> None:
+    cfg = tmp_path / "cfg"
+    signed_in = _signed_in(cfg)
+    assert (
+        live_run.main(_args(tmp_path, "logout", "--dry-run"))
+        == live_run.EXIT_REFUSED
+    )
+    assert oauth.CredentialStore(cfg).load() == signed_in
+
+
+def test_pending_logout_refuses_status_and_game(
+    tmp_path: Path, responses: FakeResponses, capsys: Any
+) -> None:
+    cfg = tmp_path / "cfg"
+    cred = _signed_in(cfg)
+    cred.revocation_pending = True
+    cred.access_token = cred.id_token = None
+    oauth.CredentialStore(cfg).save(cred)
+    assert live_run.main(_args(tmp_path, "status")) == live_run.EXIT_REFUSED
+    assert live_run.main(_args(tmp_path)) == live_run.EXIT_REFUSED
+    assert "Run logout again" in capsys.readouterr().err
+    assert not (tmp_path / "games").exists() and not responses.bodies
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1"])
+def test_nonfinite_or_negative_timeout_refused(
+    tmp_path: Path, value: str
+) -> None:
+    assert (
+        live_run.main(_args(tmp_path, "--call-timeout-seconds", value))
+        == live_run.EXIT_REFUSED
+    )
+    assert not (tmp_path / "games").exists()
+
+
+def test_plan_limit_stops_uncapped_tokens_game_and_logs_one_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    responses: FakeResponses,
+) -> None:
+    from src.nomic_engine.llm import chatgpt_plan_client
+
+    _signed_in(tmp_path / "cfg")
+    seen: list[httpx.Request] = []
+
+    def limited(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            429,
+            json={
+                "error": {"code": "subscription_sharing_usage_limit_exceeded"}
+            },
+        )
+
+    http = _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(limited))
+    monkeypatch.setattr(chatgpt_plan_client, "_SHARED_HTTP", http)
+    assert live_run.main(_args(tmp_path, "--allow-missing-usage")) != 0
+    assert len(seen) == 1
+    game = next((tmp_path / "games").iterdir())
+    rows = (game / "token_usage.jsonl").read_text().splitlines()
+    assert len(rows) == 1 and json.loads(rows[0])["error_kind"] == "quota"
+    assert api_clients._CHATGPT_PLAN_TOKENS is None

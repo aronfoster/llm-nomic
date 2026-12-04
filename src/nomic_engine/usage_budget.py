@@ -34,12 +34,30 @@ class UsageBudgetExceeded(Exception):
     """Raised when the next provider call would break a configured limit.
 
     The call is not made. ``limit_name`` is the configured field that
-    refused the call.
+    refused the call. ``prior_attempts`` holds attempts the client made
+    and the guard already counted before the refusal (a ChatGPT-plan 401
+    whose refresh retry was refused). Callers write them to the usage log
+    with ``log_refused_attempts`` so a resumed game counts them.
     """
 
     def __init__(self, message: str, *, limit_name: str) -> None:
         super().__init__(message)
         self.limit_name = limit_name
+        self.prior_attempts: tuple[Any, ...] = ()
+
+
+def log_refused_attempts(
+    exc: UsageBudgetExceeded, log_usage: Callable[[Any], None] | None
+) -> None:
+    """Write attempts carried on a cap refusal to the usage log.
+
+    The guard already counted them, so writing the rows does not touch
+    it. Without this, a resumed game would restore one call short.
+    """
+    if log_usage is None:
+        return
+    for attempt in exc.prior_attempts:
+        log_usage(attempt)
 
 
 @dataclass(frozen=True)
