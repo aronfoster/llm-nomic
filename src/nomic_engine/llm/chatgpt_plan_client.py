@@ -23,8 +23,8 @@ rules (https://developers.openai.com/siwc/token-sharing-open-source):
   the usage log can persist it. Logging that row does not count it again.
   If the cap refuses the retry, the row rides on ``UsageBudgetExceeded``
   instead.
-* Errors keep the HTTP status, body shape, code, param, a short detail
-  and the request ID. Codes the provider documents as "do not repeat
+* Errors keep the HTTP status, body shape, recognized code and param,
+  and a validated request ID. Codes the provider documents as "do not repeat
   the same request" (and a coded-less 400/403 from admission) are
   ``terminal``: the retry loop stops instead of resending.
 * With no per-call timeout the shared HTTP client waits indefinitely.
@@ -39,6 +39,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -143,9 +144,24 @@ TERMINAL_ERROR_CODES = frozenset(
 # neither changes on an identical retry. 503 stays retryable.
 TERMINAL_STATUSES_WITHOUT_CODE = frozenset({400, 403})
 
-# Diagnostic text kept from an error body. Enough to tell permission,
-# region and routing failures apart without logging a whole page.
-_MAX_DETAIL_CHARS = 300
+# Only documented identifiers belong in a persistent game log. Free-form
+# provider text can echo prompts, headers, or credentials.
+KNOWN_CODES = TERMINAL_ERROR_CODES | {
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_usage_unavailable",
+    "rate_limit_exceeded",
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "server_error",
+    "invalid_request_error",
+    "invalid_api_key",
+    "invalid_token",
+    "token_expired",
+}
+
+
+def _known_code(value: object) -> str | None:
+    return value if isinstance(value, str) and value in KNOWN_CODES else None
 
 
 class ChatGptPlanError(RuntimeError):
@@ -153,7 +169,7 @@ class ChatGptPlanError(RuntimeError):
 
     ``terminal`` means the documented recovery is "do not retry the same
     request"; ``classify_provider_error`` reports it as ``terminal`` and
-    the retry loop stops. ``request_id``, ``body_shape`` and ``detail``
+    the retry loop stops. ``request_id``, ``body_shape`` and ``param``
     are kept for diagnosis.
     """
 
@@ -166,7 +182,6 @@ class ChatGptPlanError(RuntimeError):
         terminal: bool = False,
         request_id: str | None = None,
         body_shape: str | None = None,
-        detail: str | None = None,
         param: str | None = None,
     ) -> None:
         super().__init__(message)
@@ -175,7 +190,6 @@ class ChatGptPlanError(RuntimeError):
         self.terminal = terminal or code in TERMINAL_ERROR_CODES
         self.request_id = request_id
         self.body_shape = body_shape
-        self.detail = detail
         self.param = param
         self.response_result: ResponsesResult | None = None
 
@@ -274,7 +288,12 @@ def _terminal_result(event: dict[str, Any], status: str) -> ResponsesResult:
     return ResponsesResult(
         id=rid if isinstance(rid, str) else None,
         status=status,
-        incomplete_reason=reason if isinstance(reason, str) else None,
+        incomplete_reason=(
+            reason
+            if isinstance(reason, str)
+            and reason in {"max_output_tokens", "content_filter"}
+            else None
+        ),
         usage=_usage_from(response.get("usage")),
     )
 
@@ -287,10 +306,7 @@ def _failed_event_code(event: dict[str, Any]) -> str | None:
     err = response.get("error")
     if not isinstance(err, dict):
         return None
-    code = err.get("code")
-    if isinstance(code, str):
-        return code
-    return None
+    return _known_code(err.get("code"))
 
 
 async def parse_stream(lines: AsyncIterator[str]) -> ResponsesResult:
@@ -337,17 +353,11 @@ async def parse_stream(lines: AsyncIterator[str]) -> ResponsesResult:
             error.response_result = final
             raise error
         elif kind == "error":
-            code = event.get("code")
-            message = event.get("message")
-            code_str = code if isinstance(code, str) else None
-            message_str = message if isinstance(message, str) else None
-            detail = code_str or "unknown_error"
-            if message_str:
-                detail += f": {_short(message_str)}"
+            code = _known_code(event.get("code"))
             raise ChatGptPlanError(
-                f"Response stream error: {detail}",
+                f"Response stream error: {code or 'unknown_error'}",
                 status_code=None,
-                code=code_str,
+                code=code,
             )
     raise ChatGptPlanError(
         "Stream ended without response.completed",
@@ -356,25 +366,11 @@ async def parse_stream(lines: AsyncIterator[str]) -> ResponsesResult:
     )
 
 
-def _short(text: str) -> str:
-    text = " ".join(text.split())
-    if len(text) > _MAX_DETAIL_CHARS:
-        return text[: _MAX_DETAIL_CHARS - 3] + "..."
-    return text
-
-
 def _error_from(response: httpx.Response) -> ChatGptPlanError:
-    """Build the error for a non-200, non-401 response.
-
-    Keeps the status, the body shape (``error`` object, admission
-    ``detail``, other JSON, non-JSON or empty), the code and param when
-    present, a short diagnostic text, and the request ID, as the
-    provider's recovery guidance asks. No token is in any of these.
-    """
+    """Classify the error using safe identifiers. Never echo an error body."""
     status = response.status_code
     code: str | None = None
     param: str | None = None
-    detail: str | None = None
     raw = response.read()
     request_id = response.headers.get("x-request-id") or None
     if not raw.strip():
@@ -385,26 +381,33 @@ def _error_from(response: httpx.Response) -> ChatGptPlanError:
         except ValueError:
             payload = None
             shape = "non_json"
-            detail = _short(raw.decode("utf-8", "replace"))
         else:
             shape = "other_json"
         if isinstance(payload, dict):
             err = payload.get("error")
             if isinstance(err, dict):
                 shape = "error_object"
-                if isinstance(err.get("code"), str):
-                    code = err["code"]
-                if isinstance(err.get("param"), str):
-                    param = err["param"]
-                if isinstance(err.get("message"), str):
-                    detail = _short(err["message"])
+                code = _known_code(err.get("code"))
+                field = err.get("param")
+                if isinstance(field, str) and field in (
+                    UNSUPPORTED_FIELDS
+                    | {
+                        "tools",
+                        "input",
+                        "model",
+                        "service_tier",
+                        "instructions",
+                    }
+                ):
+                    param = field
             elif isinstance(payload.get("detail"), str):
                 shape = "detail"
-                detail = _short(payload["detail"])
             if request_id is None and isinstance(
                 payload.get("request_id"), str
             ):
                 request_id = payload["request_id"]
+    if request_id and not re.fullmatch(r"req_[a-zA-Z0-9-]{1,64}", request_id):
+        request_id = None
     terminal = code in TERMINAL_ERROR_CODES or (
         code is None and status in TERMINAL_STATUSES_WITHOUT_CODE
     )
@@ -414,8 +417,6 @@ def _error_from(response: httpx.Response) -> ChatGptPlanError:
     if request_id:
         parts.append(f"request_id={request_id}")
     message = f"Responses API returned HTTP {status} ({', '.join(parts)})"
-    if detail:
-        message += f": {detail}"
     if terminal:
         message += " [not retried: the same request cannot succeed]"
     return ChatGptPlanError(
@@ -425,7 +426,6 @@ def _error_from(response: httpx.Response) -> ChatGptPlanError:
         terminal=terminal,
         request_id=request_id,
         body_shape=shape,
-        detail=detail,
         param=param,
     )
 
@@ -446,7 +446,6 @@ def _refreshed_401_error(response: httpx.Response) -> ChatGptPlanError:
         terminal=True,
         request_id=parsed.request_id,
         body_shape=parsed.body_shape,
-        detail=parsed.detail,
         param=parsed.param,
     )
 
@@ -523,13 +522,16 @@ class OpenAIChatGptPlanApiClient:
         )
 
     async def _post(
-        self, token: str, body: dict[str, Any], refresh_on_401: bool
+        self,
+        token: str,
+        body: dict[str, Any],
+        refresh_on_401: bool,
+        timeout: float | None,
     ) -> ResponsesResult | int:
         """Cancel the entire HTTP exchange on timeout, including headers
         and a stream that never yields a complete line. Context exit releases
         the connection before control returns to the synchronous caller.
         """
-        timeout = self._options.per_call_timeout_seconds
         with fail_after(timeout):
             async with self._http.stream(
                 "POST",
@@ -543,14 +545,26 @@ class OpenAIChatGptPlanApiClient:
                     httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
                 ),
             ) as response:
-                if response.status_code == 401 and refresh_on_401:
-                    return 401
                 if response.status_code != 200:
                     await response.aread()
                     if response.status_code == 401:
+                        if refresh_on_401:
+                            error = _error_from(response)
+                            if error.terminal:
+                                raise error
+                            return 401
                         raise _refreshed_401_error(response)
                     raise _error_from(response)
                 return await parse_stream(response.aiter_lines())
+
+    def _remaining_timeout(self, started: float) -> float | None:
+        limit = self._options.per_call_timeout_seconds
+        if limit is None:
+            return None
+        remaining = limit - (self._clock() - started)
+        if remaining <= 0:
+            raise TimeoutError("Responses call deadline elapsed")
+        return remaining
 
     def get_completion(
         self, messages: list[ChatMessage], *, use_cache_control: bool = True
@@ -566,8 +580,9 @@ class OpenAIChatGptPlanApiClient:
             portal = _network_portal()
             if self._usage_guard is not None:
                 self._usage_guard.before_call()
+            remaining = self._remaining_timeout(start)
             sent = True
-            outcome = portal.call(self._post, token, body, True)
+            outcome = portal.call(self._post, token, body, True, remaining)
             if outcome == 401:
                 rejected = (self._rejected_401(start),)
                 sent = False
@@ -575,8 +590,11 @@ class OpenAIChatGptPlanApiClient:
                 token = self._tokens.force_refresh(token)
                 if self._usage_guard is not None:
                     self._usage_guard.before_call()
+                remaining = self._remaining_timeout(start)
                 sent = True
-                outcome = portal.call(self._post, token, body, False)
+                outcome = portal.call(
+                    self._post, token, body, False, remaining
+                )
             assert isinstance(outcome, ResponsesResult)
             return CompletionResult(
                 text=outcome.text,

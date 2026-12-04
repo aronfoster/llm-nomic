@@ -516,15 +516,10 @@ def _retry(
 def test_terminal_plan_errors_are_not_retried(status: int, code: str) -> None:
     assert code in TERMINAL_ERROR_CODES
     err = {"error": {"code": code}}
-    # A 401 status reaches the refresh path first; the second reply is
-    # the structured error after the refresh.
-    replies = [httpx.Response(status, json=err)] * 3
-    if status == 401:
-        replies = [httpx.Response(401)] + [httpx.Response(403, json=err)] * 3
-    server = Server(replies)
+    server = Server([httpx.Response(status, json=err)])
     with pytest.raises(ProviderStopped, match="retry cannot fix"):
         _retry(_client(server))
-    assert len(server.requests) == (2 if status == 401 else 1)
+    assert len(server.requests) == 1
 
 
 def test_refreshed_token_rejected_again_is_not_retried() -> None:
@@ -557,11 +552,10 @@ def test_admission_detail_body_keeps_diagnostics() -> None:
     error = _error_from(response)
     assert error.status_code == 403 and error.code is None
     assert error.body_shape == "detail"
-    assert error.detail == "region unavailable"
     assert error.request_id == "req_abc"
     assert error.terminal is True
     text = str(error)
-    assert "HTTP 403" in text and "region unavailable" in text
+    assert "HTTP 403" in text and "region unavailable" not in text
     assert "request_id=req_abc" in text and "body=detail" in text
 
 
@@ -581,7 +575,7 @@ def test_structured_error_keeps_code_param_and_message() -> None:
     assert error.body_shape == "error_object"
     assert error.param == "tools"
     assert "param=tools" in str(error) and "request_id=req_def" in str(error)
-    assert "tools are not supported" in str(error)
+    assert "tools are not supported" not in str(error)
 
 
 def test_non_json_and_empty_bodies_are_described() -> None:
@@ -589,11 +583,11 @@ def test_non_json_and_empty_bodies_are_described() -> None:
         httpx.Response(502, content=b"<html>bad gateway</html>")
     )
     assert html.body_shape == "non_json" and html.terminal is False
-    assert "bad gateway" in str(html)
+    assert "bad gateway" not in str(html)
     empty = _error_from(httpx.Response(503))
     assert empty.body_shape == "empty" and empty.terminal is False
     long = _error_from(httpx.Response(503, json={"detail": "x" * 5000}))
-    assert long.detail is not None and len(long.detail) <= 300
+    assert "xxxxx" not in str(long)
 
 
 def test_cap_refusal_after_401_logs_the_rejected_attempt(
@@ -774,3 +768,31 @@ def test_failed_response_with_known_usage_can_retry_inside_budget() -> None:
         assert guard.known_total_tokens == 21 and guard.calls == 2
     finally:
         api_clients.clear_chatgpt_plan_token_provider()
+
+
+@pytest.mark.parametrize(
+    "shape", ["raw", "detail", "structured", "error", "failed"]
+)
+def test_untrusted_diagnostics_never_reach_game_logs(
+    shape: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "private-sentinel"
+    fields = {"message": secret, "code": secret, "param": secret}
+    if shape in ("error", "failed"):
+        event = (
+            {"type": "error", **fields}
+            if shape == "error"
+            else {"type": "response.failed", "response": {"error": fields}}
+        )
+        response = httpx.Response(200, content=_sse(event))
+    elif shape == "raw":
+        response = httpx.Response(503, content=secret.encode())
+    else:
+        data = {"detail": secret} if shape == "detail" else {"error": fields}
+        response = httpx.Response(
+            403, json=data, headers={"x-request-id": secret}
+        )
+    result = _client(Server([response])).get_completion(MESSAGES)
+    assert result.text is None and secret not in caplog.text
+    assert secret not in str(result.stop_reason)
