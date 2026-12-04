@@ -17,7 +17,7 @@ rules (https://developers.openai.com/siwc/token-sharing-open-source):
 * Usage for the budget guard comes from ``response.completed``. A stream
   without it reports usage as unavailable, which stops a token-capped
   game.
-* On HTTP 401 the token is refreshed once and the request retried once.
+* A recoverable HTTP 401 allows one refresh and retry within the deadline.
   With a usage guard attached, that retry is its own budgeted call.
   The rejected attempt is returned on the completion as zero tokens so
   the usage log can persist it. Logging that row does not count it again.
@@ -134,8 +134,6 @@ TERMINAL_ERROR_CODES = frozenset(
         "subscription_sharing_invalid_user",
         "chatpass_v2_scope_not_authorized",
         "chatpass_v2_invalid_authorization_context",
-        # Our own code for a 401 on the refreshed token: sign in again.
-        "unauthorized",
     }
 )
 
@@ -155,6 +153,7 @@ KNOWN_CODES = TERMINAL_ERROR_CODES | {
     "server_error",
     "invalid_request_error",
     "invalid_api_key",
+    "unauthorized",
     "invalid_token",
     "token_expired",
 }
@@ -286,7 +285,12 @@ def _terminal_result(event: dict[str, Any], status: str) -> ResponsesResult:
     details = response.get("incomplete_details")
     reason = details.get("reason") if isinstance(details, dict) else None
     return ResponsesResult(
-        id=rid if isinstance(rid, str) else None,
+        id=(
+            rid
+            if isinstance(rid, str)
+            and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,128}", rid)
+            else None
+        ),
         status=status,
         incomplete_reason=(
             reason

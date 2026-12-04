@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 
 import httpx
@@ -745,7 +746,7 @@ def test_failed_response_with_known_usage_can_retry_inside_budget() -> None:
                     {
                         "type": "response.failed",
                         "response": {
-                            "id": "failed-1",
+                            "id": "resp_failed-1",
                             "error": {"code": "server_error"},
                             "usage": {"input_tokens": 2, "output_tokens": 1},
                         },
@@ -761,7 +762,7 @@ def test_failed_response_with_known_usage_can_retry_inside_budget() -> None:
     try:
         result = client.get_completion(MESSAGES)
         assert result.text is None and result.error_kind == "api_error"
-        assert result.raw_response.id == "failed-1"
+        assert result.raw_response.id == "resp_failed-1"
         assert result.raw_response.status == "failed"
         assert guard.known_total_tokens == 3 and guard.unavailable_calls == 0
         assert client.get_completion(MESSAGES).text == "hi"
@@ -796,3 +797,68 @@ def test_untrusted_diagnostics_never_reach_game_logs(
     result = _client(Server([response])).get_completion(MESSAGES)
     assert result.text is None and secret not in caplog.text
     assert secret not in str(result.stop_reason)
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "incomplete"])
+@pytest.mark.parametrize(
+    "rid, expected",
+    [
+        ("resp_ab123", "resp_ab123"),
+        ("private-sentinel", None),
+        ("resp_" + "x" * 129, None),
+        ("resp_token with spaces", None),
+    ],
+)
+def test_usage_journal_only_records_bounded_response_ids(
+    tmp_path: Path, status: str, rid: str, expected: str | None
+) -> None:
+    from src.nomic_engine.utils.token_usage_logger import TokenUsageLogger
+
+    event = {
+        "type": f"response.{status}",
+        "response": {"id": rid, "status": status},
+    }
+    server = Server([httpx.Response(200, content=_sse(event))])
+    result = _client(server).get_completion(MESSAGES)
+    path = tmp_path / "token_usage.jsonl"
+    api_clients.log_token_usage(
+        TokenUsageLogger(path), result, MODEL, "vote", 1, "Ada"
+    )
+    saved = path.read_text()
+    assert json.loads(saved)["request_id"] == expected
+    if expected is None:
+        assert rid not in saved
+
+
+def test_first_generic_unauthorized_allows_one_refresh() -> None:
+    tokens = Tokens()
+    generic = {"error": {"code": "unauthorized"}}
+    server = Server(
+        [
+            httpx.Response(401, json=generic),
+            httpx.Response(200, content=_completed()),
+        ]
+    )
+    assert _client(server, tokens).get_completion(MESSAGES).text == "hi"
+    assert tokens.refreshes == 1 and len(server.requests) == 2
+
+
+def test_expired_deadline_prevents_resend_after_refresh() -> None:
+    now = [0.0]
+
+    class SlowRefresh(Tokens):
+        def force_refresh(self, rejected_token: str) -> str:
+            now[0] += 10
+            return super().force_refresh(rejected_token)
+
+    server = Server([httpx.Response(401)])
+    client = _client(
+        server,
+        SlowRefresh(),
+        clock=lambda: now[0],
+        call_options=LlmCallOptions(per_call_timeout_seconds=5),
+    )
+    result = client.get_completion(MESSAGES)
+    assert result.error_kind == "timeout"
+    assert not result.provider_call_sent
+    assert len(result.prior_attempts) == len(server.requests) == 1
