@@ -3,10 +3,12 @@
 llm-nomic can play a bounded game on your ChatGPT plan (Plus, Pro,
 Business, Enterprise) through OpenAI's documented
 [Sign in with ChatGPT for open-source apps](https://developers.openai.com/siwc/token-sharing-open-source)
-flow. There's no API key, no client secret, and no pay-as-you-go billing.
-Calls count against your ChatGPT plan's usage limits. On Business, a
-workspace admin must have ChatGPT plan usage for third-party apps
-switched on.
+flow. The game uses the selected ChatGPT plan. It has no API-key fallback.
+Business workspaces can use credits beyond included usage. Before the
+first VM run, verify the selected workspace is eligible, third-party
+plan usage is enabled, and its current allowance and credit settings
+permit the intended run. If the run must use included usage only and
+you cannot confirm that, stop before inference.
 
 All commands run from the repository root, in the project's virtualenv
 (`pip install -r requirements.txt`).
@@ -49,7 +51,9 @@ python -m src.nomic_engine.live_run openai-chatgpt-plan login
 - The first sign-in registers a per-user client. Its issued `client_id`
   is saved and reused, so later logins skip the consent screen.
 - If the token response omits plan permission, login retains the verified
-  account with plan usage disabled. Run login again to grant access.
+  account with plan usage disabled. To request consent explicitly, use
+  `login --enable-plan` (with the same `--port` if forwarding).
+  Ordinary login does not force consent.
 
 Check it:
 
@@ -67,7 +71,8 @@ If `gpt-5.2` isn't in the `models` list, change `api_model_id` of the
 | --- | --- |
 | `~/.config/llm-nomic/chatgpt_credentials.json` | issued client ID, verified account (`sub`, email), ID/access/refresh tokens, scopes, expiry |
 | `~/.config/llm-nomic/chatgpt_host_id` | this computer's stable `ext_agent_host_id` |
-| `~/.config/llm-nomic/chatgpt_credentials.lock` | refresh lock (empty) |
+| `~/.config/llm-nomic/chatgpt_credentials.lock` | cross-process credential lock (empty) |
+| `~/.config/llm-nomic/chatgpt_logout_generation` | opaque marker used to cancel sign-ins still open in a browser when logout runs |
 
 - The directory is `0700` and the files are `0600`, written atomically. A
   file readable by group or others is refused.
@@ -100,7 +105,8 @@ plays two LLM players (Ada and Grace) and an LLM judge, all on model
 - Every request is `POST https://api.openai.com/v1/responses` with
   `store: false` and `stream: true`. The system prompt goes in
   `instructions`.
-- Usage is read from each `response.completed` event. The game stops
+- Reported usage is recorded on completed, failed, and incomplete
+  responses. Only a completed response can supply a move. The game stops
   before the next call once a cap is reached. If a call reports no usage,
   the game stops at the next call while a token cap is set.
 - `--allow-missing-usage` drops the token cap, leaving only the call and
@@ -138,5 +144,8 @@ This revokes the refresh token at OpenAI and clears the local tokens. The
 registration (client ID and host ID) is kept for the next login. You can
 also disconnect llm-nomic in ChatGPT Settings.
 
-If revocation is temporarily unavailable, local access is disabled. Run
-`logout` again to revoke the retained refresh token before signing in.
+Logout disables local access before contacting the provider and retries
+temporary failures a bounded number of times. When the command finishes,
+all local tokens are cleared. If remote revocation could not be confirmed,
+disconnect llm-nomic in ChatGPT Settings. If the process itself was
+interrupted during revocation, run `logout` again to finish.

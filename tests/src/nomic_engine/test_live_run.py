@@ -329,3 +329,110 @@ def test_plan_limit_stops_uncapped_tokens_game_and_logs_one_request(
     rows = (game / "token_usage.jsonl").read_text().splitlines()
     assert len(rows) == 1 and json.loads(rows[0])["error_kind"] == "quota"
     assert api_clients._CHATGPT_PLAN_TOKENS is None
+
+
+def test_cli_requests_consent_only_on_explicit_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from functools import partial
+
+    fake = FakeAuthServer()
+    real_sign_in = oauth.sign_in
+    with fake.client() as http:
+        monkeypatch.setattr(
+            oauth,
+            "sign_in",
+            partial(
+                real_sign_in,
+                endpoints=fake.endpoints,
+                http=http,
+                open_browser=fake.authorize,
+                listener_factory=fake.listener_factory,
+            ),
+        )
+        assert (
+            live_run.main(_args(tmp_path, "status", "--enable-plan"))
+            == live_run.EXIT_REFUSED
+        )
+        assert not (tmp_path / "cfg").exists()
+        assert live_run.main(_args(tmp_path, "login")) == 0
+        assert "prompt" not in fake.authorize_params[-1]
+        assert live_run.main(_args(tmp_path, "login", "--enable-plan")) == 0
+        assert fake.authorize_params[-1]["prompt"] == "consent"
+
+
+def test_cli_logout_clears_tokens_when_revocation_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from functools import partial
+
+    cfg = tmp_path / "cfg"
+    original = _signed_in(cfg)
+    fake = FakeAuthServer()
+    fake.revoke_status = 503
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: _REAL_CLIENT(transport=fake.transport)
+    )
+    monkeypatch.setattr(
+        oauth,
+        "sign_out",
+        partial(
+            oauth.sign_out, endpoints=fake.endpoints, sleep=lambda _delay: None
+        ),
+    )
+    assert live_run.main(_args(tmp_path, "logout")) == 0
+    output = capsys.readouterr().out
+    assert "NOT confirmed" in output and "ChatGPT Settings" in output
+    assert len(fake.revocations) == oauth.REVOKE_MAX_ATTEMPTS
+    saved = oauth.CredentialStore(cfg).load()
+    assert saved and saved.client_id == original.client_id
+    assert saved.access_token is saved.refresh_token is saved.id_token is None
+    assert not saved.revocation_pending
+
+
+@pytest.mark.parametrize(
+    "payload, code, expected",
+    [
+        (["model"], 1, "unexpected reply shape"),
+        ({"models": {"slug": "wrong"}}, 1, "missing model array"),
+        ({"data": "wrong"}, 1, "missing model array"),
+        ({"models": []}, 0, ""),
+        (
+            {
+                "models": [
+                    {"slug": "hidden", "visibility": "hide"},
+                    {"slug": "unspecified"},
+                    {
+                        "slug": "shown",
+                        "visibility": "list",
+                        "display_name": "Visible",
+                    },
+                ]
+            },
+            0,
+            "shown\tVisible",
+        ),
+        ({"data": [{"id": "other"}]}, 0, "other"),
+    ],
+)
+def test_models_validates_catalog_at_the_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    payload: object,
+    code: int,
+    expected: str,
+) -> None:
+    _signed_in(tmp_path / "cfg")
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json=payload)
+    )
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: _REAL_CLIENT(transport=transport)
+    )
+    assert live_run.main(_args(tmp_path, "models")) == code
+    output = capsys.readouterr()
+    if code:
+        assert expected in output.err and len(output.err.splitlines()) == 1
+    else:
+        assert output.out.strip() == expected

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 
 import httpx
@@ -516,15 +517,10 @@ def _retry(
 def test_terminal_plan_errors_are_not_retried(status: int, code: str) -> None:
     assert code in TERMINAL_ERROR_CODES
     err = {"error": {"code": code}}
-    # A 401 status reaches the refresh path first; the second reply is
-    # the structured error after the refresh.
-    replies = [httpx.Response(status, json=err)] * 3
-    if status == 401:
-        replies = [httpx.Response(401)] + [httpx.Response(403, json=err)] * 3
-    server = Server(replies)
+    server = Server([httpx.Response(status, json=err)])
     with pytest.raises(ProviderStopped, match="retry cannot fix"):
         _retry(_client(server))
-    assert len(server.requests) == (2 if status == 401 else 1)
+    assert len(server.requests) == 1
 
 
 def test_refreshed_token_rejected_again_is_not_retried() -> None:
@@ -557,11 +553,10 @@ def test_admission_detail_body_keeps_diagnostics() -> None:
     error = _error_from(response)
     assert error.status_code == 403 and error.code is None
     assert error.body_shape == "detail"
-    assert error.detail == "region unavailable"
     assert error.request_id == "req_abc"
     assert error.terminal is True
     text = str(error)
-    assert "HTTP 403" in text and "region unavailable" in text
+    assert "HTTP 403" in text and "region unavailable" not in text
     assert "request_id=req_abc" in text and "body=detail" in text
 
 
@@ -581,7 +576,7 @@ def test_structured_error_keeps_code_param_and_message() -> None:
     assert error.body_shape == "error_object"
     assert error.param == "tools"
     assert "param=tools" in str(error) and "request_id=req_def" in str(error)
-    assert "tools are not supported" in str(error)
+    assert "tools are not supported" not in str(error)
 
 
 def test_non_json_and_empty_bodies_are_described() -> None:
@@ -589,11 +584,11 @@ def test_non_json_and_empty_bodies_are_described() -> None:
         httpx.Response(502, content=b"<html>bad gateway</html>")
     )
     assert html.body_shape == "non_json" and html.terminal is False
-    assert "bad gateway" in str(html)
+    assert "bad gateway" not in str(html)
     empty = _error_from(httpx.Response(503))
     assert empty.body_shape == "empty" and empty.terminal is False
     long = _error_from(httpx.Response(503, json={"detail": "x" * 5000}))
-    assert long.detail is not None and len(long.detail) <= 300
+    assert "xxxxx" not in str(long)
 
 
 def test_cap_refusal_after_401_logs_the_rejected_attempt(
@@ -751,7 +746,7 @@ def test_failed_response_with_known_usage_can_retry_inside_budget() -> None:
                     {
                         "type": "response.failed",
                         "response": {
-                            "id": "failed-1",
+                            "id": "resp_failed-1",
                             "error": {"code": "server_error"},
                             "usage": {"input_tokens": 2, "output_tokens": 1},
                         },
@@ -767,10 +762,103 @@ def test_failed_response_with_known_usage_can_retry_inside_budget() -> None:
     try:
         result = client.get_completion(MESSAGES)
         assert result.text is None and result.error_kind == "api_error"
-        assert result.raw_response.id == "failed-1"
+        assert result.raw_response.id == "resp_failed-1"
         assert result.raw_response.status == "failed"
         assert guard.known_total_tokens == 3 and guard.unavailable_calls == 0
         assert client.get_completion(MESSAGES).text == "hi"
         assert guard.known_total_tokens == 21 and guard.calls == 2
     finally:
         api_clients.clear_chatgpt_plan_token_provider()
+
+
+@pytest.mark.parametrize(
+    "shape", ["raw", "detail", "structured", "error", "failed"]
+)
+def test_untrusted_diagnostics_never_reach_game_logs(
+    shape: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "private-sentinel"
+    fields = {"message": secret, "code": secret, "param": secret}
+    if shape in ("error", "failed"):
+        event = (
+            {"type": "error", **fields}
+            if shape == "error"
+            else {"type": "response.failed", "response": {"error": fields}}
+        )
+        response = httpx.Response(200, content=_sse(event))
+    elif shape == "raw":
+        response = httpx.Response(503, content=secret.encode())
+    else:
+        data = {"detail": secret} if shape == "detail" else {"error": fields}
+        response = httpx.Response(
+            403, json=data, headers={"x-request-id": secret}
+        )
+    result = _client(Server([response])).get_completion(MESSAGES)
+    assert result.text is None and secret not in caplog.text
+    assert secret not in str(result.stop_reason)
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "incomplete"])
+@pytest.mark.parametrize(
+    "rid, expected",
+    [
+        ("resp_ab123", "resp_ab123"),
+        ("private-sentinel", None),
+        ("resp_" + "x" * 129, None),
+        ("resp_token with spaces", None),
+    ],
+)
+def test_usage_journal_only_records_bounded_response_ids(
+    tmp_path: Path, status: str, rid: str, expected: str | None
+) -> None:
+    from src.nomic_engine.utils.token_usage_logger import TokenUsageLogger
+
+    event = {
+        "type": f"response.{status}",
+        "response": {"id": rid, "status": status},
+    }
+    server = Server([httpx.Response(200, content=_sse(event))])
+    result = _client(server).get_completion(MESSAGES)
+    path = tmp_path / "token_usage.jsonl"
+    api_clients.log_token_usage(
+        TokenUsageLogger(path), result, MODEL, "vote", 1, "Ada"
+    )
+    saved = path.read_text()
+    assert json.loads(saved)["request_id"] == expected
+    if expected is None:
+        assert rid not in saved
+
+
+def test_first_generic_unauthorized_allows_one_refresh() -> None:
+    tokens = Tokens()
+    generic = {"error": {"code": "unauthorized"}}
+    server = Server(
+        [
+            httpx.Response(401, json=generic),
+            httpx.Response(200, content=_completed()),
+        ]
+    )
+    assert _client(server, tokens).get_completion(MESSAGES).text == "hi"
+    assert tokens.refreshes == 1 and len(server.requests) == 2
+
+
+def test_expired_deadline_prevents_resend_after_refresh() -> None:
+    now = [0.0]
+
+    class SlowRefresh(Tokens):
+        def force_refresh(self, rejected_token: str) -> str:
+            now[0] += 10
+            return super().force_refresh(rejected_token)
+
+    server = Server([httpx.Response(401)])
+    client = _client(
+        server,
+        SlowRefresh(),
+        clock=lambda: now[0],
+        call_options=LlmCallOptions(per_call_timeout_seconds=5),
+    )
+    result = client.get_completion(MESSAGES)
+    assert result.error_kind == "timeout"
+    assert not result.provider_call_sent
+    assert len(result.prior_attempts) == len(server.requests) == 1

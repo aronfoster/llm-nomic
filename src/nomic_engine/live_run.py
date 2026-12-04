@@ -78,6 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("action", nargs="?", default="run", choices=ACTIONS)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
+        "--enable-plan",
+        action="store_true",
+        help="On login, explicitly request consent for ChatGPT plan usage.",
+    )
+    parser.add_argument(
         "--config-dir",
         default=None,
         help=(
@@ -157,7 +162,7 @@ def _sign_in_problem(cred: oauth.ChatGptCredential | None) -> str | None:
     if cred is None or not cred.access_token:
         return "Not signed in. Run login."
     if not cred.has_plan_usage():
-        return "ChatGPT plan usage is disabled. Run login to grant access."
+        return "ChatGPT plan usage is disabled. Run login --enable-plan."
     if (
         not cred.refresh_token
         and cred.expires_at <= time.time() + oauth.REFRESH_MARGIN_SECONDS
@@ -184,8 +189,8 @@ def describe(plan: LiveRunPlan, cred: oauth.ChatGptCredential | None) -> str:
         f"  signed in      : {who}",
         f"  game directory : {plan.games_dir}/live-<timestamp>[-N] "
         "(a new directory; an existing one is never reused)",
-        "  billing        : your ChatGPT plan's usage limits; no API "
-        "key, no pay-as-you-go charge",
+        "  billing        : ChatGPT plan; workspace credits may apply "
+        "under your workspace settings. Check before running.",
     ]
     return "\n".join(lines)
 
@@ -253,7 +258,9 @@ def _login(args: argparse.Namespace, store: oauth.CredentialStore) -> int:
     if args.port is not None and not 1 <= args.port <= 65535:
         print("refused: --port must be between 1 and 65535", file=sys.stderr)
         return EXIT_REFUSED
-    cred = oauth.sign_in(store, port=args.port)
+    cred = oauth.sign_in(
+        store, port=args.port, request_consent=args.enable_plan
+    )
     print(
         f"Signed in as {cred.email or cred.subject}; plan usage granted. "
         f"Credentials saved to {store.credential_path} (mode 0600)."
@@ -323,7 +330,10 @@ def _models(store: oauth.CredentialStore) -> int:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("visibility", "list") != "list":
+        visibility = entry.get(
+            "visibility", None if "models" in data else "list"
+        )
+        if visibility != "list":
             continue
         slug = entry.get("slug") or entry.get("id")
         if isinstance(slug, str) and slug:
@@ -336,6 +346,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.dry_run and args.action != "run":
             print("refused: --dry-run applies only to a game", file=sys.stderr)
+            return EXIT_REFUSED
+        if args.enable_plan and args.action != "login":
+            print("refused: --enable-plan requires login", file=sys.stderr)
             return EXIT_REFUSED
         store = _store(args)
         if args.action == "login":
@@ -364,9 +377,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_REFUSED
     except httpx.HTTPError as exc:
         # Network failures from login, logout or models: one line, no
-        # traceback. Exception text from httpx carries no token.
+        # traceback. Transport errors may contain request data.
         print(
-            f"failed: network error ({type(exc).__name__}): {exc}",
+            f"failed: network error ({type(exc).__name__})",
             file=sys.stderr,
         )
         return 1
