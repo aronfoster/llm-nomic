@@ -75,3 +75,11 @@ models:
     provider: "openai_chatgpt_plan"
     api_model_id: "gpt-5.2"
     env_key_name: null
+
+  # Codex CLI (`codex exec`) on a ChatGPT plan login. Disabled unless
+  # `python -m src.nomic_engine.live_run openai-codex-cli` registers it.
+  # api_model_id is passed as `codex exec --model`. It is not an API key.
+  - id: "codex-cli"
+    provider: "openai_codex_cli"
+    api_model_id: "gpt-5.2"
+    env_key_name: null

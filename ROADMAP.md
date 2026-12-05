@@ -46,25 +46,25 @@ desktop.
 Keep existing LN tickets and reconcile their scope and dependencies
 rather than opening duplicates.
 
-**P0a — First ChatGPT Business game on the Grok Bot VM.**
-The Sign in with ChatGPT open-source application route is implemented
-in three PRs awaiting independent review and integration:
+**P0a — First ChatGPT Business game on the Grok Bot VM, via Codex CLI.**
+Sign in with ChatGPT (`dynamic_agent_client`) is implemented and
+merged ([#149](https://github.com/aronfoster/llm-nomic/pull/149),
+[#150](https://github.com/aronfoster/llm-nomic/pull/150),
+[#151](https://github.com/aronfoster/llm-nomic/pull/151)). Keep that
+code. The live route is blocked for Aron's ChatGPT Business org:
+OpenAI returns `3p_delegated_access_policy_denied` even when the admin
+settings allow third-party plan use. Do not keep retrying that route
+for the first game.
 
-1. [#149](https://github.com/aronfoster/llm-nomic/pull/149): OAuth2
-   sign-in core; establish the credential lifecycle and redaction.
-2. [#150](https://github.com/aronfoster/llm-nomic/pull/150): ChatGPT-plan
-   Responses client; establish completion, error, usage and timeout
-   contracts against the accepted authentication core.
-3. [#151](https://github.com/aronfoster/llm-nomic/pull/151):
-   live_run openai-chatgpt-plan and docs/LIVE_RUN.md; establish the
-   integrated bounded game path. Review and merge in this order,
-   carrying upstream fixes forward. All three are High-tier changes
-   under LN-A-1; no self-merge. Do not make integration depend on the
-   Grok CLI workstream.
-
-The integrated branch includes both dependency heads and exercises a
-two-turn game with fake OAuth and Responses servers. The first real
-workspace sign-in and game on the Grok Bot VM are still pending.
+The first bounded game now goes through OpenAI's official Codex CLI
+(`codex exec`) on the Codex login that already works on this plan.
+llm-nomic invokes that CLI as a subprocess. It does not borrow Codex's
+client id or tokens, and it does not read or copy Codex auth files.
+The offline adapter is disabled until
+`python -m src.nomic_engine.live_run openai-codex-cli` registers it.
+Login is a manual `codex login` on the VM, documented in
+docs/LIVE_RUN.md. Virtual-first: the Grok Bot VM, not a personal
+desktop. A dry run prints the plan and does not start the CLI.
 
 Before live execution, require offline fake-provider full-game and
 dry-run evidence, bounded retries and timeouts, isolated credentials,
@@ -116,15 +116,14 @@ from unverified provider-side behavior. If context isolation cannot be
 established, refuse live trial and retain only an eligible API path or
 omit that provider.
 
-**P0c — Grok CLI trial after P0a and P0b.** The existing LN-4/LN-14
+**P0c — Grok CLI trial remains on hold.** The existing LN-4/LN-14
 work and [#145](https://github.com/aronfoster/llm-nomic/pull/145) /
-[#147](https://github.com/aronfoster/llm-nomic/pull/147) are on hold,
-not abandoned. Leave the PRs open and untouched until the first OpenAI
-game succeeds. Then reconcile the adapter and bounded runner against
-P0b, including existing LN-10/11 and review findings. Do not assume
-earlier offline tests prove the real CLI contract. Require independent
-review, supported subscription eligibility and owner-authorized live
-trial by Aron. No silent paid fallback or credential extraction.
+[#147](https://github.com/aronfoster/llm-nomic/pull/147) stay open and
+untouched. They are not the path for the first game. Codex CLI is that
+path. Revisit Grok only after a bounded Codex game succeeds, then
+reconcile the adapter against P0b, including existing LN-10/11 and
+review findings. Do not assume earlier offline tests prove the real
+CLI contract. No silent paid fallback or credential extraction.
 
 **P0d — Additional CLI providers, conditional on a successful Grok
 trial.** Investigate Claude Code and Google's Antigravity CLI in
@@ -309,9 +308,13 @@ for disputed rulings; avoid duplicate tickets.
 
 ### Scheduling and completion
 
-P0a is the first delivery priority; P1a, P3 planning/fixtures and
-P0b contract planning are independent offline packets. Hold existing
-Grok CLI implementation until P0a succeeds. P1b access discovery can proceed without
+P0a is the first delivery priority and now means the Codex CLI game
+on the VM. The Sign in with ChatGPT route stays in the tree and stays
+blocked by `3p_delegated_access_policy_denied`. P1a, P3
+planning/fixtures and P0b contract planning are independent offline
+packets. Grok CLI ([#145](https://github.com/aronfoster/llm-nomic/pull/145)
+/ [#147](https://github.com/aronfoster/llm-nomic/pull/147)) remains on
+hold. P1b access discovery can proceed without
 credentials being copied or new permissions being granted. The first P0a Grok Bot VM acceptance game need not wait for P1a; P2
 sample runs begin as soon as an eligible route and local capture are ready. P3/P4 repeat
 after each run. The PM should keep enough small, non-overlapping tickets

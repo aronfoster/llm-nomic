@@ -661,6 +661,26 @@ def clear_chatgpt_plan_token_provider() -> None:
     _CHATGPT_PLAN_TOKENS = None
 
 
+# Opt-in builder for provider "openai_codex_cli". Unset means the
+# provider is refused, so no game can spawn `codex exec` by accident.
+_CODEX_CLI_FACTORY: Any = None
+
+
+def register_codex_cli_client_factory(factory: Any) -> None:
+    """Enable ``openai_codex_cli`` with this settings factory.
+
+    The factory is ``(ModelDefinition, LlmCallOptions) -> client``.
+    Only the live-run entry point should register one.
+    """
+    global _CODEX_CLI_FACTORY
+    _CODEX_CLI_FACTORY = factory
+
+
+def clear_codex_cli_client_factory() -> None:
+    global _CODEX_CLI_FACTORY
+    _CODEX_CLI_FACTORY = None
+
+
 def create_api_client(
     model_config: ModelDefinition,
     *,
@@ -705,6 +725,13 @@ def create_api_client(
             call_options=options,
             usage_guard=usage_guard,
         )
+    elif model_config.provider == "openai_codex_cli":
+        if _CODEX_CLI_FACTORY is None:
+            raise ValueError(
+                "Provider openai_codex_cli is disabled. Start it through "
+                "the live-run entry point. There is no API-key fallback."
+            )
+        client = _CODEX_CLI_FACTORY(model_config, options)
     else:
         raise ValueError(f"Unknown provider: {model_config.provider}")
     if usage_guard is None:
@@ -974,6 +1001,10 @@ def _metadata_for_result(
         from .chatgpt_plan_client import extract_metadata
 
         return extract_metadata(result.raw_response, _empty_usage_meta())
+    if provider == "openai_codex_cli":
+        from .codex_cli_client import extract_metadata as codex_metadata
+
+        return codex_metadata(result.raw_response, _empty_usage_meta())
     return _empty_usage_meta()
 
 
