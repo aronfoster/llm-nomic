@@ -489,6 +489,22 @@ def test_rate_limit_retries_and_auth_does_not(
         )
     assert len(_records(record_dir)) == 1
     assert stopped_guard.calls == 1
+    for path in record_dir.glob("*.json"):
+        path.unlink()
+
+    leaked, leaked_guard = build("tools_server")
+    with pytest.raises(ProviderStopped, match="tool or command"):
+        llm_retry_loop(
+            history=list(history),
+            api_client=leaked,
+            parse_fn=parse,
+            max_retries=3,
+            retry_template="{validation_error}",
+            actor_label="Ada",
+            action_description="thinking",
+        )
+    assert len(_records(record_dir)) == 1
+    assert leaked_guard.calls == 1
 
 
 def test_missing_usage_stops_the_next_call_and_zero_does_not(

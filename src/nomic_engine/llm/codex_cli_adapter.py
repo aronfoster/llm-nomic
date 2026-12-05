@@ -728,6 +728,10 @@ def _interpret(captured: _Captured) -> CodexCliResponse:
         raise CodexCliProtocolError(
             "codex exec output exceeded the byte cap and was discarded"
         )
+    # A tool item is terminal even when the process also exits with a
+    # rate-limit or 5xx status. Classifying that exit first would retry
+    # a call that already broke the sandbox.
+    _reject_forbidden_items(captured.stdout)
     detail = _failure_text(captured.stderr, captured.stdout)
     kind = _classify(detail)
     if captured.exit_code != 0:
@@ -855,6 +859,39 @@ def _parse_success(stdout: bytes) -> CodexCliResponse:
         finish_reason="stop",
         thread_id=thread_id,
     )
+
+
+def _reject_forbidden_items(stdout: bytes) -> None:
+    """Stop if stdout already shows a tool item.
+
+    Unreadable stdout is ignored so a later classifier can still map
+    auth and 5xx text. A tool item earlier in the stream is raised
+    before that classifier can treat the exit as retryable.
+    """
+    try:
+        text = stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(event, dict):
+            return
+        item = event.get("item")
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type not in _ALLOWED_ITEM_TYPES:
+            shown = item_type if isinstance(item_type, str) else "unknown"
+            raise CodexCliIsolationError(
+                "codex exec emitted a non-message item "
+                f"({shown}). Tools, commands, MCP, and web search "
+                "are rejected."
+            )
 
 
 def _reject_tool_events(events: Sequence[Mapping[str, Any]]) -> None:

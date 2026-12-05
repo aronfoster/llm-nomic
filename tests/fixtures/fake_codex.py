@@ -49,6 +49,10 @@ def main() -> int:
     if mode == "server":
         print("ERROR: HTTP 503 service unavailable", file=sys.stderr)
         return 1
+    if mode == "tools_server":
+        _emit("ok", usage=True, zero=False, tools=True)
+        print("ERROR: HTTP 503 service unavailable", file=sys.stderr)
+        return 1
     if mode == "rate_once":
         if _attempt(record_dir) == 1:
             print("ERROR: rate limit exceeded (HTTP 429)", file=sys.stderr)
