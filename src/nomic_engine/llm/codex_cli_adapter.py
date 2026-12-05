@@ -1,0 +1,935 @@
+"""Offline process adapter for one stateless ``codex exec`` call.
+
+The adapter invokes the official Codex CLI as a subprocess. It does not
+read, copy, or log Codex auth files, and it does not borrow the CLI's
+OAuth client id. Authentication stays inside the CLI, in the dedicated
+``CODEX_HOME`` the operator logged into with ``codex login``.
+
+Each call is a new process. Nothing in this module resumes a session or
+keeps conversation state for the next call.
+
+Flag and config citations (checked against the current CLI reference,
+not against a live ``codex`` binary — this module never runs one):
+
+* ``codex exec`` reads a prompt from stdin when the prompt is ``-``,
+  prints JSONL on stdout with ``--json``, and does not persist a
+  rollout with ``--ephemeral``.
+  https://learn.chatgpt.com/docs/cli/reference
+  https://learn.chatgpt.com/docs/non-interactive-mode
+* ``--ignore-user-config`` does not load ``$CODEX_HOME/config.toml``.
+  Authentication still uses ``CODEX_HOME``.
+  https://learn.chatgpt.com/docs/cli/reference
+* ``--ignore-rules`` skips user and project execpolicy ``.rules`` files.
+  https://learn.chatgpt.com/docs/cli/reference
+* ``--skip-git-repo-check`` allows an empty directory that is not a
+  git checkout.
+  https://learn.chatgpt.com/docs/non-interactive-mode
+* ``--sandbox read-only`` is the read-only sandbox. ``-c`` overrides
+  are TOML values.
+  https://learn.chatgpt.com/docs/cli/reference
+  https://github.com/openai/codex/blob/main/docs/sandbox.md
+* ``approval_policy = "never"`` never prompts. It does not by itself
+  mean "run no commands"; ``features.shell_tool = false`` removes the
+  command-execution tools (on by default).
+  https://learn.chatgpt.com/docs/config-file/config-reference
+* ``features.unified_exec``: the same reference says user opt-outs are
+  ignored. The override is still sent. The read-only sandbox remains
+  the control if the CLI keeps a one-shot exec tool.
+* ``features.hooks = false`` turns hooks off.
+  https://learn.chatgpt.com/docs/hooks
+* ``web_search = "disabled"`` removes the web search tool.
+  ``features.memories``, ``features.apps``, ``features.multi_agent``,
+  ``features.goals``, ``features.view_image``, ``features.shell_snapshot``,
+  ``features.remote_plugin``, and
+  ``features.skill_mcp_dependency_install`` are sent ``false`` so those
+  default-on integrations are not left enabled.
+  https://learn.chatgpt.com/docs/config-file/config-reference
+* ``history.persistence = "none"`` skips ``history.jsonl``.
+* ``project_doc_max_bytes = 0`` and an empty
+  ``project_doc_fallback_filenames`` list cap AGENTS.md discovery at
+  zero bytes. The working directory is also an empty temp dir.
+* ``mcp_servers = {}`` and ``allow_login_shell = false`` are sent the
+  same way. ``--trust`` is not passed, so a project config is not
+  trusted.
+  https://learn.chatgpt.com/docs/config-file/config-reference
+
+``--ask-for-approval`` is a top-level TUI flag in the CLI reference and
+is not listed on ``codex exec``. Approval is set with the config key
+instead. ``--yolo``, ``resume``, and ``--search`` are refused.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import select
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any
+
+logger = logging.getLogger(__name__)
+
+PROVIDER = "openai_codex_cli"
+
+# Test doubles set these. They are the only parent variables copied.
+FAKE_ENV_PREFIX = "LLM_NOMIC_FAKE_CODEX_"
+
+# Values after ``-c``. Quotes are TOML syntax, not shell quotes.
+# https://learn.chatgpt.com/docs/cli/reference
+ISOLATION_OVERRIDES: tuple[str, ...] = (
+    'approval_policy="never"',
+    'sandbox_mode="read-only"',
+    'web_search="disabled"',
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    "features.hooks=false",
+    "features.memories=false",
+    "features.multi_agent=false",
+    "features.apps=false",
+    "features.goals=false",
+    "features.view_image=false",
+    "features.shell_snapshot=false",
+    "features.remote_plugin=false",
+    "features.skill_mcp_dependency_install=false",
+    'history.persistence="none"',
+    "project_doc_max_bytes=0",
+    "project_doc_fallback_filenames=[]",
+    "mcp_servers={}",
+    "allow_login_shell=false",
+)
+
+# JSONL item types the non-interactive docs name, minus the ones that
+# are model text or reasoning. Anything else is rejected too.
+# https://learn.chatgpt.com/docs/non-interactive-mode
+_ALLOWED_ITEM_TYPES = frozenset({"agent_message", "reasoning"})
+
+_FORBIDDEN_ARGV = frozenset(
+    {
+        "resume",
+        "--resume",
+        "--last",
+        "--all",
+        "--yolo",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--search",
+        "--trust",
+        "--full-auto",
+        "--oss",
+        "--cd",
+        "-C",
+        "--ask-for-approval",
+        "-a",
+        "--profile",
+        "-p",
+        "--image",
+        "-i",
+        "--worktree",
+        "--output-schema",
+    }
+)
+
+_CHILD_ENV_KEYS = frozenset(
+    {"HOME", "CODEX_HOME", "TMPDIR", "PATH", "LANG", "LC_ALL"}
+)
+
+_AUTH_MARKERS = (
+    "not logged in",
+    "not authenticated",
+    "codex login",
+    "please log in",
+    "please login",
+    "token has expired",
+    "token expired",
+    "refresh token",
+    "unauthorized",
+    "sign in to",
+    "reauth",
+)
+_RATE_MARKERS = (
+    "rate limit",
+    "ratelimit",
+    "too many requests",
+    "usage limit",
+    "quota",
+    " 429",
+    "http 429",
+    "status 429",
+)
+_SERVER_MARKERS = (
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "status 500",
+    "status 502",
+    "status 503",
+    "status 504",
+    " 500",
+    " 502",
+    " 503",
+    " 504",
+)
+
+_MAX_PROMPT_BYTES = 2_000_000
+_FIXED_PATH = "/usr/bin:/bin"
+
+
+class CodexCliError(RuntimeError):
+    """A Codex CLI call failed. ``terminal`` stops the retry loop.
+
+    ``invoked`` is false when no process was started. The usage log
+    skips those refusals. A started process counts even when it fails.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        terminal: bool = False,
+        status_code: int | None = None,
+        invoked: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.terminal = terminal
+        self.status_code = status_code
+        self.invoked = invoked
+
+
+class CodexCliDisabled(CodexCliError):
+    """The adapter refused to start. No process was spawned."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, terminal=True, invoked=False)
+
+
+class CodexCliAuthError(CodexCliError):
+    """Login is missing or expired. The same call must not be resent."""
+
+    def __init__(self, message: str, *, invoked: bool = True) -> None:
+        super().__init__(message, terminal=True, invoked=invoked)
+
+
+class CodexCliRateLimitError(CodexCliError):
+    """Rate limit. Retryable. HTTP 429 so the shared classifier agrees."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=429)
+
+
+class CodexCliServerError(CodexCliError):
+    """A 5xx-class failure. Retryable, and not a reauth."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=503)
+
+
+class CodexCliTimeoutError(CodexCliError):
+    """The per-call wall clock expired and the process group was killed."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class CodexCliProtocolError(CodexCliError):
+    """Stdout was not the expected JSONL final message. Retryable."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class CodexCliIsolationError(CodexCliError):
+    """The CLI emitted a tool, command, MCP, or web-search event."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, terminal=True)
+
+
+@dataclass(frozen=True)
+class CodexCliSettings:
+    """One opted-in adapter. There is no default executable or home."""
+
+    executable: tuple[str, ...]
+    codex_home: Path
+    model: str
+    wall_timeout_seconds: float | None = 120.0
+    stdout_byte_cap: int = 1_048_576
+    stderr_byte_cap: int = 262_144
+    terminate_grace_seconds: float = 0.25
+
+
+@dataclass(frozen=True)
+class CodexCliResponse:
+    """Final agent message from one ``codex exec --json`` process.
+
+    Token counts stay null when ``turn.completed`` omits them. Null is
+    unavailable, not zero. ``thread_id`` is kept only so a test can show
+    the next call does not send it back. It is not a resume handle.
+    """
+
+    text: str
+    usage_available: bool
+    input_tokens: int | None
+    output_tokens: int | None
+    reasoning_tokens: int | None
+    cached_input_tokens: int | None
+    finish_reason: str | None
+    thread_id: str | None
+
+
+@dataclass
+class _Captured:
+    exit_code: int | None
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool
+    truncated: bool
+
+
+def build_codex_exec_argv(executable: Sequence[str], model: str) -> list[str]:
+    """Argv for one fresh ``codex exec``. The prompt is not an argument.
+
+    The last element is ``-``, which the CLI reference defines as
+    "read the prompt from stdin".
+    """
+    command = _command_tuple(executable)
+    _reject_model(model)
+    argv = [
+        *command,
+        "exec",
+        "--ephemeral",
+        "--json",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--sandbox",
+        "read-only",
+        "--color",
+        "never",
+        "--model",
+        model,
+    ]
+    for override in ISOLATION_OVERRIDES:
+        argv.extend(["-c", override])
+    argv.append("-")
+    _reject_forbidden_argv(argv)
+    return argv
+
+
+def build_child_env(synthetic_home: Path, codex_home: Path) -> dict[str, str]:
+    """Environment for the child. The parent environment is not copied.
+
+    ``HOME`` is an empty temp directory so ``~/.codex`` is not the
+    operator's home. ``CODEX_HOME`` is the dedicated login directory.
+    Its files are not opened here. API keys are not passed through.
+    """
+    tmp_dir = synthetic_home / "tmp"
+    env = {
+        "HOME": str(synthetic_home),
+        "CODEX_HOME": str(codex_home),
+        "TMPDIR": str(tmp_dir),
+        "PATH": _FIXED_PATH,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+    if set(env) != _CHILD_ENV_KEYS:
+        raise CodexCliDisabled(
+            "child environment keys drifted from the allowlist"
+        )
+    for key, value in os.environ.items():
+        if key.startswith(FAKE_ENV_PREFIX) and key not in env:
+            env[key] = value
+    return env
+
+
+class CodexCliProcessAdapter:
+    """Spawn one isolated ``codex exec`` per ``run`` call."""
+
+    def __init__(self, settings: CodexCliSettings) -> None:
+        self._settings = settings
+        self._codex_home = _require_codex_home(settings.codex_home)
+        _reject_model(settings.model)
+        _command_tuple(settings.executable)
+        _validate_limits(settings)
+
+    def run(self, prompt: str) -> CodexCliResponse:
+        """Run one stateless CLI process and return its final message."""
+        if not isinstance(prompt, str) or prompt == "":
+            raise CodexCliDisabled("prompt must be a non-empty string")
+        payload = prompt.encode("utf-8")
+        if len(payload) > _MAX_PROMPT_BYTES:
+            raise CodexCliDisabled(
+                f"prompt is {len(payload)} bytes; "
+                f"the limit is {_MAX_PROMPT_BYTES}"
+            )
+        argv = build_codex_exec_argv(
+            self._settings.executable, self._settings.model
+        )
+        synthetic: tempfile.TemporaryDirectory[str] | None = None
+        work: tempfile.TemporaryDirectory[str] | None = None
+        try:
+            temp_parent = _temp_parent()
+            synthetic = tempfile.TemporaryDirectory(
+                prefix="llm-nomic-codex-home-", dir=temp_parent
+            )
+            work = tempfile.TemporaryDirectory(
+                prefix="llm-nomic-codex-wd-", dir=temp_parent
+            )
+            synthetic_home = Path(synthetic.name)
+            work_dir = Path(work.name)
+            _reject_work_dir(synthetic_home)
+            _reject_work_dir(work_dir)
+            (synthetic_home / "tmp").mkdir()
+            env = build_child_env(synthetic_home, self._codex_home)
+            captured = _run_process(
+                argv,
+                prompt=payload,
+                cwd=work_dir,
+                env=env,
+                wall_timeout_seconds=self._settings.wall_timeout_seconds,
+                stdout_byte_cap=self._settings.stdout_byte_cap,
+                stderr_byte_cap=self._settings.stderr_byte_cap,
+                terminate_grace_seconds=self._settings.terminate_grace_seconds,
+            )
+            return _interpret(captured)
+        finally:
+            if work is not None:
+                work.cleanup()
+            if synthetic is not None:
+                synthetic.cleanup()
+
+
+def _command_tuple(executable: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(executable, (str, bytes)):
+        raise CodexCliDisabled(
+            "executable must be an argument vector, not a shell string"
+        )
+    command = tuple(executable)
+    if not command or any(part == "" for part in command):
+        raise CodexCliDisabled(
+            "executable must be a non-empty argument vector"
+        )
+    if not Path(command[0]).is_absolute():
+        raise CodexCliDisabled(
+            "executable[0] must be an absolute path so the fixed child "
+            "PATH cannot resolve a different binary"
+        )
+    return command
+
+
+def _reject_model(model: str) -> None:
+    if (
+        not isinstance(model, str)
+        or model == ""
+        or model != model.strip()
+        or any(char.isspace() for char in model)
+        or model.startswith("-")
+        or "=" in model
+    ):
+        raise CodexCliDisabled(
+            "model must be a plain model id, not a flag or assignment"
+        )
+
+
+def _validate_limits(settings: CodexCliSettings) -> None:
+    timeout = settings.wall_timeout_seconds
+    if timeout is not None and timeout <= 0:
+        raise CodexCliDisabled(
+            "wall_timeout_seconds must be positive or unset"
+        )
+    if settings.stdout_byte_cap <= 0 or settings.stderr_byte_cap <= 0:
+        raise CodexCliDisabled("stdout and stderr byte caps must be positive")
+    if settings.terminate_grace_seconds <= 0:
+        raise CodexCliDisabled("terminate_grace_seconds must be positive")
+
+
+def _require_codex_home(path: Path) -> Path:
+    """Return the dedicated login directory without opening anything in it."""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError as exc:
+        raise CodexCliAuthError(
+            "CODEX_HOME could not be resolved. Sign in with "
+            "`codex login` in a dedicated directory on the VM.",
+            invoked=False,
+        ) from exc
+    home = Path.home().resolve()
+    default_codex = (home / ".codex").resolve()
+    if (
+        resolved == home
+        or resolved == default_codex
+        or _is_relative_to(resolved, default_codex)
+    ):
+        raise CodexCliDisabled(
+            "refusing the real home directory and ~/.codex. Point the "
+            "adapter at a dedicated CODEX_HOME created for llm-nomic."
+        )
+    if _inside_git_checkout(resolved) or _inside_source_repo(resolved):
+        raise CodexCliDisabled(
+            "refusing a CODEX_HOME inside a git checkout or this repository"
+        )
+    if not resolved.is_dir():
+        raise CodexCliAuthError(
+            "CODEX_HOME does not exist. On the VM, create it and run "
+            "`codex login` there. The adapter did not create it and "
+            "did not read an auth file.",
+            invoked=False,
+        )
+    return resolved
+
+
+def _temp_parent() -> str:
+    """Directory for per-call temps, read at call time.
+
+    ``tempfile.gettempdir`` caches the first value it sees, so a later
+    ``TMPDIR`` would be ignored. An empty temp inside a checkout is
+    still refused.
+    """
+    override = os.environ.get("TMPDIR")
+    if override:
+        return override
+    return tempfile.gettempdir()
+
+
+def _reject_work_dir(path: Path) -> None:
+    resolved = path.resolve()
+    if _inside_git_checkout(resolved) or _inside_source_repo(resolved):
+        raise CodexCliDisabled(
+            "refusing to run codex exec inside a git checkout or this "
+            f"repository ({resolved})"
+        )
+
+
+def _inside_git_checkout(path: Path) -> bool:
+    for candidate in (path, *path.parents):
+        git_dir = candidate / ".git"
+        try:
+            found = git_dir.exists()
+        except OSError:
+            found = False
+        if found:
+            return True
+        if candidate == candidate.parent:
+            break
+    return False
+
+
+def _inside_source_repo(path: Path) -> bool:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / ".git").exists():
+            return path == parent or _is_relative_to(path, parent)
+    return False
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
+def _reject_forbidden_argv(argv: Sequence[str]) -> None:
+    for argument in argv:
+        head = argument.split("=", 1)[0]
+        if argument in _FORBIDDEN_ARGV or head in _FORBIDDEN_ARGV:
+            raise CodexCliDisabled(
+                f"refusing Codex CLI argument {argument!r}. Resume, "
+                "yolo, search, trust, and profile switches are not used."
+            )
+
+
+def _run_process(
+    argv: Sequence[str],
+    *,
+    prompt: bytes,
+    cwd: Path,
+    env: Mapping[str, str],
+    wall_timeout_seconds: float | None,
+    stdout_byte_cap: int,
+    stderr_byte_cap: int,
+    terminate_grace_seconds: float,
+) -> _Captured:
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=str(cwd),
+            env=dict(env),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            bufsize=0,
+        )
+    except OSError as exc:
+        raise CodexCliDisabled(f"failed to spawn codex exec: {exc}") from exc
+    writer = threading.Thread(
+        target=_write_stdin, args=(proc, prompt), daemon=True
+    )
+    writer.start()
+    stdout_pipe = proc.stdout
+    stderr_pipe = proc.stderr
+    if stdout_pipe is None or stderr_pipe is None:
+        _terminate_then_kill(proc, grace=terminate_grace_seconds)
+        writer.join(timeout=1)
+        raise CodexCliDisabled("codex exec pipes were not created")
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        pgid = None
+    stdout = bytearray()
+    stderr = bytearray()
+    streams: dict[int, tuple[IO[bytes], bytearray, int]] = {
+        stdout_pipe.fileno(): (stdout_pipe, stdout, stdout_byte_cap),
+        stderr_pipe.fileno(): (stderr_pipe, stderr, stderr_byte_cap),
+    }
+    for pipe, _buf, _cap in streams.values():
+        os.set_blocking(pipe.fileno(), False)
+    deadline = (
+        None
+        if wall_timeout_seconds is None
+        else time.monotonic() + wall_timeout_seconds
+    )
+    timed_out = False
+    truncated = False
+    try:
+        while streams and not truncated:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                wait = min(0.05, remaining)
+            else:
+                wait = 0.05
+            try:
+                readable, _, _ = select.select(list(streams), [], [], wait)
+            except InterruptedError:
+                continue
+            for fd in readable:
+                pipe, buf, cap = streams[fd]
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if chunk == b"":
+                    del streams[fd]
+                    continue
+                room = cap - len(buf)
+                if len(chunk) > room:
+                    if room > 0:
+                        buf.extend(chunk[:room])
+                    truncated = True
+                    break
+                buf.extend(chunk)
+        if not timed_out and not truncated and proc.poll() is None:
+            wait_left = None
+            if deadline is not None:
+                wait_left = max(deadline - time.monotonic(), 0.0)
+            try:
+                proc.wait(timeout=wait_left)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+    finally:
+        if timed_out or truncated or proc.poll() is None:
+            _terminate_then_kill(
+                proc, grace=terminate_grace_seconds, pgid=pgid
+            )
+        elif pgid is not None:
+            _killpg(pgid, signal.SIGKILL)
+        stdout_pipe.close()
+        stderr_pipe.close()
+        writer.join(timeout=1)
+    return _Captured(
+        exit_code=proc.returncode,
+        stdout=bytes(stdout),
+        stderr=bytes(stderr),
+        timed_out=timed_out,
+        truncated=truncated,
+    )
+
+
+def _write_stdin(proc: subprocess.Popen[bytes], payload: bytes) -> None:
+    pipe = proc.stdin
+    if pipe is None:
+        return
+    try:
+        pipe.write(payload)
+        pipe.close()
+    except (BrokenPipeError, OSError):
+        try:
+            pipe.close()
+        except OSError:
+            return
+
+
+def _terminate_then_kill(
+    proc: subprocess.Popen[bytes],
+    *,
+    grace: float,
+    pgid: int | None = None,
+) -> None:
+    if pgid is None:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            pgid = None
+    if pgid is not None:
+        _killpg(pgid, signal.SIGTERM)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+    if pgid is not None:
+        _killpg(pgid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired as exc:
+        raise CodexCliError(
+            "failed to reap the codex exec process group after SIGKILL"
+        ) from exc
+
+
+def _killpg(pgid: int, sig: int) -> None:
+    if pgid <= 1:
+        return
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return
+
+
+def _interpret(captured: _Captured) -> CodexCliResponse:
+    if captured.timed_out:
+        raise CodexCliTimeoutError(
+            "codex exec exceeded the per-call timeout and its process "
+            "group was killed"
+        )
+    if captured.truncated:
+        raise CodexCliProtocolError(
+            "codex exec output exceeded the byte cap and was discarded"
+        )
+    detail = _failure_text(captured.stderr, captured.stdout)
+    kind = _classify(detail)
+    if captured.exit_code != 0:
+        _raise_classified(kind, captured.exit_code)
+        raise CodexCliProtocolError(
+            f"codex exec exited {captured.exit_code} without a "
+            "recognized auth, rate-limit, or server error"
+        )
+    if kind == "auth":
+        raise CodexCliAuthError(
+            "codex exec reported a missing or expired login. Run "
+            "`codex login` in the dedicated CODEX_HOME on the VM."
+        )
+    if kind == "rate":
+        raise CodexCliRateLimitError("codex exec reported a rate limit")
+    if kind == "server":
+        raise CodexCliServerError("codex exec reported a server error")
+    return _parse_success(captured.stdout)
+
+
+def _failure_text(stderr: bytes, stdout: bytes) -> str:
+    stderr_text = stderr.decode("utf-8", errors="replace")
+    messages = [stderr_text]
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") in {"error", "turn.failed"}:
+            messages.append(_event_message(event))
+    return "\n".join(messages).lower()
+
+
+def _event_message(event: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("message", "error"):
+        value = event.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, dict):
+            inner = value.get("message")
+            if isinstance(inner, str):
+                parts.append(inner)
+    return " ".join(parts)
+
+
+def _classify(detail: str) -> str | None:
+    if _contains_any(detail, _AUTH_MARKERS) or _has_status(detail, "401"):
+        return "auth"
+    if _contains_any(detail, _RATE_MARKERS) or _has_status(detail, "429"):
+        return "rate"
+    if _contains_any(detail, _SERVER_MARKERS) or any(
+        _has_status(detail, code) for code in ("500", "502", "503", "504")
+    ):
+        return "server"
+    return None
+
+
+def _contains_any(detail: str, markers: tuple[str, ...]) -> bool:
+    return any(marker in detail for marker in markers)
+
+
+def _has_status(detail: str, code: str) -> bool:
+    padded = f" {detail} "
+    return f" {code} " in padded or f" {code}\n" in padded
+
+
+def _raise_classified(kind: str | None, exit_code: int | None) -> None:
+    shown = "unknown" if exit_code is None else str(exit_code)
+    if kind == "auth":
+        raise CodexCliAuthError(
+            "codex exec is not signed in or the login expired "
+            f"(exit {shown}). Run `codex login` in the dedicated "
+            "CODEX_HOME on the VM. The adapter did not read an auth file."
+        )
+    if kind == "rate":
+        raise CodexCliRateLimitError(
+            f"codex exec hit a rate limit (exit {shown}). "
+            "The call is retryable."
+        )
+    if kind == "server":
+        raise CodexCliServerError(
+            f"codex exec reported a server error (exit {shown}). "
+            "The call is retryable."
+        )
+
+
+def _parse_success(stdout: bytes) -> CodexCliResponse:
+    try:
+        text = stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CodexCliProtocolError("codex exec stdout was not utf-8") from exc
+    events: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise CodexCliProtocolError(
+                "codex exec --json stdout was not JSONL"
+            ) from exc
+        if not isinstance(event, dict):
+            raise CodexCliProtocolError(
+                "codex exec JSONL event was not an object"
+            )
+        events.append(event)
+    if not events:
+        raise CodexCliProtocolError("codex exec --json produced no events")
+    _reject_tool_events(events)
+    message = _final_message(events)
+    usage = _final_usage(events)
+    thread_id = _thread_id(events)
+    return CodexCliResponse(
+        text=message,
+        usage_available=usage[0] is not None and usage[1] is not None,
+        input_tokens=usage[0],
+        output_tokens=usage[1],
+        reasoning_tokens=usage[2],
+        cached_input_tokens=usage[3],
+        finish_reason="stop",
+        thread_id=thread_id,
+    )
+
+
+def _reject_tool_events(events: Sequence[Mapping[str, Any]]) -> None:
+    known_without_item = frozenset(
+        {
+            "thread.started",
+            "turn.started",
+            "turn.completed",
+            "turn.failed",
+            "error",
+        }
+    )
+    for event in events:
+        if event.get("type") in {"error", "turn.failed"}:
+            raise CodexCliProtocolError("codex exec reported a failed turn")
+        item = event.get("item")
+        if item is None:
+            if event.get("type") not in known_without_item:
+                raise CodexCliIsolationError(
+                    "codex exec emitted an unexpected event"
+                )
+            continue
+        if not isinstance(item, dict):
+            raise CodexCliIsolationError("codex exec item was not an object")
+        item_type = item.get("type")
+        if item_type not in _ALLOWED_ITEM_TYPES:
+            shown = item_type if isinstance(item_type, str) else "unknown"
+            raise CodexCliIsolationError(
+                "codex exec emitted a non-message item "
+                f"({shown}). Tools, commands, MCP, and web search "
+                "are rejected."
+            )
+
+
+def _final_message(events: Sequence[Mapping[str, Any]]) -> str:
+    text: str | None = None
+    for event in events:
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if not isinstance(item, dict) or item.get("type") != "agent_message":
+            continue
+        value = item.get("text")
+        if isinstance(value, str):
+            text = value
+    if text is None:
+        raise CodexCliProtocolError(
+            "codex exec JSONL had no completed agent_message"
+        )
+    return text
+
+
+def _final_usage(
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[int | None, int | None, int | None, int | None]:
+    usage: Mapping[str, Any] | None = None
+    for event in events:
+        if event.get("type") != "turn.completed":
+            continue
+        raw = event.get("usage")
+        usage = raw if isinstance(raw, dict) else None
+    if usage is None:
+        return None, None, None, None
+    return (
+        _token(usage.get("input_tokens")),
+        _token(usage.get("output_tokens")),
+        _token(usage.get("reasoning_output_tokens")),
+        _token(usage.get("cached_input_tokens")),
+    )
+
+
+def _token(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _thread_id(events: Sequence[Mapping[str, Any]]) -> str | None:
+    for event in events:
+        if event.get("type") != "thread.started":
+            continue
+        value = event.get("thread_id")
+        if isinstance(value, str):
+            return value
+    return None
