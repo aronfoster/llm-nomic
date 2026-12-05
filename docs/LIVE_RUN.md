@@ -1,4 +1,79 @@
-# Live run on a ChatGPT plan (Sign in with ChatGPT, no API key)
+# Live runs on a ChatGPT plan (no API key)
+
+Two routes exist. **Codex CLI is the one to use for the first bounded
+game.** Sign in with ChatGPT is implemented and stays in the tree, but
+OpenAI denies it for this ChatGPT Business org with
+`3p_delegated_access_policy_denied` even when the admin settings allow
+third-party plan use. Do not use that route for the first game.
+
+Both routes are virtual-first: the Grok Bot VM, not a personal desktop.
+
+## Codex CLI (current route)
+
+llm-nomic runs OpenAI's official `codex exec` once per model call. It
+does not borrow Codex's client id or tokens, and it never reads, copies,
+or logs Codex auth files. You sign in with the Codex CLI itself. The
+adapter only points `CODEX_HOME` at a dedicated directory.
+
+The engine builds the full prompt and passes it on stdin. Each call is a
+new process (`--ephemeral`, no resume) in an empty temp directory, with
+tools, hooks, web search, MCP, and history disabled. See
+`src/nomic_engine/llm/codex_cli_adapter.py` for the flag list and the
+doc citations.
+
+### 1. Install Codex and sign in, on the VM
+
+From the repository root, after `pip install -r requirements.txt`:
+
+```sh
+mkdir -p "$HOME/.config/llm-nomic/codex-home"
+CODEX_HOME="$HOME/.config/llm-nomic/codex-home" codex login
+```
+
+Choose the ChatGPT account (the plan that already works in Codex). Do
+not pass an API key. Do not point `CODEX_HOME` at `~/.codex`. llm-nomic
+refuses that directory so a desktop Codex profile is not picked up.
+
+This login is not run by llm-nomic. `openai-codex-cli login` only prints
+these commands.
+
+### 2. Dry run, then the bounded game
+
+```sh
+python -m src.nomic_engine.live_run openai-codex-cli \
+  --codex-home "$HOME/.config/llm-nomic/codex-home" \
+  --dry-run
+
+python -m src.nomic_engine.live_run openai-codex-cli \
+  --codex-home "$HOME/.config/llm-nomic/codex-home"
+```
+
+The dry run prints the players, model, caps, `CODEX_HOME`, and the
+isolation flags. It does not create a game directory and it does not
+start `codex`. The live command plays Ada and Grace plus an LLM judge
+on model `codex-cli` (`config/models.yml`, default `api_model_id`
+`gpt-5.2`). Change that id if this Codex login rejects it.
+
+| Cap | Default | Flag |
+| --- | --- | --- |
+| turns | 2 | `--turns` |
+| provider calls (retries count) | 40 | `--max-calls` |
+| total tokens | 200,000 | `--max-tokens` |
+| wall time | 1200 s | `--max-wall-seconds` |
+| per-call timeout | 120 s | `--call-timeout-seconds` |
+
+- A missing or expired Codex login stops the game. Sign in again with
+  the same `CODEX_HOME`. That error is not retried.
+- A rate limit or a 5xx is retryable. If the failed attempt reports no
+  usage and a token cap is set, the next call is still refused: missing
+  usage is unavailable, not zero.
+- `--allow-missing-usage` drops the token cap.
+- The game directory is a new `games/live-<timestamp>/`. Usage is in
+  `token_usage.jsonl`.
+
+To sign out of Codex, run `CODEX_HOME="$HOME/.config/llm-nomic/codex-home" codex logout` yourself. llm-nomic does not store those tokens and does not run logout.
+
+## Sign in with ChatGPT (implemented, blocked for this org)
 
 llm-nomic can play a bounded game on your ChatGPT plan (Plus, Pro,
 Business, Enterprise) through OpenAI's documented

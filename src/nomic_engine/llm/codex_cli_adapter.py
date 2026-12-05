@@ -358,7 +358,7 @@ class CodexCliProcessAdapter:
 
     def __init__(self, settings: CodexCliSettings) -> None:
         self._settings = settings
-        self._codex_home = _require_codex_home(settings.codex_home)
+        self._codex_home = require_codex_home(settings.codex_home)
         _reject_model(settings.model)
         _command_tuple(settings.executable)
         _validate_limits(settings)
@@ -454,8 +454,13 @@ def _validate_limits(settings: CodexCliSettings) -> None:
         raise CodexCliDisabled("terminate_grace_seconds must be positive")
 
 
-def _require_codex_home(path: Path) -> Path:
-    """Return the dedicated login directory without opening anything in it."""
+def require_codex_home(path: Path, *, must_exist: bool = True) -> Path:
+    """Return the dedicated login directory without opening anything in it.
+
+    ``must_exist`` is false for a dry run, which may print a home that
+    has not been created yet. A dry run still refuses the real home
+    directory, ``~/.codex``, and a directory inside this repository.
+    """
     try:
         resolved = path.expanduser().resolve()
     except OSError as exc:
@@ -479,7 +484,9 @@ def _require_codex_home(path: Path) -> Path:
         raise CodexCliDisabled(
             "refusing a CODEX_HOME inside a git checkout or this repository"
         )
-    if not resolved.is_dir():
+    if resolved.exists() and not resolved.is_dir():
+        raise CodexCliDisabled("CODEX_HOME must be a directory")
+    if must_exist and not resolved.is_dir():
         raise CodexCliAuthError(
             "CODEX_HOME does not exist. On the VM, create it and run "
             "`codex login` there. The adapter did not create it and "
