@@ -8,6 +8,8 @@ API body built from the same messages.
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import time
 from pathlib import Path
 
@@ -27,6 +29,8 @@ from src.nomic_engine.llm.codex_cli_adapter import (
     CodexCliServerError,
     CodexCliSettings,
     CodexCliTimeoutError,
+    _Captured,
+    _interpret,
     build_codex_exec_argv,
 )
 from src.nomic_engine.llm.codex_cli_client import (
@@ -544,3 +548,258 @@ def test_missing_usage_stops_the_next_call_and_zero_does_not(
     zeroed = client("zero_usage")
     assert zeroed.get_completion(messages).text == "ok"
     assert zeroed.get_completion(messages).text == "ok"
+
+
+def _write_executable(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _node_launcher() -> str:
+    quoted = shlex.quote(str(FAKE))
+    return f'#!/bin/sh\nexec /usr/bin/python3 {quoted} "$@"\n'
+
+
+def _success_stdout(text: str) -> bytes:
+    events: list[dict[str, object]] = [
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "turn.started"},
+        {
+            "type": "item.completed",
+            "item": {"id": "msg-1", "type": "agent_message", "text": text},
+        },
+        {
+            "type": "turn.completed",
+            "usage": {
+                "input_tokens": 3,
+                "cached_input_tokens": 0,
+                "output_tokens": 1,
+                "reasoning_output_tokens": 0,
+            },
+        },
+    ]
+    return b"".join(json.dumps(event).encode() + b"\n" for event in events)
+
+
+def _tool_line() -> bytes:
+    event = {
+        "type": "item.completed",
+        "item": {
+            "id": "tool-1",
+            "type": "command_execution",
+            "command": "ls",
+            "status": "completed",
+        },
+    }
+    return json.dumps(event).encode() + b"\n"
+
+
+def _captured(
+    *,
+    exit_code: int | None,
+    stdout: bytes,
+    stderr: bytes = b"",
+    timed_out: bool = False,
+    truncated: bool = False,
+) -> _Captured:
+    return _Captured(
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
+        timed_out=timed_out,
+        truncated=truncated,
+    )
+
+
+def test_nvm_wrapper_in_the_node_directory_finds_node(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "nvm" / "bin"
+    bin_dir.mkdir(parents=True)
+    _write_executable(bin_dir / "node", _node_launcher())
+    wrapper = bin_dir / "codex"
+    _write_executable(wrapper, "#!/usr/bin/env node\n")
+    canary = tmp_path / "canary-bin"
+    canary.mkdir()
+    monkeypatch.setenv("PATH", f"{canary}:/usr/bin:/bin")
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "nvm"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-parent-should-not-leak")
+    adapter = CodexCliProcessAdapter(
+        CodexCliSettings(
+            executable=(str(wrapper),),
+            codex_home=codex_home,
+            model="gpt-5.2",
+            wall_timeout_seconds=5,
+        )
+    )
+    assert adapter.run("user\nhello").text == "ok"
+    saved = _records(record_dir)
+    assert len(saved) == 1
+    env = saved[0]["env"]
+    assert isinstance(env, dict)
+    entries = str(env["PATH"]).split(":")
+    assert str(bin_dir) in entries
+    assert str(canary) not in entries
+    assert "/usr/bin" in entries
+    assert "/bin" in entries
+    assert "OPENAI_API_KEY" not in env
+    assert "NVM_DIR" not in env
+    assert "ANTHROPIC_API_KEY" not in env
+    parent_path = os.environ["PATH"].split(":")
+    assert str(canary) in parent_path
+    for entry in entries:
+        assert entry in {
+            str(bin_dir),
+            str(bin_dir.resolve()),
+            "/usr/bin",
+            "/bin",
+        }
+
+
+def test_symlinked_wrapper_adds_the_interpreter_directory(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    node_bin = tmp_path / "node-bin"
+    node_bin.mkdir()
+    _write_executable(node_bin / "node", _node_launcher())
+    real = tmp_path / "real-target"
+    real.mkdir()
+    script = real / "codex.js"
+    _write_executable(script, "#!/usr/bin/env node\n")
+    wrap = tmp_path / "wrap"
+    wrap.mkdir()
+    wrapper = wrap / "codex"
+    wrapper.symlink_to(script)
+    canary = tmp_path / "canary-bin"
+    canary.mkdir()
+    monkeypatch.setenv("PATH", f"{node_bin}:{canary}:/usr/bin:/bin")
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "nvm"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-parent-should-not-leak")
+    adapter = CodexCliProcessAdapter(
+        CodexCliSettings(
+            executable=(str(wrapper),),
+            codex_home=codex_home,
+            model="gpt-5.2",
+            wall_timeout_seconds=5,
+        )
+    )
+    assert adapter.run("user\nhello").text == "ok"
+    env = _records(record_dir)[0]["env"]
+    assert isinstance(env, dict)
+    entries = str(env["PATH"]).split(":")
+    allowed = {
+        str(wrap),
+        str(wrap.resolve()),
+        str(real),
+        str(real.resolve()),
+        str(node_bin),
+        str(node_bin.resolve()),
+        "/usr/bin",
+        "/bin",
+    }
+    assert str(wrap) in entries or str(wrap.resolve()) in entries
+    assert str(real) in entries or str(real.resolve()) in entries
+    assert str(node_bin) in entries or str(node_bin.resolve()) in entries
+    assert str(canary) not in entries
+    assert "OPENAI_API_KEY" not in env
+    assert "NVM_DIR" not in env
+    for entry in entries:
+        assert entry in allowed
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        b"note: context window 5000 tokens",
+        b"info: refreshed access using refresh token",
+    ],
+)
+def test_completed_turn_ignores_benign_stderr(stderr: bytes) -> None:
+    response = _interpret(
+        _captured(
+            exit_code=0,
+            stdout=_success_stdout("ok"),
+            stderr=stderr,
+        )
+    )
+    assert response.text == "ok"
+
+
+def test_exit_zero_without_a_completed_turn_still_classifies_stderr() -> None:
+    with pytest.raises(CodexCliAuthError) as caught:
+        _interpret(
+            _captured(
+                exit_code=0,
+                stdout=b"warning: not a turn\n",
+                stderr=b"info: refreshed access using refresh token",
+            )
+        )
+    assert caught.value.terminal is True
+
+
+def test_bare_number_inside_a_larger_number_is_not_a_server_error() -> None:
+    with pytest.raises(CodexCliProtocolError):
+        _interpret(
+            _captured(
+                exit_code=1,
+                stdout=b"",
+                stderr=b"note: context window 5000 tokens",
+            )
+        )
+
+
+def test_whole_status_code_is_still_a_server_error() -> None:
+    with pytest.raises(CodexCliServerError):
+        _interpret(
+            _captured(
+                exit_code=1,
+                stdout=b"",
+                stderr=b"upstream returned 500 today",
+            )
+        )
+
+
+@pytest.mark.parametrize("prefix", [b"warning: x\n", b"1\n"])
+def test_noise_before_a_tool_item_is_terminal(prefix: bytes) -> None:
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(
+            _captured(
+                exit_code=1,
+                stdout=prefix + _tool_line(),
+                stderr=b"http 503",
+            )
+        )
+    assert caught.value.terminal is True
+    assert "command_execution" in str(caught.value)
+
+
+def test_tool_item_with_timeout_is_terminal() -> None:
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(
+            _captured(
+                exit_code=None,
+                stdout=_tool_line(),
+                timed_out=True,
+            )
+        )
+    assert caught.value.terminal is True
+    assert "command_execution" in str(caught.value)
+
+
+def test_tool_item_with_truncation_is_terminal() -> None:
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(
+            _captured(
+                exit_code=None,
+                stdout=_tool_line(),
+                truncated=True,
+            )
+        )
+    assert caught.value.terminal is True
+    assert "command_execution" in str(caught.value)

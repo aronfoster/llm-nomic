@@ -64,6 +64,7 @@ import json
 import logging
 import os
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -153,13 +154,14 @@ _AUTH_MARKERS = (
     "sign in to",
     "reauth",
 )
+# Phrases only. A bare " 500" also matches "5000", so status codes go
+# through ``_has_status``, which requires the whole number.
 _RATE_MARKERS = (
     "rate limit",
     "ratelimit",
     "too many requests",
     "usage limit",
     "quota",
-    " 429",
     "http 429",
     "status 429",
 )
@@ -176,14 +178,10 @@ _SERVER_MARKERS = (
     "status 502",
     "status 503",
     "status 504",
-    " 500",
-    " 502",
-    " 503",
-    " 504",
 )
 
 _MAX_PROMPT_BYTES = 2_000_000
-_FIXED_PATH = "/usr/bin:/bin"
+_SYSTEM_PATH: tuple[str, ...] = ("/usr/bin", "/bin")
 
 
 class CodexCliError(RuntimeError):
@@ -327,19 +325,27 @@ def build_codex_exec_argv(executable: Sequence[str], model: str) -> list[str]:
     return argv
 
 
-def build_child_env(synthetic_home: Path, codex_home: Path) -> dict[str, str]:
+def build_child_env(
+    synthetic_home: Path, codex_home: Path, executable: Path
+) -> dict[str, str]:
     """Environment for the child. The parent environment is not copied.
 
     ``HOME`` is an empty temp directory so ``~/.codex`` is not the
     operator's home. ``CODEX_HOME`` is the dedicated login directory.
     Its files are not opened here. API keys are not passed through.
+
+    ``PATH`` is an allowlist: ``/usr/bin`` and ``/bin``, the directory
+    of ``executable``, the directory of its resolved target when that
+    file lives somewhere else, and the shebang interpreter's directory
+    (an npm or nvm ``#!/usr/bin/env node`` wrapper). The caller's
+    ``PATH`` is not copied.
     """
     tmp_dir = synthetic_home / "tmp"
     env = {
         "HOME": str(synthetic_home),
         "CODEX_HOME": str(codex_home),
         "TMPDIR": str(tmp_dir),
-        "PATH": _FIXED_PATH,
+        "PATH": _child_path(executable),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
@@ -351,6 +357,97 @@ def build_child_env(synthetic_home: Path, codex_home: Path) -> dict[str, str]:
         if key.startswith(FAKE_ENV_PREFIX) and key not in env:
             env[key] = value
     return env
+
+
+def _child_path(executable: Path) -> str:
+    """Allowlisted PATH that can still launch an nvm ``node`` wrapper.
+
+    The caller's PATH is not read into the result. ``shutil.which`` is
+    used only to locate a shebang interpreter such as ``node``, and only
+    that interpreter's directory is kept.
+    """
+    if not executable.is_absolute():
+        raise CodexCliDisabled(
+            "executable must be absolute before the child PATH is built"
+        )
+    ordered: list[str] = []
+    _append_path_dir(ordered, executable.parent)
+    try:
+        resolved = executable.resolve(strict=False)
+    except OSError as exc:
+        raise CodexCliDisabled(
+            "codex executable path could not be resolved"
+        ) from exc
+    if resolved.parent != executable.parent:
+        _append_path_dir(ordered, resolved.parent)
+    script = resolved if resolved.is_file() else executable
+    interpreter = _interpreter_directory(
+        script, beside=(executable.parent, resolved.parent)
+    )
+    if interpreter is not None:
+        _append_path_dir(ordered, interpreter)
+    for system in _SYSTEM_PATH:
+        _append_path_dir(ordered, Path(system))
+    return ":".join(ordered)
+
+
+def _append_path_dir(ordered: list[str], directory: Path) -> None:
+    text = str(directory)
+    if text == "" or any(sep in text for sep in (":", "\n", "\r", "\x00")):
+        raise CodexCliDisabled(
+            "refusing a PATH entry that contains a separator"
+        )
+    if text not in ordered:
+        ordered.append(text)
+
+
+def _interpreter_directory(
+    script: Path, beside: tuple[Path, ...]
+) -> Path | None:
+    """Directory of the program named by ``script``'s shebang.
+
+    ``#!/usr/bin/env node`` looks beside the wrapper and its resolved
+    target first, then asks the caller's PATH for ``node`` without
+    copying that PATH.
+    """
+    program = _shebang_program(script)
+    if program is None:
+        return None
+    if program.is_absolute():
+        if program.is_file():
+            return program.parent
+        return None
+    name = program.name
+    if name != str(program) or name in {"", ".", ".."}:
+        return None
+    for directory in beside:
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.parent
+    found = shutil.which(name)
+    if found is None:
+        return None
+    return Path(found).parent
+
+
+def _shebang_program(path: Path) -> Path | None:
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(256)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    parts = first[2:].decode("utf-8", errors="replace").strip().split()
+    if not parts:
+        return None
+    if Path(parts[0]).name == "env":
+        for arg in parts[1:]:
+            if arg == "--" or arg.startswith("-"):
+                continue
+            return Path(arg)
+        return None
+    return Path(parts[0])
 
 
 class CodexCliProcessAdapter:
@@ -391,7 +488,9 @@ class CodexCliProcessAdapter:
             _reject_work_dir(synthetic_home)
             _reject_work_dir(work_dir)
             (synthetic_home / "tmp").mkdir()
-            env = build_child_env(synthetic_home, self._codex_home)
+            env = build_child_env(
+                synthetic_home, self._codex_home, Path(argv[0])
+            )
             captured = _run_process(
                 argv,
                 prompt=payload,
@@ -422,8 +521,8 @@ def _command_tuple(executable: Sequence[str]) -> tuple[str, ...]:
         )
     if not Path(command[0]).is_absolute():
         raise CodexCliDisabled(
-            "executable[0] must be an absolute path so the fixed child "
-            "PATH cannot resolve a different binary"
+            "executable[0] must be an absolute path so the allowlisted "
+            "child PATH cannot resolve a different binary"
         )
     return command
 
@@ -719,6 +818,12 @@ def _killpg(pgid: int, sig: int) -> None:
 
 
 def _interpret(captured: _Captured) -> CodexCliResponse:
+    # A tool item is terminal even when the same process times out,
+    # overflows the byte cap, or exits with a rate limit or 5xx.
+    # Classifying that outcome first would retry a call that already
+    # broke the sandbox. Truncation keeps a prefix, and a tool item in
+    # that prefix is still a violation.
+    _reject_forbidden_items(captured.stdout)
     if captured.timed_out:
         raise CodexCliTimeoutError(
             "codex exec exceeded the per-call timeout and its process "
@@ -728,10 +833,11 @@ def _interpret(captured: _Captured) -> CodexCliResponse:
         raise CodexCliProtocolError(
             "codex exec output exceeded the byte cap and was discarded"
         )
-    # A tool item is terminal even when the process also exits with a
-    # rate-limit or 5xx status. Classifying that exit first would retry
-    # a call that already broke the sandbox.
-    _reject_forbidden_items(captured.stdout)
+    # Exit 0 with a finished turn is the answer. Stderr log lines are
+    # not classified, so a context-window note or a refresh-token log
+    # cannot discard a completed agent_message.
+    if captured.exit_code == 0 and _has_completed_agent_turn(captured.stdout):
+        return _parse_success(captured.stdout)
     detail = _failure_text(captured.stderr, captured.stdout)
     kind = _classify(detail)
     if captured.exit_code != 0:
@@ -750,6 +856,35 @@ def _interpret(captured: _Captured) -> CodexCliResponse:
     if kind == "server":
         raise CodexCliServerError("codex exec reported a server error")
     return _parse_success(captured.stdout)
+
+
+def _has_completed_agent_turn(stdout: bytes) -> bool:
+    """True when stdout has ``turn.completed`` and an agent message."""
+    try:
+        text = stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    saw_message = False
+    saw_completed = False
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.completed":
+            saw_completed = True
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if not isinstance(item, dict) or item.get("type") != "agent_message":
+            continue
+        if isinstance(item.get("text"), str):
+            saw_message = True
+    return saw_message and saw_completed
 
 
 def _failure_text(stderr: bytes, stdout: bytes) -> str:
@@ -862,11 +997,11 @@ def _parse_success(stdout: bytes) -> CodexCliResponse:
 
 
 def _reject_forbidden_items(stdout: bytes) -> None:
-    """Stop if stdout already shows a tool item.
+    """Stop if any stdout line is a forbidden tool item.
 
-    Unreadable stdout is ignored so a later classifier can still map
-    auth and 5xx text. A tool item earlier in the stream is raised
-    before that classifier can treat the exit as retryable.
+    Lines that are not JSON, and JSON values that are not objects, are
+    skipped so a later tool item is still seen. Unreadable stdout is
+    ignored so a later classifier can still map auth and 5xx text.
     """
     try:
         text = stdout.decode("utf-8")
@@ -878,9 +1013,9 @@ def _reject_forbidden_items(stdout: bytes) -> None:
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
-            return
+            continue
         if not isinstance(event, dict):
-            return
+            continue
         item = event.get("item")
         if not isinstance(item, dict):
             continue
