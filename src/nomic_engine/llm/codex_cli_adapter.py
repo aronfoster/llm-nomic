@@ -959,6 +959,10 @@ def _raise_classified(kind: str | None, exit_code: int | None) -> None:
 
 
 def _parse_success(stdout: bytes) -> CodexCliResponse:
+    # Strict decoding below raises a retryable protocol error before
+    # ``_reject_tool_events``. Scan first so a tool item in an earlier
+    # line is still terminal when a later byte is not UTF-8.
+    _reject_forbidden_items(stdout)
     try:
         text = stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -1000,13 +1004,14 @@ def _reject_forbidden_items(stdout: bytes) -> None:
     """Stop if any stdout line is a forbidden tool item.
 
     Lines that are not JSON, and JSON values that are not objects, are
-    skipped so a later tool item is still seen. Unreadable stdout is
-    ignored so a later classifier can still map auth and 5xx text.
+    skipped so a later tool item is still seen. Invalid UTF-8 is
+    replaced, not ignored. A byte cap can cut the last line inside a
+    multi-byte character, and a strict decode would skip every earlier
+    line, including a tool item, and the call would be retried.
+    Replacement spoils only that partial line. When no tool item is
+    present, the caller still classifies auth and 5xx text.
     """
-    try:
-        text = stdout.decode("utf-8")
-    except UnicodeDecodeError:
-        return
+    text = stdout.decode("utf-8", errors="replace")
     for line in text.splitlines():
         if not line.strip():
             continue

@@ -31,6 +31,7 @@ from src.nomic_engine.llm.codex_cli_adapter import (
     CodexCliTimeoutError,
     _Captured,
     _interpret,
+    _parse_success,
     build_codex_exec_argv,
 )
 from src.nomic_engine.llm.codex_cli_client import (
@@ -803,3 +804,40 @@ def test_tool_item_with_truncation_is_terminal() -> None:
         )
     assert caught.value.terminal is True
     assert "command_execution" in str(caught.value)
+
+
+def _agent_message_cut_at_byte_71() -> bytes:
+    """JSONL prefix whose byte 71 falls inside a multi-byte character.
+
+    The full line is valid UTF-8. The cut keeps the first byte of U+00E9
+    and drops the second, which is what a byte cap does mid-character.
+    """
+    prefix = (
+        b'{"type":"item.completed","item":{"type":"agent_message","text":"'
+    )
+    assert len(prefix) <= 70
+    pad = b"x" * (70 - len(prefix))
+    line = prefix + pad + "é".encode() + b'"}}'
+    assert line.decode("utf-8")
+    cut = line[:71]
+    with pytest.raises(UnicodeDecodeError):
+        cut.decode("utf-8")
+    return cut
+
+
+def test_truncated_multibyte_cut_still_rejects_the_tool_item() -> None:
+    stdout = _tool_line() + _agent_message_cut_at_byte_71()
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(
+            _captured(
+                exit_code=None,
+                stdout=stdout,
+                truncated=True,
+            )
+        )
+    assert caught.value.terminal is True
+    assert "command_execution" in str(caught.value)
+    # ``_parse_success`` also decodes strictly before its tool scan.
+    with pytest.raises(CodexCliIsolationError) as parsed:
+        _parse_success(stdout)
+    assert parsed.value.terminal is True
