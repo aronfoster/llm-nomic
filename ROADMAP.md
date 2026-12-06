@@ -73,19 +73,35 @@ real interpreter's directory.
 **Offline validation is done.** A fake executable records argv, cwd,
 env, and stdin. Tests do not start the real `codex` binary and do not
 make a network call. They cover a fresh process per call, the isolation
-flags, no parent API keys, missing usage as unavailable, retry versus
-terminal auth, a tool item plus a 5xx stopping the game, a tool item
-that stays terminal when a byte cap cuts a later line inside a
-multi-byte character, an npm-style `#!/usr/bin/env node` wrapper whose
-`node` is found on the allowlisted child PATH, and a relative Codex
-executable (or one found through a relative PATH entry) made absolute
-before the game directory is created. Preserve existing API-key modes
-without silent
+flags (shell, unified exec, and Code Mode features set false), no
+parent API keys, missing usage as unavailable, retry versus terminal
+auth, a tool item plus a 5xx stopping the game, a tool item that stays
+terminal when a byte cap cuts a later line inside a multi-byte
+character, an npm-style `#!/usr/bin/env node` wrapper whose `node` is
+found on the allowlisted child PATH, a relative Codex executable (or
+one found through a relative PATH entry) made absolute before the game
+directory is created, and a refusal before any process starts when a
+managed or requirements policy file is present or cannot be statted.
+Preserve existing API-key modes without silent
 paid fallback. Exact-head CI and independent review still gate the merge.
 
+The offline checks do not prove the real CLI's effective tool mode.
+`features.unified_exec=false` is ignored unless a managed requirement
+pins it false. A model catalog `tool_mode` of Code Mode only still
+registers `exec` and `wait`. A ChatGPT Business cloud requirements
+fetch happens inside `codex exec`, after the preflight, when no cache
+file is already on disk. The read-only sandbox still permits reads of
+`CODEX_HOME`. Rejecting the JSONL event afterward does not undo that
+read. macOS MDM preferences are not a file this check can see. Hiding
+the credential directory from tool subprocesses is filesystem isolation
+and is not in this repository.
+
 **Live acceptance is outstanding.** It is Aron's manual steps on the
-Grok Bot VM, not a personal desktop and not a CI job. The commands are
-in docs/LIVE_RUN.md:
+Grok Bot VM, not a personal desktop and not a CI job. Before the first
+live game, decide whether that VM isolates `CODEX_HOME` so a tool
+subprocess cannot read it. The adapter will also refuse to start when
+a cloud requirements cache or other pinning policy file is already in
+the dedicated home. The commands are in docs/LIVE_RUN.md:
 
 1. Sign in on that VM. llm-nomic does not run this command and does not
    read the auth file:

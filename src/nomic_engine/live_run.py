@@ -46,6 +46,7 @@ from .llm.codex_cli_adapter import (
     ISOLATION_OVERRIDES,
     CodexCliError,
     CodexCliSettings,
+    reject_pinning_execution_policy,
     require_codex_home,
 )
 from .llm.codex_cli_adapter import PROVIDER as CODEX_PROVIDER
@@ -456,7 +457,9 @@ def describe_codex(plan: CodexLivePlan) -> str:
         "  invocation     : one fresh `codex exec --ephemeral --json -` "
         "per call; prompt on stdin; final agent_message only",
         "  sandbox        : --sandbox read-only; "
-        'approval_policy="never"; features.shell_tool=false',
+        'approval_policy="never"; shell and code mode features false',
+        "  execution      : a managed or requirements policy file "
+        "refuses the run before codex starts",
         "  isolation      : --ignore-user-config --ignore-rules "
         "--skip-git-repo-check; empty temp cwd; throwaway HOME",
         f"  config         : {overrides}",
@@ -543,6 +546,7 @@ def _codex_main(args: argparse.Namespace) -> int:
         return EXIT_REFUSED
     try:
         checked = require_codex_home(home, must_exist=not args.dry_run)
+        reject_pinning_execution_policy(checked)
     except CodexCliError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED

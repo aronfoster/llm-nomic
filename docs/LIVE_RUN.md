@@ -17,9 +17,31 @@ adapter only points `CODEX_HOME` at a dedicated directory.
 
 The engine builds the full prompt and passes it on stdin. Each call is a
 new process (`--ephemeral`, no resume) in an empty temp directory, with
-tools, hooks, web search, MCP, and history disabled. See
-`src/nomic_engine/llm/codex_cli_adapter.py` for the flag list and the
-doc citations.
+tools, hooks, web search, MCP, and history disabled. Shell, unified
+exec, and Code Mode features (`code_mode`, `code_mode_only`,
+`code_mode_host`, and the other live code-mode keys) are set false on
+the command line. See `src/nomic_engine/llm/codex_cli_adapter.py` for
+the flag list and the doc citations.
+
+The run refuses, before `codex` starts, when a managed or requirements
+policy file is present or cannot be checked. That includes
+`/etc/codex/requirements.toml`, `/etc/codex/managed_config.toml`, and,
+inside the dedicated `CODEX_HOME`, `requirements.toml`,
+`managed_config.toml`, `cloud-requirements-cache.json`, and
+`cloud-config-bundle-cache.json`. Those paths are statted only. They
+are not opened, and `config.toml` is not one of them
+(`--ignore-user-config` skips it). Deleting a cloud cache does not make
+the next `codex exec` safe: a ChatGPT Business login can fetch
+requirements again inside that process and pin features above `-c`.
+
+That check does not make the credential directory unreadable. A model
+catalog that selects Code Mode only, or a cloud requirements fetch
+during `codex exec`, can still register command execution. The read-only
+sandbox allows reads, so a tool subprocess could read `CODEX_HOME`
+before the adapter sees the JSONL event. Rejecting the event does not
+undo that read. Closing it needs filesystem isolation so tool
+subprocesses cannot read the credential directory. That isolation is
+not implemented here. Decide that before the first live game.
 
 ### 1. Install Codex and sign in, on the VM
 

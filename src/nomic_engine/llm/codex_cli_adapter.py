@@ -29,12 +29,38 @@ not against a live ``codex`` binary — this module never runs one):
   https://learn.chatgpt.com/docs/cli/reference
   https://github.com/openai/codex/blob/main/docs/sandbox.md
 * ``approval_policy = "never"`` never prompts. It does not by itself
-  mean "run no commands"; ``features.shell_tool = false`` removes the
-  command-execution tools (on by default).
+  mean "run no commands". ``features.shell_tool = false`` removes the
+  direct command-execution tools (on by default).
   https://learn.chatgpt.com/docs/config-file/config-reference
-* ``features.unified_exec``: the same reference says user opt-outs are
-  ignored. The override is still sent. The read-only sandbox remains
-  the control if the CLI keeps a one-shot exec tool.
+* Code Mode registers ``exec`` and ``wait`` from the model's effective
+  tool mode. The model catalog's ``tool_mode`` wins over feature flags.
+  ``features.code_mode``, ``features.code_mode_only``, and
+  ``features.code_mode_host`` (on by default) are set false, with the
+  other live code-mode keys in ``EXECUTION_FEATURE_KEYS``.
+  openai/codex ``codex-rs/core/src/tools/spec_plan.rs`` and
+  ``codex-rs/core/src/tools/mod.rs``.
+* ``features.unified_exec = false`` is still sent, plus the legacy
+  ``experimental_use_unified_exec_tool = false``. Managed feature
+  normalization re-enables unified exec unless a requirements pin sets
+  it false, so that user opt-out is not proof the tool is off.
+  ``features.shell_tool = false`` skips ``exec_command`` unless a pin
+  turns ``shell_tool`` back on.
+  openai/codex ``codex-rs/core/src/config/managed_features.rs``.
+* A managed or requirements file can pin features above ``-c``.
+  ``--ignore-user-config`` skips ``$CODEX_HOME/config.toml`` only.
+  The process is not started when ``/etc/codex/requirements.toml``,
+  ``/etc/codex/managed_config.toml``, or a pinning file in
+  ``CODEX_HOME`` is present or cannot be statted. Those paths are
+  not opened. On Windows the system file is
+  ``%ProgramData%\\OpenAI\\Codex\\requirements.toml``.
+  openai/codex ``codex-rs/config/src/loader/README.md``.
+* What this check does not close: a ChatGPT Business cloud
+  requirements fetch inside ``codex exec`` after the check (when no
+  cache file is already on disk), a model catalog ``tool_mode`` of
+  Code Mode only, and macOS MDM preferences. The read-only sandbox
+  still allows reads, so a tool subprocess could read ``CODEX_HOME``
+  before a JSONL rejection. Hiding that directory from tool
+  subprocesses is filesystem isolation and is not done here.
 * ``features.hooks = false`` turns hooks off.
   https://learn.chatgpt.com/docs/hooks
 * ``web_search = "disabled"`` removes the web search tool.
@@ -72,7 +98,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import IO, Any
 
 logger = logging.getLogger(__name__)
@@ -82,21 +108,70 @@ PROVIDER = "openai_codex_cli"
 # Test doubles set these. They are the only parent variables copied.
 FAKE_ENV_PREFIX = "LLM_NOMIC_FAKE_CODEX_"
 
+# Live feature keys that register command execution or Code Mode.
+# Removed keys (``js_repl``, ``code_mode_buffered_exec``,
+# ``code_mode_host_grpc``) are omitted: the config reference rejects
+# some retired switches, and a rejected ``-c`` is a separate failure.
+# Stages are from codex-rs/features/src/lib.rs. ``code_mode_host`` is
+# stable and on by default; ``code_mode`` and ``code_mode_only`` are
+# off by default and still set false because a later layer can enable
+# them.
+EXECUTION_FEATURE_KEYS: tuple[str, ...] = (
+    "shell_tool",
+    "unified_exec",
+    "unified_exec_tty",
+    "shell_snapshot",
+    "shell_snapshot_v2",
+    "powershell_shell_version",
+    "login_shell_package_path",
+    "code_mode",
+    "code_mode_host",
+    "code_mode_only",
+    "code_mode_tool_search",
+    "code_mode_mcp_result_dedup",
+    "code_mode_prewarm",
+    "code_mode_interrupt",
+    "code_mode_host_output_truncation",
+    "code_mode_all_tools_schema",
+    "code_mode_schema_composition",
+    "code_mode_only_strict_3p_tools",
+)
+
+# Legacy name for enabling unified exec. The features key is also set.
+LEGACY_EXECUTION_OVERRIDE = "experimental_use_unified_exec_tool=false"
+
+EXECUTION_DISABLE_OVERRIDES: tuple[str, ...] = tuple(
+    f"features.{key}=false" for key in EXECUTION_FEATURE_KEYS
+) + (LEGACY_EXECUTION_OVERRIDE,)
+
+# Files that can pin features above ``-c``, or a cached cloud policy
+# that can. ``config.toml`` is not in this list: ``--ignore-user-config``
+# skips it, and it does not pin. Contents are never read.
+CODEX_HOME_POLICY_NAMES: tuple[str, ...] = (
+    "requirements.toml",
+    "managed_config.toml",
+    "cloud-requirements-cache.json",
+    "cloud-config-bundle-cache.json",
+)
+
+UNIX_SYSTEM_POLICY_PATHS: tuple[Path, ...] = (
+    Path("/etc/codex/requirements.toml"),
+    Path("/etc/codex/managed_config.toml"),
+)
+
 # Values after ``-c``. Quotes are TOML syntax, not shell quotes.
 # https://learn.chatgpt.com/docs/cli/reference
 ISOLATION_OVERRIDES: tuple[str, ...] = (
     'approval_policy="never"',
     'sandbox_mode="read-only"',
     'web_search="disabled"',
-    "features.shell_tool=false",
-    "features.unified_exec=false",
+    *EXECUTION_DISABLE_OVERRIDES,
     "features.hooks=false",
     "features.memories=false",
     "features.multi_agent=false",
     "features.apps=false",
     "features.goals=false",
     "features.view_image=false",
-    "features.shell_snapshot=false",
     "features.remote_plugin=false",
     "features.skill_mcp_dependency_install=false",
     'history.persistence="none"',
@@ -295,6 +370,121 @@ class _Captured:
     truncated: bool
 
 
+def confirm_execution_disabled(overrides: Sequence[str]) -> None:
+    """Refuse unless every known execution feature is set false.
+
+    This checks the ``-c`` values this process will pass. It does not
+    ask the CLI for the config it will actually apply.
+    """
+    missing = [
+        item for item in EXECUTION_DISABLE_OVERRIDES if item not in overrides
+    ]
+    enabled = [
+        item for item in overrides if _execution_override_is_not_false(item)
+    ]
+    if not missing and not enabled:
+        return
+    parts: list[str] = []
+    if missing:
+        parts.append("missing " + ", ".join(missing))
+    if enabled:
+        parts.append("not false: " + ", ".join(enabled))
+    detail = "; ".join(parts)
+    raise CodexCliDisabled(
+        "refusing to start codex exec: command execution is not fully "
+        f"disabled ({detail}). The CLI was not started."
+    )
+
+
+def _execution_override_is_not_false(item: str) -> bool:
+    head, sep, value = item.partition("=")
+    if sep != "=":
+        return False
+    if _tracked_execution_key(head) is None:
+        return False
+    return value != "false"
+
+
+def _tracked_execution_key(head: str) -> str | None:
+    if head == "experimental_use_unified_exec_tool":
+        return head
+    prefix = "features."
+    if not head.startswith(prefix):
+        return None
+    rest = head[len(prefix) :]
+    for key in EXECUTION_FEATURE_KEYS:
+        if rest == key or rest.startswith(key + "."):
+            return key
+    return None
+
+
+def pure_system_execution_policy_paths(
+    platform: str, program_data: str | None
+) -> tuple[PurePath, ...]:
+    """System policy paths for ``platform`` without touching the disk.
+
+    Windows paths stay ``PureWindowsPath`` so a Linux test can describe
+    them. ``Path`` on Linux cannot build a ``WindowsPath``.
+    """
+    if platform == "nt":
+        root = program_data if program_data else r"C:\ProgramData"
+        base = PureWindowsPath(root) / "OpenAI" / "Codex"
+        return (base / "requirements.toml",)
+    return UNIX_SYSTEM_POLICY_PATHS
+
+
+def system_execution_policy_paths() -> tuple[Path, ...]:
+    """System files that can pin features above ``-c``."""
+    return tuple(
+        Path(path)
+        for path in pure_system_execution_policy_paths(
+            os.name, os.environ.get("PROGRAMDATA")
+        )
+    )
+
+
+def execution_policy_paths(codex_home: Path) -> tuple[Path, ...]:
+    """Policy paths for one home. The files are not opened."""
+    home_paths = tuple(codex_home / name for name in CODEX_HOME_POLICY_NAMES)
+    return home_paths + system_execution_policy_paths()
+
+
+def reject_pinning_execution_policy(codex_home: Path) -> None:
+    """Refuse when a pinning policy exists or cannot be checked.
+
+    ``lstat`` does not follow symlinks and does not read the file.
+    A symlink is present. A permission error is not treated as absent.
+    """
+    for path in execution_policy_paths(codex_home):
+        state = _policy_path_state(path)
+        if state == "absent":
+            continue
+        if state == "present":
+            raise CodexCliDisabled(
+                "refusing to start codex exec: "
+                f"{path} can pin Codex features, including command "
+                "execution, above the -c overrides. The file was not "
+                "opened and the CLI was not started. Deleting it does "
+                "not make a later cloud requirements fetch safe."
+            )
+        raise CodexCliDisabled(
+            "refusing to start codex exec: "
+            f"{path} could not be checked, so a managed policy that "
+            "re-enables command execution cannot be ruled out. The "
+            "file was not opened and the CLI was not started."
+        )
+
+
+def _policy_path_state(path: Path) -> str:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unreadable"
+    return "present"
+
+
 def build_codex_exec_argv(executable: Sequence[str], model: str) -> list[str]:
     """Argv for one fresh ``codex exec``. The prompt is not an argument.
 
@@ -303,6 +493,7 @@ def build_codex_exec_argv(executable: Sequence[str], model: str) -> list[str]:
     """
     command = _command_tuple(executable)
     _reject_model(model)
+    confirm_execution_disabled(ISOLATION_OVERRIDES)
     argv = [
         *command,
         "exec",
@@ -473,6 +664,7 @@ class CodexCliProcessAdapter:
         argv = build_codex_exec_argv(
             self._settings.executable, self._settings.model
         )
+        reject_pinning_execution_policy(self._codex_home)
         synthetic: tempfile.TemporaryDirectory[str] | None = None
         work: tempfile.TemporaryDirectory[str] | None = None
         try:

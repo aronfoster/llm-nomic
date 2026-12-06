@@ -77,6 +77,40 @@ def test_dry_run_does_not_spawn_or_create_a_game(
     assert _saved(records) == []
 
 
+def test_dry_run_refuses_a_pinning_policy_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    records = _arm(tmp_path, monkeypatch, "game")
+    home = tmp_path / "codex-home"
+    (home / "cloud-requirements-cache.json").write_text(
+        '{"canary-cloud-policy": true}\n', encoding="utf-8"
+    )
+    assert live_run.main(_args(tmp_path, "--dry-run")) == live_run.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert "cloud-requirements-cache.json" in captured.err
+    assert "canary-cloud-policy" not in captured.err
+    assert "canary-cloud-policy" not in captured.out
+    assert not (tmp_path / "games").exists()
+    assert _saved(records) == []
+
+
+def test_game_refuses_a_pinning_policy_before_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    records = _arm(tmp_path, monkeypatch, "game")
+    (tmp_path / "codex-home" / "managed_config.toml").write_text(
+        "features.shell_tool = true\n", encoding="utf-8"
+    )
+    assert live_run.main(_args(tmp_path)) == live_run.EXIT_REFUSED
+    assert "managed_config.toml" in capsys.readouterr().err
+    assert not (tmp_path / "games").exists()
+    assert _saved(records) == []
+
+
 def test_dry_run_allows_a_missing_home(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

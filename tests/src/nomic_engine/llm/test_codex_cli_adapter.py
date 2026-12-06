@@ -11,14 +11,17 @@ import json
 import os
 import shlex
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
 from src.nomic_engine.data_models import ChatMessage, ModelDefinition
-from src.nomic_engine.llm import api_clients
+from src.nomic_engine.llm import api_clients, codex_cli_adapter
 from src.nomic_engine.llm.chatgpt_plan_client import build_request_body
 from src.nomic_engine.llm.codex_cli_adapter import (
+    CODEX_HOME_POLICY_NAMES,
+    EXECUTION_DISABLE_OVERRIDES,
+    EXECUTION_FEATURE_KEYS,
     ISOLATION_OVERRIDES,
     CodexCliAuthError,
     CodexCliDisabled,
@@ -33,6 +36,10 @@ from src.nomic_engine.llm.codex_cli_adapter import (
     _interpret,
     _parse_success,
     build_codex_exec_argv,
+    confirm_execution_disabled,
+    pure_system_execution_policy_paths,
+    reject_pinning_execution_policy,
+    system_execution_policy_paths,
 )
 from src.nomic_engine.llm.codex_cli_client import (
     CodexCliApiClient,
@@ -841,3 +848,178 @@ def test_truncated_multibyte_cut_still_rejects_the_tool_item() -> None:
     with pytest.raises(CodexCliIsolationError) as parsed:
         _parse_success(stdout)
     assert parsed.value.terminal is True
+
+
+def test_code_mode_and_shell_features_are_disabled_on_argv() -> None:
+    argv = build_codex_exec_argv((str(FAKE),), "gpt-5.2")
+    for override in EXECUTION_DISABLE_OVERRIDES:
+        assert override in argv
+    for key in EXECUTION_FEATURE_KEYS:
+        assert f"features.{key}=false" in argv
+        assert f"features.{key}=true" not in argv
+    for key in (
+        "shell_tool",
+        "unified_exec",
+        "unified_exec_tty",
+        "code_mode",
+        "code_mode_host",
+        "code_mode_only",
+    ):
+        assert f"features.{key}=false" in argv
+    assert "experimental_use_unified_exec_tool=false" in argv
+
+
+def test_dropped_execution_override_refuses_before_spawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patched = tuple(
+        item
+        for item in ISOLATION_OVERRIDES
+        if item != "features.code_mode=false"
+    )
+    monkeypatch.setattr(codex_cli_adapter, "ISOLATION_OVERRIDES", patched)
+    with pytest.raises(CodexCliDisabled, match="features.code_mode=false"):
+        build_codex_exec_argv((str(FAKE),), "gpt-5.2")
+
+
+def test_execution_feature_set_true_refuses_argv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patched = tuple(
+        (
+            "features.code_mode_host=true"
+            if item == "features.code_mode_host=false"
+            else item
+        )
+        for item in ISOLATION_OVERRIDES
+    )
+    monkeypatch.setattr(codex_cli_adapter, "ISOLATION_OVERRIDES", patched)
+    with pytest.raises(CodexCliDisabled, match="code_mode_host"):
+        build_codex_exec_argv((str(FAKE),), "gpt-5.2")
+
+
+def test_code_mode_table_enabled_true_refuses() -> None:
+    overrides = (*ISOLATION_OVERRIDES, "features.code_mode.enabled=true")
+    with pytest.raises(CodexCliDisabled, match="code_mode.enabled=true"):
+        confirm_execution_disabled(overrides)
+
+
+def test_user_config_toml_does_not_count_as_a_pinning_policy(
+    codex_home: Path,
+) -> None:
+    assert (codex_home / "config.toml").is_file()
+    reject_pinning_execution_policy(codex_home)
+
+
+@pytest.mark.parametrize("name", CODEX_HOME_POLICY_NAMES)
+def test_pinning_policy_file_refuses_before_spawn(
+    name: str,
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = codex_home / name
+    target.write_text(
+        "features.shell_tool = true\ncanary-policy-body\n",
+        encoding="utf-8",
+    )
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    with pytest.raises(CodexCliDisabled, match="can pin") as caught:
+        adapter.run("user\nhello")
+    message = str(caught.value)
+    assert caught.value.invoked is False
+    assert str(target) in message
+    assert "canary-policy-body" not in message
+    assert "shell_tool = true" not in message
+    assert _records(record_dir) == []
+
+
+def test_policy_file_contents_are_not_read(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = codex_home / "requirements.toml"
+    target.write_text("canary-policy-body\n", encoding="utf-8")
+    target.chmod(0)
+    try:
+        adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+        with pytest.raises(CodexCliDisabled, match="can pin") as caught:
+            adapter.run("user\nhello")
+    finally:
+        target.chmod(0o600)
+    assert "canary-policy-body" not in str(caught.value)
+    assert caught.value.terminal is True
+    assert _records(record_dir) == []
+
+
+def test_policy_symlink_is_not_followed(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = codex_home / "managed_config.toml"
+    link.symlink_to(codex_home / "auth.json")
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    with pytest.raises(CodexCliDisabled, match="can pin") as caught:
+        adapter.run("user\nhello")
+    assert CANARY not in str(caught.value)
+    assert _records(record_dir) == []
+
+
+def test_unreadable_policy_path_refuses_before_spawn(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    codex_home.chmod(0)
+    try:
+        with pytest.raises(
+            CodexCliDisabled, match="could not be checked"
+        ) as caught:
+            adapter.run("user\nhello")
+    finally:
+        codex_home.chmod(0o700)
+    assert CANARY not in str(caught.value)
+    assert caught.value.invoked is False
+    assert _records(record_dir) == []
+
+
+def test_system_requirements_file_refuses_before_spawn(
+    codex_home: Path,
+    record_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = tmp_path / "requirements.toml"
+    policy.write_text(
+        "features.code_mode = true\ncanary-system-policy\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        codex_cli_adapter,
+        "system_execution_policy_paths",
+        lambda: (policy,),
+    )
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    with pytest.raises(CodexCliDisabled, match="can pin") as caught:
+        adapter.run("user\nhello")
+    assert "canary-system-policy" not in str(caught.value)
+    assert _records(record_dir) == []
+
+
+def test_unix_system_policy_paths_are_the_pinning_files() -> None:
+    assert system_execution_policy_paths() == (
+        Path("/etc/codex/requirements.toml"),
+        Path("/etc/codex/managed_config.toml"),
+    )
+
+
+def test_windows_system_requirements_path() -> None:
+    assert pure_system_execution_policy_paths("nt", r"D:\ProgramData") == (
+        PureWindowsPath(r"D:\ProgramData\OpenAI\Codex\requirements.toml"),
+    )
+    assert pure_system_execution_policy_paths("nt", None) == (
+        PureWindowsPath(r"C:\ProgramData\OpenAI\Codex\requirements.toml"),
+    )

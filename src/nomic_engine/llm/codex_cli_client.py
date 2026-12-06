@@ -21,6 +21,7 @@ from ..usage_budget import LlmCallOptions
 from .codex_cli_adapter import (
     PROVIDER,
     CodexCliAuthError,
+    CodexCliDisabled,
     CodexCliError,
     CodexCliIsolationError,
     CodexCliProcessAdapter,
@@ -119,6 +120,8 @@ class CodexCliApiClient:
                     "run codex login in the dedicated CODEX_HOME, then "
                     "start the game again."
                 )
+            elif isinstance(exc, CodexCliDisabled):
+                failed.stop_reason = str(exc)
             elif isinstance(exc, CodexCliIsolationError):
                 failed.stop_reason = (
                     "Codex CLI emitted a tool or command event. The "
