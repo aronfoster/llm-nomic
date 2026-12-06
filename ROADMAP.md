@@ -74,9 +74,13 @@ real interpreter's directory.
 env, and stdin. Tests do not start the real `codex` binary and do not
 make a network call. They cover a fresh process per call, the isolation
 flags, no parent API keys, missing usage as unavailable, retry versus
-terminal auth, a tool item plus a 5xx stopping the game, and an
-npm-style `#!/usr/bin/env node` wrapper whose `node` is found on the
-allowlisted child PATH. Preserve existing API-key modes without silent
+terminal auth, a tool item plus a 5xx stopping the game, a tool item
+that stays terminal when a byte cap cuts a later line inside a
+multi-byte character, an npm-style `#!/usr/bin/env node` wrapper whose
+`node` is found on the allowlisted child PATH, and a relative Codex
+executable (or one found through a relative PATH entry) made absolute
+before the game directory is created. Preserve existing API-key modes
+without silent
 paid fallback. Exact-head CI and independent review still gate the merge.
 
 **Live acceptance is outstanding.** It is Aron's manual steps on the

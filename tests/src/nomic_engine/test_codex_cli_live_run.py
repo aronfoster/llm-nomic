@@ -7,6 +7,8 @@ text must not spawn it. A bounded game uses the fake in place of codex.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -219,6 +221,85 @@ def test_auth_failure_is_terminal(
     )
     assert row["error_kind"] == "terminal"
     assert row["provider"] == "openai_codex_cli"
+
+
+def test_relative_codex_executable_is_absolute_before_the_game(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    records = _arm(tmp_path, monkeypatch, "game")
+    repo = Path.cwd()
+    bindir = tmp_path / "node_modules" / ".bin"
+    bindir.mkdir(parents=True)
+    wrapper = bindir / "codex"
+    wrapper.symlink_to(FAKE)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "node_modules/.bin:/usr/bin:/bin")
+    raw_flag = shutil.which("./node_modules/.bin/codex")
+    raw_name = shutil.which("codex")
+    assert raw_flag is not None and not Path(raw_flag).is_absolute()
+    assert raw_name is not None and not Path(raw_name).is_absolute()
+    via_flag = live_run.resolve_codex_executable("./node_modules/.bin/codex")
+    via_path = live_run.resolve_codex_executable("codex")
+    assert via_flag == str(wrapper)
+    assert via_path == str(wrapper)
+    assert wrapper.is_absolute() and wrapper.is_symlink()
+    monkeypatch.chdir(repo)
+    relative = os.path.relpath(wrapper, repo)
+    assert not Path(relative).is_absolute()
+    raw_from_repo = shutil.which(relative)
+    assert raw_from_repo is not None
+    assert not Path(raw_from_repo).is_absolute()
+    resolved = live_run.resolve_codex_executable(relative)
+    assert resolved is not None
+    assert Path(resolved).is_absolute()
+    assert Path(resolved).is_symlink()
+    assert Path(resolved).samefile(FAKE)
+    refused = live_run.CodexLivePlan(
+        codex_home=tmp_path / "codex-home",
+        executable="./node_modules/.bin/codex",
+        games_dir=tmp_path / "no-game",
+        model=ModelDefinition(
+            id="codex-cli",
+            provider="openai_codex_cli",
+            api_model_id="gpt-5.2",
+            env_key_name=None,
+        ),
+        turns=1,
+        max_calls=1,
+        max_tokens=1,
+        max_wall_seconds=5.0,
+        call_timeout_seconds=5.0,
+        target_score=100,
+    )
+    assert (
+        live_run._codex_game(refused, "./node_modules/.bin/codex")
+        == live_run.EXIT_REFUSED
+    )
+    assert not (tmp_path / "no-game").exists()
+    assert "absolute" in capsys.readouterr().err
+    code = live_run.main(
+        [
+            "openai-codex-cli",
+            "--codex-home",
+            str(tmp_path / "codex-home"),
+            "--codex-executable",
+            relative,
+            "--games-dir",
+            str(tmp_path / "games"),
+            "--max-calls",
+            "1",
+        ]
+    )
+    assert code != 0
+    saved = _saved(records)
+    assert len(saved) == 1
+    argv = saved[0]["argv"]
+    assert isinstance(argv, list)
+    assert argv[0] == resolved
+    assert Path(str(argv[0])).is_absolute()
+    assert Path(str(argv[0])).is_symlink()
 
 
 def test_codex_cli_is_hidden_from_the_picker() -> None:

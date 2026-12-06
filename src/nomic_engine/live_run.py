@@ -476,13 +476,29 @@ def describe_codex(plan: CodexLivePlan) -> str:
 
 
 def resolve_codex_executable(name: str) -> str | None:
-    """Absolute path of the CLI. Does not start it."""
+    """Absolute path of the CLI. Does not start it.
+
+    ``shutil.which`` returns a relative path for ``./node_modules/.bin/codex``
+    and for a relative ``PATH`` entry. The adapter rejects that path, so
+    the result is made absolute here. Symlinks are not followed: a
+    wrapper and its target are different child ``PATH`` entries.
+    """
     candidate = Path(name)
     if candidate.is_absolute():
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
         return None
-    return shutil.which(name)
+    found = shutil.which(name)
+    if found is None:
+        return None
+    absolute = Path(os.path.abspath(found))
+    if (
+        absolute.is_absolute()
+        and absolute.is_file()
+        and os.access(absolute, os.X_OK)
+    ):
+        return str(absolute)
+    return None
 
 
 def _codex_main(args: argparse.Namespace) -> int:
@@ -566,6 +582,15 @@ def _codex_main(args: argparse.Namespace) -> int:
 
 
 def _codex_game(plan: CodexLivePlan, executable: str) -> int:
+    # The adapter rejects a relative path only after the game directory
+    # exists. Refuse before creating it.
+    if not Path(executable).is_absolute():
+        print(
+            "refused: Codex CLI executable must be an absolute path. "
+            "Nothing was started.",
+            file=sys.stderr,
+        )
+        return EXIT_REFUSED
     from .main import run_game, setup_logging
 
     def factory(
