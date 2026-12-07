@@ -36,9 +36,17 @@ not against a live ``codex`` binary — this module never runs one):
   tool mode. The model catalog's ``tool_mode`` wins over feature flags.
   ``features.code_mode``, ``features.code_mode_only``, and
   ``features.code_mode_host`` (on by default) are set false, with the
-  other live code-mode keys in ``EXECUTION_FEATURE_KEYS``.
+  other live code-mode keys in ``EXECUTION_FEATURE_KEYS``, but only
+  when ``codex features list`` names that key. CLI 0.163.0 does not
+  list ``code_mode_mcp_result_dedup`` (or the other keys in
+  ``_ABSENT_ON_CODEX_0_163``). Sending one makes the CLI emit
+  ``item.completed`` with ``item.type`` ``error`` and the message
+  "Codex is ignoring N unrecognized configuration setting". That item
+  is a config diagnostic. A command, MCP, or web-search item is not.
   openai/codex ``codex-rs/core/src/tools/spec_plan.rs`` and
   ``codex-rs/core/src/tools/mod.rs``.
+  ``codex exec`` JSONL: ``codex-rs/exec/src/exec_events.rs`` (``Error``)
+  and ``event_processor_with_jsonl_output.rs`` (``collect_warning``).
 * ``features.unified_exec = false`` is still sent, plus the legacy
   ``experimental_use_unified_exec_tool = false``. Managed feature
   normalization re-enables unified exec unless a requirements pin sets
@@ -89,6 +97,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import select
 import shutil
 import signal
@@ -137,12 +146,71 @@ EXECUTION_FEATURE_KEYS: tuple[str, ...] = (
     "code_mode_only_strict_3p_tools",
 )
 
+# ``codex features list`` on CLI 0.163.0 does not print these. They
+# stay in ``EXECUTION_FEATURE_KEYS`` so a later CLI that lists them
+# still receives ``=false``. They are not sent unless that list names
+# them. Verified by running ``codex features list`` for 0.163.0.
+_ABSENT_ON_CODEX_0_163: frozenset[str] = frozenset(
+    {
+        "code_mode_mcp_result_dedup",
+        "code_mode_host_output_truncation",
+        "code_mode_all_tools_schema",
+        "code_mode_schema_composition",
+    }
+)
+
+# A parsed feature list that omits one of these is not a CLI this
+# adapter can isolate. The process is not started.
+_CORE_EXECUTION_FEATURES: frozenset[str] = frozenset(
+    {
+        "shell_tool",
+        "unified_exec",
+        "code_mode",
+        "code_mode_host",
+    }
+)
+
+PINNED_EXECUTION_FEATURE_KEYS: tuple[str, ...] = tuple(
+    key for key in EXECUTION_FEATURE_KEYS if key not in _ABSENT_ON_CODEX_0_163
+)
+
+# Default-on integrations. All of these are in the 0.163.0 feature list.
+INTEGRATION_FEATURE_KEYS: tuple[str, ...] = (
+    "hooks",
+    "memories",
+    "multi_agent",
+    "apps",
+    "goals",
+    "view_image",
+    "remote_plugin",
+    "skill_mcp_dependency_install",
+)
+
+PINNED_FEATURE_KEYS: tuple[str, ...] = (
+    PINNED_EXECUTION_FEATURE_KEYS + INTEGRATION_FEATURE_KEYS
+)
+
 # Legacy name for enabling unified exec. The features key is also set.
+# The 0.163.0 binary still contains this key. It is not a feature-list
+# row, so the feature probe does not drop it.
 LEGACY_EXECUTION_OVERRIDE = "experimental_use_unified_exec_tool=false"
 
 EXECUTION_DISABLE_OVERRIDES: tuple[str, ...] = tuple(
-    f"features.{key}=false" for key in EXECUTION_FEATURE_KEYS
+    f"features.{key}=false" for key in PINNED_EXECUTION_FEATURE_KEYS
 ) + (LEGACY_EXECUTION_OVERRIDE,)
+
+_NON_FEATURE_OVERRIDE_HEAD: tuple[str, ...] = (
+    'approval_policy="never"',
+    'sandbox_mode="read-only"',
+    'web_search="disabled"',
+)
+_NON_FEATURE_OVERRIDE_TAIL: tuple[str, ...] = (
+    'history.persistence="none"',
+    "project_doc_max_bytes=0",
+    "project_doc_fallback_filenames=[]",
+    "mcp_servers={}",
+    "allow_login_shell=false",
+)
 
 # Files that can pin features above ``-c``, or a cached cloud policy
 # that can. ``config.toml`` is not in this list: ``--ignore-user-config``
@@ -159,26 +227,33 @@ UNIX_SYSTEM_POLICY_PATHS: tuple[Path, ...] = (
     Path("/etc/codex/managed_config.toml"),
 )
 
-# Values after ``-c``. Quotes are TOML syntax, not shell quotes.
+# Values after ``-c`` when the feature probe is unavailable. This is
+# the CLI 0.163.0 floor: every pinned feature that ``features list``
+# printed, and none of ``_ABSENT_ON_CODEX_0_163``. Quotes are TOML
+# syntax, not shell quotes.
 # https://learn.chatgpt.com/docs/cli/reference
 ISOLATION_OVERRIDES: tuple[str, ...] = (
-    'approval_policy="never"',
-    'sandbox_mode="read-only"',
-    'web_search="disabled"',
-    *EXECUTION_DISABLE_OVERRIDES,
-    "features.hooks=false",
-    "features.memories=false",
-    "features.multi_agent=false",
-    "features.apps=false",
-    "features.goals=false",
-    "features.view_image=false",
-    "features.remote_plugin=false",
-    "features.skill_mcp_dependency_install=false",
-    'history.persistence="none"',
-    "project_doc_max_bytes=0",
-    "project_doc_fallback_filenames=[]",
-    "mcp_servers={}",
-    "allow_login_shell=false",
+    *_NON_FEATURE_OVERRIDE_HEAD,
+    *tuple(f"features.{key}=false" for key in PINNED_EXECUTION_FEATURE_KEYS),
+    LEGACY_EXECUTION_OVERRIDE,
+    *tuple(f"features.{key}=false" for key in INTEGRATION_FEATURE_KEYS),
+    *_NON_FEATURE_OVERRIDE_TAIL,
+)
+
+_FEATURE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.]*$")
+_FEATURES_LIST_TIMEOUT_SECONDS = 5.0
+_CLOUD_CACHE_FILENAMES = frozenset(
+    {
+        "cloud-requirements-cache.json",
+        "cloud-config-bundle-cache.json",
+    }
+)
+_CONFIG_WARNING_PREFIX = "Codex is ignoring "
+_CONFIG_WARNING_MARK = "unrecognized configuration setting"
+# An ``error`` item is the CLI's config diagnostic only when it has no
+# command or tool payload. Those fields would mean something ran.
+_BENIGN_ERROR_FORBIDDEN_FIELDS = frozenset(
+    {"arguments", "command", "query", "server", "tool"}
 )
 
 # JSONL item types the non-interactive docs name, minus the ones that
@@ -370,15 +445,75 @@ class _Captured:
     truncated: bool
 
 
-def confirm_execution_disabled(overrides: Sequence[str]) -> None:
-    """Refuse unless every known execution feature is set false.
+def execution_disable_overrides(
+    recognized: frozenset[str] | None,
+) -> tuple[str, ...]:
+    """``-c`` values that turn command execution off for one CLI.
+
+    ``recognized is None`` means ``features list`` could not be read.
+    The 0.163.0 pinned keys are used. A parsed list that omits a core
+    execution feature refuses, because sending ``=false`` for a key the
+    CLI does not know does not turn that path off.
+    """
+    if recognized is None:
+        return EXECUTION_DISABLE_OVERRIDES
+    missing = sorted(
+        key for key in _CORE_EXECUTION_FEATURES if key not in recognized
+    )
+    if missing:
+        listed = ", ".join(missing)
+        raise CodexCliDisabled(
+            "refusing to start codex exec: `codex features list` did not "
+            f"name {listed}. Those command-execution features have to be "
+            "set false, and the CLI was not started."
+        )
+    selected = tuple(
+        f"features.{key}=false"
+        for key in EXECUTION_FEATURE_KEYS
+        if key in recognized
+    )
+    return selected + (LEGACY_EXECUTION_OVERRIDE,)
+
+
+def isolation_overrides(
+    recognized: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """``-c`` overrides for one CLI.
+
+    Feature keys the CLI does not list are omitted. Non-feature keys
+    stay. ``None`` is the 0.163.0 pinned floor in ``ISOLATION_OVERRIDES``.
+    """
+    if recognized is None:
+        return ISOLATION_OVERRIDES
+    execution = execution_disable_overrides(recognized)
+    integration = tuple(
+        f"features.{key}=false"
+        for key in INTEGRATION_FEATURE_KEYS
+        if key in recognized
+    )
+    # ``execution`` already ends with the legacy unified-exec key.
+    legacy = (LEGACY_EXECUTION_OVERRIDE,)
+    feature_only = tuple(item for item in execution if item not in legacy)
+    return (
+        _NON_FEATURE_OVERRIDE_HEAD
+        + feature_only
+        + legacy
+        + integration
+        + _NON_FEATURE_OVERRIDE_TAIL
+    )
+
+
+def confirm_execution_disabled(
+    overrides: Sequence[str],
+    recognized: frozenset[str] | None = None,
+) -> None:
+    """Refuse unless every applicable execution feature is set false.
 
     This checks the ``-c`` values this process will pass. It does not
-    ask the CLI for the config it will actually apply.
+    ask the CLI which value it will apply after managed requirements.
     """
-    missing = [
-        item for item in EXECUTION_DISABLE_OVERRIDES if item not in overrides
-    ]
+    required = execution_disable_overrides(recognized)
+    missing = [item for item in required if item not in overrides]
     enabled = [
         item for item in overrides if _execution_override_is_not_false(item)
     ]
@@ -460,19 +595,40 @@ def reject_pinning_execution_policy(codex_home: Path) -> None:
         if state == "absent":
             continue
         if state == "present":
-            raise CodexCliDisabled(
-                "refusing to start codex exec: "
-                f"{path} can pin Codex features, including command "
-                "execution, above the -c overrides. The file was not "
-                "opened and the CLI was not started. Deleting it does "
-                "not make a later cloud requirements fetch safe."
-            )
+            raise CodexCliDisabled(_policy_present_message(path))
         raise CodexCliDisabled(
             "refusing to start codex exec: "
             f"{path} could not be checked, so a managed policy that "
             "re-enables command execution cannot be ruled out. The "
             "file was not opened and the CLI was not started."
         )
+
+
+def _policy_present_message(path: Path) -> str:
+    """Refusal for one pinning file. The path is named.
+
+    The file is not read.
+    """
+    message = (
+        "refusing to start codex exec: "
+        f"{path} can pin Codex features, including command "
+        "execution, above the -c overrides. "
+        f"The file {path.name} was not opened and the CLI was not "
+        "started. See docs/LIVE_RUN.md, "
+        '"Cloud cache check before the live game".'
+    )
+    if path.name in _CLOUD_CACHE_FILENAMES:
+        return (
+            message + " Deleting this cache is not a recovery. If it "
+            "appears after codex login, stop before the live game. "
+            "The follow-up is filesystem isolation of CODEX_HOME from "
+            "tool subprocesses, which is Aron's decision. The adapter "
+            "does not copy auth into a temporary CODEX_HOME."
+        )
+    return (
+        message + " Deleting it does not make a later cloud "
+        "requirements fetch safe."
+    )
 
 
 def _policy_path_state(path: Path) -> str:
@@ -485,15 +641,24 @@ def _policy_path_state(path: Path) -> str:
     return "present"
 
 
-def build_codex_exec_argv(executable: Sequence[str], model: str) -> list[str]:
+def build_codex_exec_argv(
+    executable: Sequence[str],
+    model: str,
+    *,
+    recognized_features: frozenset[str] | None = None,
+) -> list[str]:
     """Argv for one fresh ``codex exec``. The prompt is not an argument.
 
     The last element is ``-``, which the CLI reference defines as
-    "read the prompt from stdin".
+    "read the prompt from stdin". ``recognized_features`` is the name
+    column of ``codex features list``. ``None`` uses the 0.163.0 floor
+    and does not spawn the CLI. Dry-run uses that floor and does not
+    call this with a probed set.
     """
     command = _command_tuple(executable)
     _reject_model(model)
-    confirm_execution_disabled(ISOLATION_OVERRIDES)
+    overrides = isolation_overrides(recognized_features)
+    confirm_execution_disabled(overrides, recognized_features)
     argv = [
         *command,
         "exec",
@@ -509,7 +674,7 @@ def build_codex_exec_argv(executable: Sequence[str], model: str) -> list[str]:
         "--model",
         model,
     ]
-    for override in ISOLATION_OVERRIDES:
+    for override in overrides:
         argv.extend(["-c", override])
     argv.append("-")
     _reject_forbidden_argv(argv)
@@ -548,6 +713,67 @@ def build_child_env(
         if key.startswith(FAKE_ENV_PREFIX) and key not in env:
             env[key] = value
     return env
+
+
+def recognized_feature_names(
+    executable: Sequence[str],
+) -> frozenset[str] | None:
+    """Feature names from ``codex features list``, or None if unreadable.
+
+    This starts the CLI. It does not log in and it does not send a
+    prompt. The login ``CODEX_HOME`` is not the child's home, so the
+    probe does not write the cloud cache into the credential directory.
+    A failure falls back to the 0.163.0 pinned keys.
+    """
+    command = _command_tuple(executable)
+    exe = Path(command[0])
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="llm-nomic-codex-features-"
+        ) as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            codex_home = root / "codex-home"
+            home.mkdir()
+            codex_home.mkdir()
+            (home / "tmp").mkdir()
+            env = build_child_env(home, codex_home, exe)
+            completed = subprocess.run(
+                [*command, "features", "list"],
+                check=False,
+                capture_output=True,
+                timeout=_FEATURES_LIST_TIMEOUT_SECONDS,
+                env=env,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    text = completed.stdout.decode("utf-8", errors="replace")
+    return _parse_feature_names(text)
+
+
+def _parse_feature_names(text: str) -> frozenset[str] | None:
+    """First column of ``codex features list``.
+
+    None when the text is not that table.
+
+    Each data row ends with ``true`` or ``false``. The stage column can
+    be two words (``under development``), so only the name and the
+    boolean are required.
+    """
+    names: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[-1] not in {"true", "false"}:
+            continue
+        name = parts[0]
+        if _FEATURE_NAME.fullmatch(name) is None:
+            continue
+        names.append(name)
+    if len(names) < 8:
+        return None
+    return frozenset(names)
 
 
 def _child_path(executable: Path) -> str:
@@ -661,10 +887,13 @@ class CodexCliProcessAdapter:
                 f"prompt is {len(payload)} bytes; "
                 f"the limit is {_MAX_PROMPT_BYTES}"
             )
-        argv = build_codex_exec_argv(
-            self._settings.executable, self._settings.model
-        )
         reject_pinning_execution_policy(self._codex_home)
+        recognized = recognized_feature_names(self._settings.executable)
+        argv = build_codex_exec_argv(
+            self._settings.executable,
+            self._settings.model,
+            recognized_features=recognized,
+        )
         synthetic: tempfile.TemporaryDirectory[str] | None = None
         work: tempfile.TemporaryDirectory[str] | None = None
         try:
@@ -1022,8 +1251,24 @@ def _interpret(captured: _Captured) -> CodexCliResponse:
             "group was killed"
         )
     if captured.truncated:
-        raise CodexCliProtocolError(
-            "codex exec output exceeded the byte cap and was discarded"
+        # The reader keeps a prefix and drops the rest. A command item
+        # can sit in that unread tail, or in a line the cap cut in half.
+        # ``tail_unseen`` is true for every truncated capture this
+        # reader produces, so the proof below does not succeed. The
+        # branch stays so a later reader that retains the tail can
+        # return the retryable protocol error only when the prefix
+        # really is the whole stream.
+        if _retained_prefix_proves_no_forbidden_item(
+            captured.stdout, tail_unseen=True
+        ):
+            raise CodexCliProtocolError(
+                "codex exec output exceeded the byte cap and was discarded"
+            )
+        raise CodexCliIsolationError(
+            "codex exec output exceeded the byte cap and the retained "
+            "prefix does not prove that no command, MCP, or web-search "
+            "item occurred. The unread tail was discarded. The call is "
+            "not retried."
         )
     # Exit 0 with a finished turn is the answer. Stderr log lines are
     # not classified, so a context-window note or a refresh-token log
@@ -1192,6 +1437,84 @@ def _parse_success(stdout: bytes) -> CodexCliResponse:
     )
 
 
+def _retained_prefix_proves_no_forbidden_item(
+    stdout: bytes, *, tail_unseen: bool
+) -> bool:
+    """True when ``stdout`` is a finished turn and no forbidden item is in it.
+
+    ``tail_unseen`` means bytes after this prefix were dropped. Those
+    bytes can hold a command item, so the prefix is not proof. A cut
+    last line (no trailing newline) is not proof either: the cap can
+    split the forbidden item itself.
+    """
+    if tail_unseen or stdout == b"" or not stdout.endswith(b"\n"):
+        return False
+    try:
+        text = stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    saw_completed = False
+    known_without_item = frozenset(
+        {
+            "thread.started",
+            "turn.started",
+            "turn.completed",
+            "turn.failed",
+            "error",
+        }
+    )
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(event, dict):
+            return False
+        if event.get("type") == "turn.completed":
+            saw_completed = True
+        item = event.get("item")
+        if item is None:
+            if event.get("type") not in known_without_item:
+                return False
+            continue
+        if not isinstance(item, dict) or not _item_is_allowed(item):
+            return False
+    return saw_completed
+
+
+def _item_is_allowed(item: Mapping[str, Any]) -> bool:
+    """Model text, reasoning, or the known unrecognized-config diagnostic."""
+    if item.get("type") in _ALLOWED_ITEM_TYPES:
+        return True
+    return _is_benign_config_warning(item)
+
+
+def _is_benign_config_warning(item: Mapping[str, Any]) -> bool:
+    """The CLI's ``item.type == "error"`` for an unknown ``-c`` key.
+
+    Observed from Codex CLI 0.163.0 ``codex exec --json`` (no login, so
+    the turn never completed): ``item.completed`` with ``type`` ``error``
+    and message ``Codex is ignoring 1 unrecognized configuration
+    setting``. ``collect_warning`` in
+    ``codex-rs/exec/src/event_processor_with_jsonl_output.rs`` builds
+    that item. A command payload on the same object is not this
+    diagnostic.
+    """
+    if item.get("type") != "error":
+        return False
+    if _BENIGN_ERROR_FORBIDDEN_FIELDS.intersection(item):
+        return False
+    message = item.get("message")
+    if not isinstance(message, str) or message == "":
+        return False
+    return (
+        message.startswith(_CONFIG_WARNING_PREFIX)
+        and _CONFIG_WARNING_MARK in message
+    )
+
+
 def _reject_forbidden_items(stdout: bytes) -> None:
     """Stop if any stdout line is a forbidden tool item.
 
@@ -1200,8 +1523,9 @@ def _reject_forbidden_items(stdout: bytes) -> None:
     replaced, not ignored. A byte cap can cut the last line inside a
     multi-byte character, and a strict decode would skip every earlier
     line, including a tool item, and the call would be retried.
-    Replacement spoils only that partial line. When no tool item is
-    present, the caller still classifies auth and 5xx text.
+    Replacement spoils only that partial line. A config-warning
+    ``error`` item is not a command. When no tool item is present, the
+    caller still classifies auth and 5xx text.
     """
     text = stdout.decode("utf-8", errors="replace")
     for line in text.splitlines():
@@ -1216,14 +1540,15 @@ def _reject_forbidden_items(stdout: bytes) -> None:
         item = event.get("item")
         if not isinstance(item, dict):
             continue
+        if _item_is_allowed(item):
+            continue
         item_type = item.get("type")
-        if item_type not in _ALLOWED_ITEM_TYPES:
-            shown = item_type if isinstance(item_type, str) else "unknown"
-            raise CodexCliIsolationError(
-                "codex exec emitted a non-message item "
-                f"({shown}). Tools, commands, MCP, and web search "
-                "are rejected."
-            )
+        shown = item_type if isinstance(item_type, str) else "unknown"
+        raise CodexCliIsolationError(
+            "codex exec emitted a non-message item "
+            f"({shown}). Tools, commands, MCP, and web search "
+            "are rejected."
+        )
 
 
 def _reject_tool_events(events: Sequence[Mapping[str, Any]]) -> None:
@@ -1248,14 +1573,15 @@ def _reject_tool_events(events: Sequence[Mapping[str, Any]]) -> None:
             continue
         if not isinstance(item, dict):
             raise CodexCliIsolationError("codex exec item was not an object")
+        if _item_is_allowed(item):
+            continue
         item_type = item.get("type")
-        if item_type not in _ALLOWED_ITEM_TYPES:
-            shown = item_type if isinstance(item_type, str) else "unknown"
-            raise CodexCliIsolationError(
-                "codex exec emitted a non-message item "
-                f"({shown}). Tools, commands, MCP, and web search "
-                "are rejected."
-            )
+        shown = item_type if isinstance(item_type, str) else "unknown"
+        raise CodexCliIsolationError(
+            "codex exec emitted a non-message item "
+            f"({shown}). Tools, commands, MCP, and web search "
+            "are rejected."
+        )
 
 
 def _final_message(events: Sequence[Mapping[str, Any]]) -> str:

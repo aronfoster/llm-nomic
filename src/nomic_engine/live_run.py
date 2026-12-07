@@ -463,6 +463,9 @@ def describe_codex(plan: CodexLivePlan) -> str:
         "  isolation      : --ignore-user-config --ignore-rules "
         "--skip-git-repo-check; empty temp cwd; throwaway HOME",
         f"  config         : {overrides}",
+        "  features       : exec asks `codex features list` and omits any "
+        "features.* key that list does not name. The line above is the "
+        "CLI 0.163.0 floor, used when that list cannot be read.",
         f"  CODEX_HOME     : {plan.codex_home} ({home_state})",
         f"  executable     : {plan.executable}",
         f"  turns          : {plan.turns}",

@@ -27,7 +27,38 @@ _PHASES = (
 )
 
 
+# Names ``codex features list`` would print on CLI 0.163.0 for the
+# keys the adapter pins. ``test_fake_feature_list_matches_pinned_keys``
+# compares this tuple to ``PINNED_FEATURE_KEYS``.
+_DEFAULT_FEATURE_NAMES: tuple[str, ...] = (
+    "shell_tool",
+    "unified_exec",
+    "unified_exec_tty",
+    "shell_snapshot",
+    "shell_snapshot_v2",
+    "powershell_shell_version",
+    "login_shell_package_path",
+    "code_mode",
+    "code_mode_host",
+    "code_mode_only",
+    "code_mode_tool_search",
+    "code_mode_prewarm",
+    "code_mode_interrupt",
+    "code_mode_only_strict_3p_tools",
+    "hooks",
+    "memories",
+    "multi_agent",
+    "apps",
+    "goals",
+    "view_image",
+    "remote_plugin",
+    "skill_mcp_dependency_install",
+)
+
+
 def main() -> int:
+    if _features_list_requested():
+        return _print_feature_list()
     stdin = sys.stdin.read()
     record_dir = os.environ.get("LLM_NOMIC_FAKE_CODEX_RECORD")
     mode = os.environ.get("LLM_NOMIC_FAKE_CODEX_MODE", "ok")
@@ -74,6 +105,35 @@ def main() -> int:
         zero=mode == "zero_usage",
         tools=mode == "tools",
     )
+    return 0
+
+
+def _features_list_requested() -> bool:
+    """True when argv is ``features list``, including an nvm wrapper arg.
+
+    A ``#!/usr/bin/env node`` wrapper inserts the script path before the
+    subcommand, so ``features`` is not always argv[1].
+    """
+    args = sys.argv[1:]
+    return any(
+        arg == "features" and args[index + 1] == "list"
+        for index, arg in enumerate(args[:-1])
+    )
+
+
+def _print_feature_list() -> int:
+    """Answer ``features list`` without recording or reading a prompt."""
+    mode = os.environ.get("LLM_NOMIC_FAKE_CODEX_FEATURES_LIST", "ok")
+    if mode == "fail":
+        print("features list failed", file=sys.stderr)
+        return 2
+    raw = os.environ.get("LLM_NOMIC_FAKE_CODEX_FEATURES")
+    if raw is None:
+        names = _DEFAULT_FEATURE_NAMES
+    else:
+        names = tuple(part.strip() for part in raw.split(",") if part.strip())
+    for name in names:
+        print(f"{name} stable true", flush=True)
     return 0
 
 

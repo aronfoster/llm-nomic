@@ -123,10 +123,7 @@ class CodexCliApiClient:
             elif isinstance(exc, CodexCliDisabled):
                 failed.stop_reason = str(exc)
             elif isinstance(exc, CodexCliIsolationError):
-                failed.stop_reason = (
-                    "Codex CLI emitted a tool or command event. The "
-                    "call was rejected and was not retried."
-                )
+                failed.stop_reason = str(exc)
             elif failed.error_kind == "terminal":
                 failed.stop_reason = (
                     "Codex CLI refused the call and a retry cannot fix it."

@@ -20,8 +20,12 @@ new process (`--ephemeral`, no resume) in an empty temp directory, with
 tools, hooks, web search, MCP, and history disabled. Shell, unified
 exec, and Code Mode features (`code_mode`, `code_mode_only`,
 `code_mode_host`, and the other live code-mode keys) are set false on
-the command line. See `src/nomic_engine/llm/codex_cli_adapter.py` for
-the flag list and the doc citations.
+the command line, but only when `codex features list` names that key.
+CLI 0.163.0 does not list `code_mode_mcp_result_dedup`,
+`code_mode_host_output_truncation`, `code_mode_all_tools_schema`, or
+`code_mode_schema_composition`. Those keys are not sent unless a later
+CLI lists them. See `src/nomic_engine/llm/codex_cli_adapter.py` for the
+flag list and the doc citations.
 
 The run refuses, before `codex` starts, when a managed or requirements
 policy file is present or cannot be checked. That includes
@@ -59,7 +63,52 @@ refuses that directory so a desktop Codex profile is not picked up.
 This login is not run by llm-nomic. `openai-codex-cli login` only prints
 these commands.
 
-### 2. Dry run, then the bounded game
+### 2. Cloud cache check before the live game
+
+`codex exec` on a ChatGPT Business, Enterprise, or Education login can
+write a cloud config cache into `CODEX_HOME` the first time it fetches
+workspace requirements. llm-nomic then refuses every later call, because
+`cloud-requirements-cache.json` and `cloud-config-bundle-cache.json` are
+on the refuse list. Deleting the file is not a recovery: the next exec
+can fetch and write it again. `--ephemeral` does not stop that write. In
+Codex 0.163.0 (`codex-rs/cloud-config/src/service.rs` and `cache.rs`) the
+disk cache is on by default, and the without-cache constructor is a
+separate API. `--ephemeral` only skips persisting the session rollout.
+It is not that constructor.
+
+`cloud-requirements-cache.json` is not a filename in the 0.163.0 binary
+or in the current Codex default branch. `cloud-config-bundle-cache.json`
+is. `CloudConfigBundleCache::for_source` can also write
+`managed-config-<namespace>.json`. List the directory; do not look for
+only one name.
+
+Do this after `codex login` and before the bounded game. llm-nomic's
+`--dry-run` does not start `codex`, so it cannot create the cache. One
+real `codex exec` is required. That call uses the ChatGPT plan. It is
+not the game.
+
+```sh
+mkdir -p "$HOME/codex-cache-check"
+cd "$HOME/codex-cache-check"
+CODEX_HOME="$HOME/.config/llm-nomic/codex-home" \
+  codex exec --ephemeral --skip-git-repo-check --sandbox read-only \
+  "Reply with the single word ok."
+find "$HOME/.config/llm-nomic/codex-home" -maxdepth 1 -printf '%f\n'
+```
+
+Stop before the live game if that listing contains
+`cloud-requirements-cache.json`, `cloud-config-bundle-cache.json`, or
+`managed-config-`. The design has to change first. Do not delete the
+cache and continue. Do not copy auth files into a temporary
+`CODEX_HOME`. The likely change is filesystem isolation so a tool
+subprocess cannot read `CODEX_HOME`. That isolation is not in this
+repository. It is Aron's decision.
+
+If the listing has neither cache, continue to the dry run and the
+bounded game. A cache that appears later still refuses the next start,
+and the error names the file and points back at this section.
+
+### 3. Dry run, then the bounded game
 
 ```sh
 python -m src.nomic_engine.live_run openai-codex-cli \

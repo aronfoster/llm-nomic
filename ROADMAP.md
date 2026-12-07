@@ -73,15 +73,21 @@ real interpreter's directory.
 **Offline validation is done.** A fake executable records argv, cwd,
 env, and stdin. Tests do not start the real `codex` binary and do not
 make a network call. They cover a fresh process per call, the isolation
-flags (shell, unified exec, and Code Mode features set false), no
-parent API keys, missing usage as unavailable, retry versus terminal
-auth, a tool item plus a 5xx stopping the game, a tool item that stays
-terminal when a byte cap cuts a later line inside a multi-byte
-character, an npm-style `#!/usr/bin/env node` wrapper whose `node` is
-found on the allowlisted child PATH, a relative Codex executable (or
-one found through a relative PATH entry) made absolute before the game
-directory is created, and a refusal before any process starts when a
-managed or requirements policy file is present or cannot be statted.
+flags (shell, unified exec, and Code Mode features set false), feature
+overrides limited to names from `codex features list` with a CLI
+0.163.0 floor that does not send `code_mode_mcp_result_dedup`, a
+config-warning `error` item that does not hide a later command item, a
+byte cap whose retained prefix cannot prove isolation stopping the game
+instead of retrying, no parent API keys, missing usage as unavailable,
+retry versus terminal auth, a tool item plus a 5xx stopping the game, a
+tool item that stays terminal when a byte cap cuts a later line inside
+a multi-byte character, an npm-style `#!/usr/bin/env node` wrapper whose
+`node` is found on the allowlisted child PATH, a relative Codex
+executable (or one found through a relative PATH entry) made absolute
+before the game directory is created, and a refusal before any process
+starts when a managed or requirements policy file is present or cannot
+be statted. The cache refusal names the file and points at
+docs/LIVE_RUN.md.
 Preserve existing API-key modes without silent
 paid fallback. Exact-head CI and independent review still gate the merge.
 
@@ -101,7 +107,15 @@ Grok Bot VM, not a personal desktop and not a CI job. Before the first
 live game, decide whether that VM isolates `CODEX_HOME` so a tool
 subprocess cannot read it. The adapter will also refuse to start when
 a cloud requirements cache or other pinning policy file is already in
-the dedicated home. The commands are in docs/LIVE_RUN.md:
+the dedicated home. Codex 0.163.0 writes
+`cloud-config-bundle-cache.json` on a Business, Enterprise, or
+Education cloud-config fetch, and `--ephemeral` does not select the
+without-cache loader. If that file (or `cloud-requirements-cache.json`,
+or `managed-config-*`) appears after login and one real `codex exec`,
+stop. Do not delete it and do not copy auth into a temporary
+`CODEX_HOME`. Filesystem isolation of `CODEX_HOME` from tool
+subprocesses is the follow-up decision, and it is not implemented
+here. The commands are in docs/LIVE_RUN.md:
 
 1. Sign in on that VM. llm-nomic does not run this command and does not
    read the auth file:
@@ -114,7 +128,14 @@ the dedicated home. The commands are in docs/LIVE_RUN.md:
    Choose the ChatGPT account. Do not pass an API key. Do not point
    `CODEX_HOME` at `~/.codex`.
 
-2. Dry run. It prints the plan, does not start `codex`, and creates no
+2. One real `codex exec` (a plan call, not llm-nomic `--dry-run`), then
+   list that `CODEX_HOME`. If `cloud-requirements-cache.json`,
+   `cloud-config-bundle-cache.json`, or `managed-config-*` is present,
+   stop. The live game waits on the filesystem-isolation decision
+   above. The command is in docs/LIVE_RUN.md, "Cloud cache check before
+   the live game".
+
+3. Dry run. It prints the plan, does not start `codex`, and creates no
    game directory:
 
    ```sh
@@ -122,7 +143,8 @@ the dedicated home. The commands are in docs/LIVE_RUN.md:
      --codex-home "$HOME/.config/llm-nomic/codex-home" --dry-run
    ```
 
-3. Capped bounded game on that same VM:
+4. Capped bounded game on that same VM, only if step 2 did not find a
+   cloud cache:
 
    ```sh
    python -m src.nomic_engine.live_run openai-codex-cli \
@@ -368,7 +390,10 @@ for disputed rulings; avoid duplicate tickets.
 P0a is the first delivery priority. Offline Codex CLI validation is
 done in [#154](https://github.com/aronfoster/llm-nomic/pull/154) and
 the adapter stays disabled by default. Live acceptance is still Aron's
-`codex login`, dry run, and capped game on the Grok Bot VM. The Sign
+`codex login`, one real `codex exec` that lists `CODEX_HOME` for a
+cloud cache, dry run, and capped game on the Grok Bot VM. If that
+cache is present, the game waits on filesystem isolation of
+`CODEX_HOME`. The Sign
 in with ChatGPT route stays in the tree and stays blocked by
 `3p_delegated_access_policy_denied`. P1a, P3 planning/fixtures and the
 rest of the P0b contract are independent offline packets. Grok CLI

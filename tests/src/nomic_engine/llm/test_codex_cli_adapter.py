@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
+import sys
 import time
 from pathlib import Path, PureWindowsPath
 
@@ -17,12 +19,15 @@ import pytest
 
 from src.nomic_engine.data_models import ChatMessage, ModelDefinition
 from src.nomic_engine.llm import api_clients, codex_cli_adapter
+from src.nomic_engine.llm.api_clients import classify_provider_error
 from src.nomic_engine.llm.chatgpt_plan_client import build_request_body
 from src.nomic_engine.llm.codex_cli_adapter import (
     CODEX_HOME_POLICY_NAMES,
     EXECUTION_DISABLE_OVERRIDES,
     EXECUTION_FEATURE_KEYS,
     ISOLATION_OVERRIDES,
+    PINNED_EXECUTION_FEATURE_KEYS,
+    PINNED_FEATURE_KEYS,
     CodexCliAuthError,
     CodexCliDisabled,
     CodexCliIsolationError,
@@ -35,6 +40,7 @@ from src.nomic_engine.llm.codex_cli_adapter import (
     _Captured,
     _interpret,
     _parse_success,
+    _retained_prefix_proves_no_forbidden_item,
     build_codex_exec_argv,
     confirm_execution_disabled,
     pure_system_execution_policy_paths,
@@ -325,8 +331,10 @@ def test_output_cap_discards_a_partial_stream(
         monkeypatch=monkeypatch,
         stdout_byte_cap=32,
     )
-    with pytest.raises(CodexCliProtocolError):
+    with pytest.raises(CodexCliIsolationError) as caught:
         adapter.run("user\nhello")
+    assert caught.value.terminal is True
+    assert classify_provider_error(caught.value) == "terminal"
 
 
 def test_refuses_real_home_repo_and_missing_directory(
@@ -505,7 +513,7 @@ def test_rate_limit_retries_and_auth_does_not(
         path.unlink()
 
     leaked, leaked_guard = build("tools_server")
-    with pytest.raises(ProviderStopped, match="tool or command"):
+    with pytest.raises(ProviderStopped, match="command_execution"):
         llm_retry_loop(
             history=list(history),
             api_client=leaked,
@@ -813,6 +821,113 @@ def test_tool_item_with_truncation_is_terminal() -> None:
     assert "command_execution" in str(caught.value)
 
 
+def test_truncated_clean_prefix_is_terminal_when_the_tail_is_unseen() -> None:
+    stdout = _success_stdout("ok")
+    assert stdout.endswith(b"\n")
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(
+            _captured(
+                exit_code=0,
+                stdout=stdout,
+                truncated=True,
+            )
+        )
+    assert caught.value.terminal is True
+    assert not isinstance(caught.value, CodexCliProtocolError)
+    assert "byte cap" in str(caught.value)
+    assert "not retried" in str(caught.value)
+    assert classify_provider_error(caught.value) == "terminal"
+
+
+def test_truncated_partial_line_without_a_tool_item_is_terminal() -> None:
+    stdout = b'{"type":"turn.started"}\n{"type":"item.completed","item":'
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(_captured(exit_code=None, stdout=stdout, truncated=True))
+    assert caught.value.terminal is True
+    assert classify_provider_error(caught.value) == "terminal"
+
+
+def test_complete_prefix_proves_isolation_only_when_the_tail_was_kept() -> (
+    None
+):
+    stdout = _success_stdout("ok")
+    assert _retained_prefix_proves_no_forbidden_item(stdout, tail_unseen=False)
+    assert not _retained_prefix_proves_no_forbidden_item(
+        stdout, tail_unseen=True
+    )
+    assert not _retained_prefix_proves_no_forbidden_item(
+        stdout.rstrip(b"\n"), tail_unseen=False
+    )
+    assert not _retained_prefix_proves_no_forbidden_item(
+        _tool_line() + stdout, tail_unseen=False
+    )
+
+
+def _config_warning_line() -> bytes:
+    event = {
+        "type": "item.completed",
+        "item": {
+            "id": "item_0",
+            "type": "error",
+            "message": (
+                "Codex is ignoring 1 unrecognized configuration "
+                "setting. Check for typos or deprecated settings.\n"
+                "  session-flags: `features.code_mode_mcp_result_dedup` "
+                "is ignored."
+            ),
+        },
+    }
+    return json.dumps(event).encode() + b"\n"
+
+
+def test_config_warning_item_does_not_reject_a_completed_turn() -> None:
+    stdout = _config_warning_line() + _success_stdout("ok")
+    response = _interpret(_captured(exit_code=0, stdout=stdout))
+    assert response.text == "ok"
+
+
+def test_config_warning_does_not_hide_a_command_item() -> None:
+    stdout = _config_warning_line() + _tool_line() + _success_stdout("ok")
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(_captured(exit_code=0, stdout=stdout))
+    assert caught.value.terminal is True
+    assert "command_execution" in str(caught.value)
+
+
+def test_non_warning_error_item_is_still_isolation() -> None:
+    event = {
+        "type": "item.completed",
+        "item": {
+            "id": "item_2",
+            "type": "error",
+            "message": "Falling back from WebSockets to HTTPS transport.",
+        },
+    }
+    stdout = json.dumps(event).encode() + b"\n" + _success_stdout("ok")
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(_captured(exit_code=0, stdout=stdout))
+    assert caught.value.terminal is True
+    assert "error" in str(caught.value)
+
+
+def test_warning_text_with_a_command_field_is_not_benign() -> None:
+    event = {
+        "type": "item.completed",
+        "item": {
+            "id": "item_0",
+            "type": "error",
+            "command": "ls",
+            "message": (
+                "Codex is ignoring 1 unrecognized configuration setting."
+            ),
+        },
+    }
+    stdout = json.dumps(event).encode() + b"\n" + _success_stdout("ok")
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(_captured(exit_code=0, stdout=stdout))
+    assert caught.value.terminal is True
+
+
 def _agent_message_cut_at_byte_71() -> bytes:
     """JSONL prefix whose byte 71 falls inside a multi-byte character.
 
@@ -854,9 +969,12 @@ def test_code_mode_and_shell_features_are_disabled_on_argv() -> None:
     argv = build_codex_exec_argv((str(FAKE),), "gpt-5.2")
     for override in EXECUTION_DISABLE_OVERRIDES:
         assert override in argv
-    for key in EXECUTION_FEATURE_KEYS:
+    for key in PINNED_EXECUTION_FEATURE_KEYS:
         assert f"features.{key}=false" in argv
         assert f"features.{key}=true" not in argv
+    for key in EXECUTION_FEATURE_KEYS:
+        if key not in PINNED_EXECUTION_FEATURE_KEYS:
+            assert f"features.{key}=false" not in argv
     for key in (
         "shell_tool",
         "unified_exec",
@@ -867,6 +985,7 @@ def test_code_mode_and_shell_features_are_disabled_on_argv() -> None:
     ):
         assert f"features.{key}=false" in argv
     assert "experimental_use_unified_exec_tool=false" in argv
+    assert "features.code_mode_mcp_result_dedup=false" not in argv
 
 
 def test_dropped_execution_override_refuses_before_spawn(
@@ -896,6 +1015,93 @@ def test_execution_feature_set_true_refuses_argv(
     monkeypatch.setattr(codex_cli_adapter, "ISOLATION_OVERRIDES", patched)
     with pytest.raises(CodexCliDisabled, match="code_mode_host"):
         build_codex_exec_argv((str(FAKE),), "gpt-5.2")
+
+
+def test_fake_feature_list_matches_pinned_keys() -> None:
+    completed = subprocess.run(
+        [sys.executable, str(FAKE), "features", "list"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0
+    names = [line.split()[0] for line in completed.stdout.splitlines()]
+    assert tuple(names) == PINNED_FEATURE_KEYS
+
+
+def test_listed_feature_is_disabled_even_when_0_163_lacks_it() -> None:
+    recognized = frozenset(
+        [*PINNED_FEATURE_KEYS, "code_mode_mcp_result_dedup"]
+    )
+    argv = build_codex_exec_argv(
+        (str(FAKE),), "gpt-5.2", recognized_features=recognized
+    )
+    assert "features.code_mode_mcp_result_dedup=false" in argv
+    assert "features.shell_tool=false" in argv
+
+
+def test_feature_list_missing_shell_tool_refuses() -> None:
+    recognized = frozenset(
+        key for key in PINNED_FEATURE_KEYS if key != "shell_tool"
+    )
+    with pytest.raises(CodexCliDisabled, match="shell_tool") as caught:
+        build_codex_exec_argv(
+            (str(FAKE),),
+            "gpt-5.2",
+            recognized_features=recognized,
+        )
+    assert caught.value.invoked is False
+
+
+def test_features_list_probe_omits_unlisted_keys(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "LLM_NOMIC_FAKE_CODEX_FEATURES",
+        ",".join([*PINNED_FEATURE_KEYS, "code_mode_mcp_result_dedup"]),
+    )
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    assert adapter.run("user\nhello").text == "ok"
+    saved = _records(record_dir)
+    assert len(saved) == 1
+    argv = saved[0]["argv"]
+    assert isinstance(argv, list)
+    assert "features" not in argv
+    assert "features.code_mode_mcp_result_dedup=false" in argv
+    assert "features.shell_tool=false" in argv
+
+
+def test_features_list_failure_uses_the_pinned_floor(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_NOMIC_FAKE_CODEX_FEATURES_LIST", "fail")
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    assert adapter.run("user\nhello").text == "ok"
+    saved = _records(record_dir)
+    assert len(saved) == 1
+    argv = saved[0]["argv"]
+    assert isinstance(argv, list)
+    assert "features.code_mode_mcp_result_dedup=false" not in argv
+    for override in ISOLATION_OVERRIDES:
+        assert override in argv
+
+
+def test_probed_feature_list_that_drops_shell_tool_does_not_spawn(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    names = [key for key in PINNED_FEATURE_KEYS if key != "shell_tool"]
+    monkeypatch.setenv("LLM_NOMIC_FAKE_CODEX_FEATURES", ",".join(names))
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    with pytest.raises(CodexCliDisabled, match="shell_tool") as caught:
+        adapter.run("user\nhello")
+    assert caught.value.invoked is False
+    assert _records(record_dir) == []
 
 
 def test_code_mode_table_enabled_true_refuses() -> None:
@@ -929,6 +1135,15 @@ def test_pinning_policy_file_refuses_before_spawn(
     message = str(caught.value)
     assert caught.value.invoked is False
     assert str(target) in message
+    assert name in message
+    assert "docs/LIVE_RUN.md" in message
+    assert "Cloud cache check before the live game" in message
+    if name in {
+        "cloud-requirements-cache.json",
+        "cloud-config-bundle-cache.json",
+    }:
+        assert "Deleting this cache is not a recovery" in message
+        assert "filesystem isolation" in message
     assert "canary-policy-body" not in message
     assert "shell_tool = true" not in message
     assert _records(record_dir) == []
