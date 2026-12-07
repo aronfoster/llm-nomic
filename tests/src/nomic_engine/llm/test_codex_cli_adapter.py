@@ -1073,21 +1073,117 @@ def test_features_list_probe_omits_unlisted_keys(
     assert "features.shell_tool=false" in argv
 
 
-def test_features_list_failure_uses_the_pinned_floor(
+def test_features_list_failure_refuses_and_is_not_retried(
     codex_home: Path,
     record_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("LLM_NOMIC_FAKE_CODEX_FEATURES_LIST", "fail")
     adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    with pytest.raises(CodexCliIsolationError) as caught:
+        adapter.run("user\nhello")
+    assert caught.value.terminal is True
+    assert caught.value.invoked is False
+    assert classify_provider_error(caught.value) == "terminal"
+    assert _records(record_dir) == []
+    assert (record_dir / "features-list-attempts").read_text(
+        encoding="utf-8"
+    ) == "2"
+
+
+@pytest.mark.parametrize("mode", ["garbage", "fail"])
+def test_unreadable_feature_list_does_not_spawn_exec(
+    mode: str,
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_NOMIC_FAKE_CODEX_FEATURES_LIST", mode)
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    with pytest.raises(CodexCliIsolationError) as caught:
+        adapter.run("user\nhello")
+    assert caught.value.terminal is True
+    assert _records(record_dir) == []
+
+
+def test_feature_list_retries_once_then_uses_the_list(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_NOMIC_FAKE_CODEX_FEATURES_LIST", "fail_once")
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
     assert adapter.run("user\nhello").text == "ok"
-    saved = _records(record_dir)
-    assert len(saved) == 1
-    argv = saved[0]["argv"]
+    assert len(_records(record_dir)) == 1
+    assert (record_dir / "features-list-attempts").read_text(
+        encoding="utf-8"
+    ) == "2"
+
+
+def test_feature_probe_is_cached_until_the_executable_changes(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    assert adapter.run("user\none").text == "ok"
+    assert adapter.run("user\ntwo").text == "ok"
+    assert (record_dir / "features-list-attempts").read_text(
+        encoding="utf-8"
+    ) == "1"
+    os.utime(FAKE, None)
+    assert adapter.run("user\nthree").text == "ok"
+    assert (record_dir / "features-list-attempts").read_text(
+        encoding="utf-8"
+    ) == "2"
+
+
+def test_feature_probe_timeout_stays_inside_the_call_deadline(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_NOMIC_FAKE_CODEX_FEATURES_LIST", "sleep")
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch, timeout=0.6)
+    started = time.monotonic()
+    with pytest.raises(CodexCliIsolationError) as caught:
+        adapter.run("user\nhello")
+    elapsed = time.monotonic() - started
+    assert elapsed < 3
+    assert caught.value.terminal is True
+    assert caught.value.invoked is False
+    parent = int((record_dir / "sleep-parent.pid").read_text(encoding="utf-8"))
+    child = int((record_dir / "sleep-child.pid").read_text(encoding="utf-8"))
+    _assert_gone(parent)
+    _assert_gone(child)
+    assert _records(record_dir) == []
+
+
+def test_listed_tool_features_are_disabled(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extra = (
+        "sleep_tool",
+        "plugins",
+        "browser_use",
+        "computer_use",
+        "image_generation",
+        "custom_tool",
+    )
+    monkeypatch.setenv(
+        "LLM_NOMIC_FAKE_CODEX_FEATURES",
+        ",".join([*PINNED_FEATURE_KEYS, *extra, "fast_mode"]),
+    )
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    assert adapter.run("user\nhello").text == "ok"
+    argv = _records(record_dir)[0]["argv"]
     assert isinstance(argv, list)
-    assert "features.code_mode_mcp_result_dedup=false" not in argv
-    for override in ISOLATION_OVERRIDES:
-        assert override in argv
+    for key in extra:
+        assert f"features.{key}=false" in argv
+    assert "features.fast_mode=false" not in argv
+    assert "features.shell_tool=false" in argv
 
 
 def test_probed_feature_list_that_drops_shell_tool_does_not_spawn(

@@ -123,10 +123,20 @@ def _features_list_requested() -> bool:
 
 def _print_feature_list() -> int:
     """Answer ``features list`` without recording or reading a prompt."""
+    record_dir = os.environ.get("LLM_NOMIC_FAKE_CODEX_RECORD")
+    attempt = _features_attempt(record_dir)
     mode = os.environ.get("LLM_NOMIC_FAKE_CODEX_FEATURES_LIST", "ok")
     if mode == "fail":
         print("features list failed", file=sys.stderr)
         return 2
+    if mode == "fail_once" and attempt == 1:
+        print("features list failed once", file=sys.stderr)
+        return 2
+    if mode == "garbage":
+        print("this is not a feature table", flush=True)
+        return 0
+    if mode == "sleep":
+        return _sleep(record_dir)
     raw = os.environ.get("LLM_NOMIC_FAKE_CODEX_FEATURES")
     if raw is None:
         names = _DEFAULT_FEATURE_NAMES
@@ -135,6 +145,21 @@ def _print_feature_list() -> int:
     for name in names:
         print(f"{name} stable true", flush=True)
     return 0
+
+
+def _features_attempt(record_dir: str | None) -> int:
+    if not record_dir:
+        return 1
+    os.makedirs(record_dir, exist_ok=True)
+    path = os.path.join(record_dir, "features-list-attempts")
+    count = 0
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            count = int(handle.read() or "0")
+    count += 1
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(str(count))
+    return count
 
 
 def _write_record(record_dir: str | None, stdin: str) -> None:

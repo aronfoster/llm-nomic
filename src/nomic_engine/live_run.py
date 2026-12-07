@@ -22,6 +22,7 @@ import argparse
 import logging
 import math
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -427,17 +428,22 @@ def _codex_limits(args: argparse.Namespace) -> str | None:
 
 
 def codex_login_commands(home: Path) -> str:
-    """Manual commands. llm-nomic does not run ``codex login`` itself."""
+    """Manual commands. llm-nomic does not run ``codex login`` itself.
+
+    Paths are shell-quoted. A home containing a space or ``;`` is one
+    argument, not a second command.
+    """
+    quoted = shlex.quote(str(home))
     dry = "python -m src.nomic_engine.live_run openai-codex-cli"
     return "\n".join(
         [
             "Codex login is manual. Run it on the VM, not on a desktop:",
-            f"  mkdir -p {home}",
-            f"  CODEX_HOME={home} codex login",
+            f"  mkdir -p {quoted}",
+            f"  CODEX_HOME={quoted} codex login",
             "Choose the ChatGPT account. Do not pass an API key.",
             "Then, from the repository root:",
-            f"  {dry} --codex-home {home} --dry-run",
-            f"  {dry} --codex-home {home}",
+            f"  {dry} --codex-home {quoted} --dry-run",
+            f"  {dry} --codex-home {quoted}",
         ]
     )
 
@@ -463,9 +469,10 @@ def describe_codex(plan: CodexLivePlan) -> str:
         "  isolation      : --ignore-user-config --ignore-rules "
         "--skip-git-repo-check; empty temp cwd; throwaway HOME",
         f"  config         : {overrides}",
-        "  features       : exec asks `codex features list` and omits any "
-        "features.* key that list does not name. The line above is the "
-        "CLI 0.163.0 floor, used when that list cannot be read.",
+        "  features       : exec asks `codex features list` once per "
+        "executable and sets every listed tool feature false. A list "
+        "that cannot be read refuses the run. The line above is the "
+        "CLI 0.163.0 floor printed by dry-run, which does not probe.",
         f"  CODEX_HOME     : {plan.codex_home} ({home_state})",
         f"  executable     : {plan.executable}",
         f"  turns          : {plan.turns}",

@@ -74,8 +74,9 @@ real interpreter's directory.
 env, and stdin. Tests do not start the real `codex` binary and do not
 make a network call. They cover a fresh process per call, the isolation
 flags (shell, unified exec, and Code Mode features set false), feature
-overrides limited to names from `codex features list` with a CLI
-0.163.0 floor that does not send `code_mode_mcp_result_dedup`, a
+overrides limited to names from `codex features list` (a list that
+cannot be read refuses the run; the CLI 0.163.0 floor does not send
+`code_mode_mcp_result_dedup`), a
 config-warning `error` item that does not hide a later command item, a
 byte cap whose retained prefix cannot prove isolation stopping the game
 instead of retrying, no parent API keys, missing usage as unavailable,

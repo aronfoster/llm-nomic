@@ -241,7 +241,46 @@ ISOLATION_OVERRIDES: tuple[str, ...] = (
 )
 
 _FEATURE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.]*$")
+# First probe attempt, then one longer retry. A per-call deadline caps
+# both, and a retry that cannot be longer than the first attempt is skipped.
 _FEATURES_LIST_TIMEOUT_SECONDS = 5.0
+_FEATURES_LIST_RETRY_TIMEOUT_SECONDS = 20.0
+# Tool gates that Codex CLI 0.163.0 lists and that are not already in
+# the execution or integration tuples. ``codex features list`` shows
+# these default true: sleep_tool (SleepTool), plugins (Plugins),
+# browser_use (BrowserUse), computer_use (ComputerUse), and
+# image_generation (ImageGeneration), plus the other default-on tool
+# surfaces in that list. A probe name that matches ``_is_tool_feature``
+# is set false even when it is not in this set.
+_EXTRA_TOOL_FEATURE_KEYS: frozenset[str] = frozenset(
+    {
+        "browser_annotation_api",
+        "browser_use",
+        "browser_use_external",
+        "browser_use_full_cdp_access",
+        "computer_use",
+        "image_generation",
+        "in_app_browser",
+        "in_app_local_automation",
+        "plugin_sharing",
+        "plugins",
+        "search_tool",
+        "skill_search",
+        "sleep_tool",
+        "standalone_web_search",
+        "tool_suggest",
+    }
+)
+_TOOL_NAME_PREFIXES: tuple[str, ...] = (
+    "browser_use",
+    "code_mode",
+    "computer_use",
+    "image_generation",
+    "js_repl",
+    "plugin",
+    "shell_",
+    "unified_exec",
+)
 _CLOUD_CACHE_FILENAMES = frozenset(
     {
         "cloud-requirements-cache.json",
@@ -398,10 +437,15 @@ class CodexCliProtocolError(CodexCliError):
 
 
 class CodexCliIsolationError(CodexCliError):
-    """The CLI emitted a tool, command, MCP, or web-search event."""
+    """Command execution could not be ruled out, or a tool event was seen.
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message, terminal=True)
+    ``invoked`` is false when ``codex exec`` was not started, including
+    a feature probe that could not be read. The error is still terminal,
+    so the engine does not retry it.
+    """
+
+    def __init__(self, message: str, *, invoked: bool = True) -> None:
+        super().__init__(message, terminal=True, invoked=invoked)
 
 
 @dataclass(frozen=True)
@@ -450,10 +494,11 @@ def execution_disable_overrides(
 ) -> tuple[str, ...]:
     """``-c`` values that turn command execution off for one CLI.
 
-    ``recognized is None`` means ``features list`` could not be read.
-    The 0.163.0 pinned keys are used. A parsed list that omits a core
-    execution feature refuses, because sending ``=false`` for a key the
-    CLI does not know does not turn that path off.
+    ``recognized is None`` is the dry-run floor (CLI 0.163.0). A live
+    call never passes None: a probe that cannot be read refuses. A
+    parsed list that omits a core execution feature refuses, because
+    sending ``=false`` for a key the CLI does not know does not turn
+    that path off.
     """
     if recognized is None:
         return EXECUTION_DISABLE_OVERRIDES
@@ -499,8 +544,39 @@ def isolation_overrides(
         + feature_only
         + legacy
         + integration
+        + _extra_tool_overrides(recognized)
         + _NON_FEATURE_OVERRIDE_TAIL
     )
+
+
+def _is_tool_feature(name: str) -> bool:
+    """True for a feature that can expose a tool or host action.
+
+    The explicit set is the 0.163.0 tool gates. The prefixes cover a
+    later CLI that lists ``sleep_tool_v2`` or another ``code_mode*``
+    key: the probe named it, so ``features.<name>=false`` is a key
+    that CLI accepts.
+    """
+    if (
+        name in _EXTRA_TOOL_FEATURE_KEYS
+        or name in EXECUTION_FEATURE_KEYS
+        or name in INTEGRATION_FEATURE_KEYS
+    ):
+        return True
+    if name.endswith("_tool") or name.endswith("_tools") or "_tool_" in name:
+        return True
+    return name.startswith(_TOOL_NAME_PREFIXES)
+
+
+def _extra_tool_overrides(recognized: frozenset[str]) -> tuple[str, ...]:
+    """``features.<name>=false`` for tool gates not already emitted."""
+    already = set(EXECUTION_FEATURE_KEYS) | set(INTEGRATION_FEATURE_KEYS)
+    names = [
+        name
+        for name in sorted(recognized)
+        if name not in already and _is_tool_feature(name)
+    ]
+    return tuple(f"features.{name}=false" for name in names)
 
 
 def confirm_execution_disabled(
@@ -717,16 +793,21 @@ def build_child_env(
 
 def recognized_feature_names(
     executable: Sequence[str],
-) -> frozenset[str] | None:
-    """Feature names from ``codex features list``, or None if unreadable.
+    *,
+    deadline: float | None,
+) -> frozenset[str]:
+    """Feature names from ``codex features list``.
 
     This starts the CLI. It does not log in and it does not send a
     prompt. The login ``CODEX_HOME`` is not the child's home, so the
     probe does not write the cloud cache into the credential directory.
-    A failure falls back to the 0.163.0 pinned keys.
+    A timeout, ``OSError``, nonzero exit, or unparsable table is
+    retried once with a longer timeout when the deadline allows it,
+    then refused. There is no pinned-list fallback.
     """
     command = _command_tuple(executable)
     exe = Path(command[0])
+    argv = [*command, "features", "list"]
     try:
         with tempfile.TemporaryDirectory(
             prefix="llm-nomic-codex-features-"
@@ -738,19 +819,125 @@ def recognized_feature_names(
             codex_home.mkdir()
             (home / "tmp").mkdir()
             env = build_child_env(home, codex_home, exe)
-            completed = subprocess.run(
-                [*command, "features", "list"],
-                check=False,
-                capture_output=True,
-                timeout=_FEATURES_LIST_TIMEOUT_SECONDS,
-                env=env,
-            )
-    except (OSError, subprocess.TimeoutExpired):
+            return _probe_feature_names(argv, env, deadline)
+    except CodexCliIsolationError:
+        raise
+    except OSError as exc:
+        raise _probe_failure() from exc
+
+
+def _probe_failure() -> CodexCliIsolationError:
+    return CodexCliIsolationError(
+        "refusing to start codex exec: `codex features list` could not "
+        "be read after one retry. The CLI was not started, and the "
+        "call is not retried.",
+        invoked=False,
+    )
+
+
+def _bounded_timeout(preferred: float, deadline: float | None) -> float | None:
+    """Seconds to wait, capped by ``deadline``. None when none remain."""
+    if deadline is None:
+        return preferred
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         return None
+    return min(preferred, remaining)
+
+
+def _probe_feature_names(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    deadline: float | None,
+) -> frozenset[str]:
+    first = _bounded_timeout(_FEATURES_LIST_TIMEOUT_SECONDS, deadline)
+    if first is None:
+        raise _probe_failure()
+    names, timed_out = _one_feature_probe(argv, env, first)
+    if names is not None:
+        return names
+    retry = _bounded_timeout(_FEATURES_LIST_RETRY_TIMEOUT_SECONDS, deadline)
+    # A timeout already spent its wait. Retry only when the deadline
+    # still allows a longer wait. A fast failure (nonzero, unparsable,
+    # or OSError) is retried once while any time remains.
+    if retry is None:
+        raise _probe_failure()
+    if timed_out and retry <= first:
+        raise _probe_failure()
+    if not timed_out and retry < 0.05:
+        raise _probe_failure()
+    names, _timed_out = _one_feature_probe(argv, env, retry)
+    if names is None:
+        raise _probe_failure()
+    return names
+
+
+def _one_feature_probe(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout: float,
+) -> tuple[frozenset[str] | None, bool]:
+    """Names, and whether the attempt used the whole timeout."""
+    if timeout <= 0:
+        return None, False
+    try:
+        completed = _run_process_group(argv, env, timeout)
+    except subprocess.TimeoutExpired:
+        return None, True
+    except OSError:
+        return None, False
     if completed.returncode != 0:
-        return None
+        return None, False
     text = completed.stdout.decode("utf-8", errors="replace")
-    return _parse_feature_names(text)
+    return _parse_feature_names(text), False
+
+
+def _run_process_group(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``argv`` in its own process group and kill that group on timeout.
+
+    ``subprocess.run(timeout=...)`` kills only the direct child. A
+    ``node`` wrapper's grandchild would keep running.
+    """
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(env),
+            start_new_session=True,
+        )
+    except OSError:
+        raise
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_then_kill(proc, grace=0.2)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        raise
+    code = proc.returncode if proc.returncode is not None else 1
+    return subprocess.CompletedProcess(list(argv), code, stdout, stderr)
+
+
+def _executable_stamp(executable: Sequence[str]) -> tuple[str, int, int]:
+    """Path, mtime, and size. A replaced binary gets a new probe."""
+    path = executable[0]
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise CodexCliIsolationError(
+            "refusing to start codex exec: the executable could not be "
+            "statted, so its feature list cannot be trusted. The CLI "
+            "was not started, and the call is not retried.",
+            invoked=False,
+        ) from exc
+    return (path, st.st_mtime_ns, st.st_size)
 
 
 def _parse_feature_names(text: str) -> frozenset[str] | None:
@@ -876,6 +1063,26 @@ class CodexCliProcessAdapter:
         _reject_model(settings.model)
         _command_tuple(settings.executable)
         _validate_limits(settings)
+        # (path, mtime_ns, size) of the executable the cache was probed for.
+        self._feature_stamp: tuple[str, int, int] | None = None
+        self._feature_names: frozenset[str] | None = None
+
+    def _features_for_call(self, deadline: float | None) -> frozenset[str]:
+        """Probe once per executable stamp. Later calls reuse the names.
+
+        The stamp is path, mtime, and size, so a replaced binary is
+        probed again and an unchanged one is not. The probe shares
+        ``deadline`` with the exec that follows it.
+        """
+        stamp = _executable_stamp(self._settings.executable)
+        if self._feature_stamp == stamp and self._feature_names is not None:
+            return self._feature_names
+        names = recognized_feature_names(
+            self._settings.executable, deadline=deadline
+        )
+        self._feature_stamp = stamp
+        self._feature_names = names
+        return names
 
     def run(self, prompt: str) -> CodexCliResponse:
         """Run one stateless CLI process and return its final message."""
@@ -888,7 +1095,17 @@ class CodexCliProcessAdapter:
                 f"the limit is {_MAX_PROMPT_BYTES}"
             )
         reject_pinning_execution_policy(self._codex_home)
-        recognized = recognized_feature_names(self._settings.executable)
+        limit = self._settings.wall_timeout_seconds
+        deadline = None if limit is None else time.monotonic() + limit
+        recognized = self._features_for_call(deadline)
+        exec_timeout = limit
+        if deadline is not None:
+            exec_timeout = deadline - time.monotonic()
+            if exec_timeout <= 0:
+                raise CodexCliTimeoutError(
+                    "codex exec was not started because the per-call "
+                    "deadline elapsed during the feature probe"
+                )
         argv = build_codex_exec_argv(
             self._settings.executable,
             self._settings.model,
@@ -917,7 +1134,7 @@ class CodexCliProcessAdapter:
                 prompt=payload,
                 cwd=work_dir,
                 env=env,
-                wall_timeout_seconds=self._settings.wall_timeout_seconds,
+                wall_timeout_seconds=exec_timeout,
                 stdout_byte_cap=self._settings.stdout_byte_cap,
                 stderr_byte_cap=self._settings.stderr_byte_cap,
                 terminate_grace_seconds=self._settings.terminate_grace_seconds,

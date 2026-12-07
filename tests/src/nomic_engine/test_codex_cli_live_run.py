@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 
@@ -133,6 +134,21 @@ def test_login_prints_the_manual_command_and_does_not_spawn(
     assert "not a desktop" in out or "not on a desktop" in out
     assert "--dry-run" in out
     assert _saved(records) == []
+
+
+def test_login_commands_quote_a_path_with_space_and_semicolon(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "codex home;touch pwned"
+    text = live_run.codex_login_commands(home)
+    quoted = shlex.quote(str(home))
+    assert quoted.startswith("'")
+    assert ";" in str(home)
+    assert f"mkdir -p {quoted}" in text
+    assert f"CODEX_HOME={quoted} codex login" in text
+    assert f"--codex-home {quoted} --dry-run" in text
+    assert text.rstrip().endswith(f"--codex-home {quoted}")
+    assert f"CODEX_HOME={home}" not in text
 
 
 def test_home_inside_the_repo_is_refused(

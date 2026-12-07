@@ -21,7 +21,9 @@ tools, hooks, web search, MCP, and history disabled. Shell, unified
 exec, and Code Mode features (`code_mode`, `code_mode_only`,
 `code_mode_host`, and the other live code-mode keys) are set false on
 the command line, but only when `codex features list` names that key.
-CLI 0.163.0 does not list `code_mode_mcp_result_dedup`,
+A list that times out, exits nonzero, or cannot be parsed refuses the
+run. It is not replaced with a pinned floor. CLI 0.163.0 does not list
+`code_mode_mcp_result_dedup`,
 `code_mode_host_output_truncation`, `code_mode_all_tools_schema`, or
 `code_mode_schema_composition`. Those keys are not sent unless a later
 CLI lists them. See `src/nomic_engine/llm/codex_cli_adapter.py` for the
