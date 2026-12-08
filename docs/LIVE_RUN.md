@@ -69,10 +69,13 @@ these commands.
 
 `codex exec` on a ChatGPT Business, Enterprise, or Education login can
 write a cloud config cache into `CODEX_HOME` the first time it fetches
-workspace requirements. llm-nomic then refuses every later call, because
-`cloud-requirements-cache.json` and `cloud-config-bundle-cache.json` are
-on the refuse list. Deleting the file is not a recovery: the next exec
-can fetch and write it again. `--ephemeral` does not stop that write. In
+workspace requirements. llm-nomic then refuses every later call.
+`cloud-requirements-cache.json`, `cloud-config-bundle-cache.json`, and
+any top-level `managed-config-<namespace>.json` are on the refuse list.
+The namespaced name is found by listing the directory. If that directory
+cannot be listed, the start refuses. The files are not opened. Deleting
+the file is not a recovery: the next exec can fetch and write it again.
+`--ephemeral` does not stop that write. In
 Codex 0.163.0 (`codex-rs/cloud-config/src/service.rs` and `cache.rs`) the
 disk cache is on by default, and the without-cache constructor is a
 separate API. `--ephemeral` only skips persisting the session rollout.

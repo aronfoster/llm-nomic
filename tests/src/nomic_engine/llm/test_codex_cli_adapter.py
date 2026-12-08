@@ -313,8 +313,35 @@ def test_timeout_kills_the_process_group(
         timeout=1.0,
         terminate_grace_seconds=0.2,
     )
-    with pytest.raises(CodexCliTimeoutError):
+    with pytest.raises(CodexCliIsolationError) as caught:
         adapter.run("user\nhello")
+    assert caught.value.terminal is True
+    assert "not retried" in str(caught.value)
+    assert classify_provider_error(caught.value) == "terminal"
+    parent = int((record_dir / "sleep-parent.pid").read_text(encoding="utf-8"))
+    child = int((record_dir / "sleep-child.pid").read_text(encoding="utf-8"))
+    _assert_gone(parent)
+    _assert_gone(child)
+
+
+def test_timeout_after_a_finished_turn_stays_retryable(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _adapter(
+        codex_home,
+        mode="complete_then_sleep",
+        monkeypatch=monkeypatch,
+        timeout=1.0,
+        terminate_grace_seconds=0.2,
+    )
+    with pytest.raises(CodexCliTimeoutError) as caught:
+        adapter.run("user\nhello")
+    assert caught.value.terminal is False
+    assert caught.value.invoked is True
+    assert classify_provider_error(caught.value) == "timeout"
+    assert len(_records(record_dir)) == 1
     parent = int((record_dir / "sleep-parent.pid").read_text(encoding="utf-8"))
     child = int((record_dir / "sleep-child.pid").read_text(encoding="utf-8"))
     _assert_gone(parent)
@@ -617,6 +644,7 @@ def _captured(
     stderr: bytes = b"",
     timed_out: bool = False,
     truncated: bool = False,
+    stdout_complete: bool = False,
 ) -> _Captured:
     return _Captured(
         exit_code=exit_code,
@@ -624,6 +652,7 @@ def _captured(
         stderr=stderr,
         timed_out=timed_out,
         truncated=truncated,
+        stdout_complete=stdout_complete,
     )
 
 
@@ -793,6 +822,59 @@ def test_noise_before_a_tool_item_is_terminal(prefix: bytes) -> None:
         )
     assert caught.value.terminal is True
     assert "command_execution" in str(caught.value)
+
+
+def test_timeout_clean_prefix_is_terminal_when_pipes_are_not_drained() -> None:
+    stdout = _success_stdout("ok")
+    with pytest.raises(CodexCliIsolationError) as caught:
+        _interpret(
+            _captured(
+                exit_code=None,
+                stdout=stdout,
+                timed_out=True,
+            )
+        )
+    assert caught.value.terminal is True
+    assert not isinstance(caught.value, CodexCliTimeoutError)
+    assert "pipes were not drained" in str(caught.value)
+    assert "not retried" in str(caught.value)
+    assert classify_provider_error(caught.value) == "terminal"
+
+
+def test_timeout_after_complete_clean_output_stays_retryable() -> None:
+    stdout = _success_stdout("ok")
+    with pytest.raises(CodexCliTimeoutError) as caught:
+        _interpret(
+            _captured(
+                exit_code=None,
+                stdout=stdout,
+                timed_out=True,
+                stdout_complete=True,
+            )
+        )
+    assert caught.value.terminal is False
+    assert caught.value.invoked is True
+    assert classify_provider_error(caught.value) == "timeout"
+
+
+def test_agent_message_without_turn_completed_is_a_protocol_error() -> None:
+    events: list[dict[str, object]] = [
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "turn.started"},
+        {
+            "type": "item.completed",
+            "item": {"id": "msg-1", "type": "agent_message", "text": "ok"},
+        },
+    ]
+    stdout = b"".join(json.dumps(event).encode() + b"\n" for event in events)
+    with pytest.raises(CodexCliProtocolError) as caught:
+        _interpret(_captured(exit_code=0, stdout=stdout))
+    assert caught.value.terminal is False
+    assert "turn.completed" in str(caught.value)
+    assert "stop" not in str(caught.value)
+    with pytest.raises(CodexCliProtocolError) as parsed:
+        _parse_success(stdout)
+    assert "turn.completed" in str(parsed.value)
 
 
 def test_tool_item_with_timeout_is_terminal() -> None:
@@ -1159,6 +1241,52 @@ def test_feature_probe_timeout_stays_inside_the_call_deadline(
     assert _records(record_dir) == []
 
 
+def test_deadline_spent_in_the_feature_probe_does_not_count_as_exec(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def consume_deadline(
+        _executable: object, *, deadline: float | None
+    ) -> frozenset[str]:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            time.sleep(0.02)
+        return frozenset(PINNED_FEATURE_KEYS)
+
+    monkeypatch.setattr(
+        codex_cli_adapter, "recognized_feature_names", consume_deadline
+    )
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch, timeout=0.3)
+    with pytest.raises(CodexCliTimeoutError) as caught:
+        adapter.run("user\nhello")
+    assert caught.value.invoked is False
+    assert "feature probe" in str(caught.value)
+    assert caught.value.terminal is False
+    model = ModelDefinition(
+        id="codex-cli",
+        provider="openai_codex_cli",
+        api_model_id="gpt-5.2",
+        env_key_name=None,
+    )
+    client = CodexCliApiClient(
+        model,
+        CodexCliSettings(
+            executable=(str(FAKE),),
+            codex_home=codex_home,
+            model="gpt-5.2",
+            wall_timeout_seconds=0.3,
+        ),
+    )
+    result = client.get_completion([ChatMessage(role="user", content="hello")])
+    assert result.provider_call_sent is False
+    assert result.error_kind == "timeout"
+    assert result.text is None
+    assert _records(record_dir) == []
+
+
 def test_listed_tool_features_are_disabled(
     codex_home: Path,
     record_dir: Path,
@@ -1287,7 +1415,7 @@ def test_unreadable_policy_path_refuses_before_spawn(
     codex_home.chmod(0)
     try:
         with pytest.raises(
-            CodexCliDisabled, match="could not be checked"
+            CodexCliDisabled, match="could not be listed"
         ) as caught:
             adapter.run("user\nhello")
     finally:
@@ -1295,6 +1423,78 @@ def test_unreadable_policy_path_refuses_before_spawn(
     assert CANARY not in str(caught.value)
     assert caught.value.invoked is False
     assert _records(record_dir) == []
+
+
+def test_namespaced_managed_config_refuses_before_spawn(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = codex_home / "managed-config-acme.json"
+    target.write_text("canary-policy-body\n" + CANARY + "\n", encoding="utf-8")
+    target.chmod(0)
+    try:
+        adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+        with pytest.raises(CodexCliDisabled, match="can pin") as caught:
+            adapter.run("user\nhello")
+    finally:
+        target.chmod(0o600)
+    message = str(caught.value)
+    assert caught.value.invoked is False
+    assert target.name in message
+    assert "docs/LIVE_RUN.md" in message
+    assert "Deleting this cache is not a recovery" in message
+    assert "canary-policy-body" not in message
+    assert CANARY not in message
+    assert _records(record_dir) == []
+
+
+def test_namespaced_managed_config_symlink_is_not_opened(
+    codex_home: Path,
+    record_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = codex_home / "managed-config-acme.json"
+    link.symlink_to(codex_home / "auth.json")
+    adapter = _adapter(codex_home, monkeypatch=monkeypatch)
+    with pytest.raises(CodexCliDisabled, match="can pin") as caught:
+        adapter.run("user\nhello")
+    assert CANARY not in str(caught.value)
+    assert link.name in str(caught.value)
+    assert _records(record_dir) == []
+
+
+def test_near_miss_names_are_not_managed_config_caches(
+    codex_home: Path,
+) -> None:
+    (codex_home / "managed-config.json").write_text("nope\n", encoding="utf-8")
+    (codex_home / "managed-config-notes.txt").write_text(
+        "nope\n", encoding="utf-8"
+    )
+    # docs/LIVE_RUN.md lists CODEX_HOME with maxdepth 1. The cache
+    # CloudConfigBundleCache writes is a top-level name, so a nested
+    # file is not that cache.
+    nested = codex_home / "nested"
+    nested.mkdir()
+    (nested / "managed-config-hidden.json").write_text(
+        "nope\n", encoding="utf-8"
+    )
+    reject_pinning_execution_policy(codex_home)
+
+
+def test_missing_codex_home_has_no_namespaced_cache(tmp_path: Path) -> None:
+    reject_pinning_execution_policy(tmp_path / "gone")
+
+
+def test_unreadable_codex_home_directory_refuses(tmp_path: Path) -> None:
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    home.chmod(0)
+    try:
+        with pytest.raises(CodexCliDisabled, match="could not be listed"):
+            reject_pinning_execution_policy(home)
+    finally:
+        home.chmod(0o700)
 
 
 def test_system_requirements_file_refuses_before_spawn(

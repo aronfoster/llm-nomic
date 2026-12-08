@@ -57,8 +57,11 @@ not against a live ``codex`` binary — this module never runs one):
 * A managed or requirements file can pin features above ``-c``.
   ``--ignore-user-config`` skips ``$CODEX_HOME/config.toml`` only.
   The process is not started when ``/etc/codex/requirements.toml``,
-  ``/etc/codex/managed_config.toml``, or a pinning file in
-  ``CODEX_HOME`` is present or cannot be statted. Those paths are
+  ``/etc/codex/managed_config.toml``, a pinning file in
+  ``CODEX_HOME``, or a top-level ``managed-config-<namespace>.json``
+  is present. That namespaced cache is found by listing the home
+  directory. If the home exists but cannot be listed, the process
+  is not started. A missing home has no cache file. Those paths are
   not opened. On Windows the system file is
   ``%ProgramData%\\OpenAI\\Codex\\requirements.toml``.
   openai/codex ``codex-rs/config/src/loader/README.md``.
@@ -68,7 +71,10 @@ not against a live ``codex`` binary — this module never runs one):
   Code Mode only, and macOS MDM preferences. The read-only sandbox
   still allows reads, so a tool subprocess could read ``CODEX_HOME``
   before a JSONL rejection. Hiding that directory from tool
-  subprocesses is filesystem isolation and is not done here.
+  subprocesses needs a separate OS user, a container, or a bind
+  mount the tool process cannot read. That is filesystem isolation
+  on the VM and is not done here. It is Aron's decision before the
+  first live game. This module does not copy auth into another home.
 * ``features.hooks = false`` turns hooks off.
   https://learn.chatgpt.com/docs/hooks
 * ``web_search = "disabled"`` removes the web search tool.
@@ -287,6 +293,10 @@ _CLOUD_CACHE_FILENAMES = frozenset(
         "cloud-config-bundle-cache.json",
     }
 )
+# ``CloudConfigBundleCache::for_source`` writes this under CODEX_HOME.
+# The namespace is not a fixed string, so the home is listed by name.
+_MANAGED_CONFIG_PREFIX = "managed-config-"
+_MANAGED_CONFIG_SUFFIX = ".json"
 _CONFIG_WARNING_PREFIX = "Codex is ignoring "
 _CONFIG_WARNING_MARK = "unrecognized configuration setting"
 # An ``error`` item is the CLI's config diagnostic only when it has no
@@ -423,10 +433,16 @@ class CodexCliServerError(CodexCliError):
 
 
 class CodexCliTimeoutError(CodexCliError):
-    """The per-call wall clock expired and the process group was killed."""
+    """The per-call wall clock expired.
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
+    ``invoked`` is false when ``codex exec`` was not started, including
+    a deadline that elapsed during the feature probe. A timeout whose
+    stdout was not fully read is ``CodexCliIsolationError`` instead:
+    an undrained pipe cannot prove that no tool ran.
+    """
+
+    def __init__(self, message: str, *, invoked: bool = True) -> None:
+        super().__init__(message, invoked=invoked)
 
 
 class CodexCliProtocolError(CodexCliError):
@@ -487,6 +503,9 @@ class _Captured:
     stderr: bytes
     timed_out: bool
     truncated: bool
+    # True only when stdout reached EOF before the deadline. A timeout
+    # that closes the pipe without that EOF left bytes unread.
+    stdout_complete: bool = False
 
 
 def execution_disable_overrides(
@@ -660,12 +679,38 @@ def execution_policy_paths(codex_home: Path) -> tuple[Path, ...]:
     return home_paths + system_execution_policy_paths()
 
 
+def _is_namespaced_managed_config(name: str) -> bool:
+    """True for a top-level ``managed-config-<namespace>.json`` name.
+
+    The namespace is the non-empty middle of that name. ``config.toml``
+    and ``managed-config.json`` do not match. The check uses the
+    directory entry name only.
+    """
+    prefix = _MANAGED_CONFIG_PREFIX
+    suffix = _MANAGED_CONFIG_SUFFIX
+    if not name.startswith(prefix) or not name.endswith(suffix):
+        return False
+    return name[len(prefix) : -len(suffix)] != ""
+
+
+def _is_cloud_cache(name: str) -> bool:
+    """True for a cloud cache whose deletion is not a recovery."""
+    return name in _CLOUD_CACHE_FILENAMES or _is_namespaced_managed_config(
+        name
+    )
+
+
 def reject_pinning_execution_policy(codex_home: Path) -> None:
     """Refuse when a pinning policy exists or cannot be checked.
 
     ``lstat`` does not follow symlinks and does not read the file.
     A symlink is present. A permission error is not treated as absent.
+    ``managed-config-<namespace>.json`` is not a fixed name. The home
+    is listed, and a matching entry refuses the start. Listing does
+    not open the entries. If the home exists but cannot be listed,
+    the start is refused. A missing home has no cache file.
     """
+    _reject_namespaced_managed_config(codex_home)
     for path in execution_policy_paths(codex_home):
         state = _policy_path_state(path)
         if state == "absent":
@@ -693,7 +738,7 @@ def _policy_present_message(path: Path) -> str:
         "started. See docs/LIVE_RUN.md, "
         '"Cloud cache check before the live game".'
     )
-    if path.name in _CLOUD_CACHE_FILENAMES:
+    if _is_cloud_cache(path.name):
         return (
             message + " Deleting this cache is not a recovery. If it "
             "appears after codex login, stop before the live game. "
@@ -705,6 +750,35 @@ def _policy_present_message(path: Path) -> str:
         message + " Deleting it does not make a later cloud "
         "requirements fetch safe."
     )
+
+
+def _reject_namespaced_managed_config(codex_home: Path) -> None:
+    """Refuse ``managed-config-<namespace>.json`` without opening it.
+
+    ``os.listdir`` returns names. It does not open the entries and it
+    does not follow a symlink to its target. A missing directory has
+    no cache file (a dry run may name a home that is not created
+    yet). Any other listing error refuses the start, because a cache
+    that re-enables command execution cannot be ruled out.
+    """
+    try:
+        names = os.listdir(codex_home)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise CodexCliDisabled(
+            "refusing to start codex exec: "
+            f"{codex_home} could not be listed, so a "
+            "managed-config-<namespace>.json cache that re-enables "
+            "command execution cannot be ruled out. No directory "
+            "entry was opened and the CLI was not started."
+        ) from exc
+    matches = sorted(
+        name for name in names if _is_namespaced_managed_config(name)
+    )
+    if not matches:
+        return
+    raise CodexCliDisabled(_policy_present_message(codex_home / matches[0]))
 
 
 def _policy_path_state(path: Path) -> str:
@@ -1104,7 +1178,8 @@ class CodexCliProcessAdapter:
             if exec_timeout <= 0:
                 raise CodexCliTimeoutError(
                     "codex exec was not started because the per-call "
-                    "deadline elapsed during the feature probe"
+                    "deadline elapsed during the feature probe",
+                    invoked=False,
                 )
         argv = build_codex_exec_argv(
             self._settings.executable,
@@ -1334,10 +1409,15 @@ def _run_process(
         pgid = None
     stdout = bytearray()
     stderr = bytearray()
+    stdout_fd = stdout_pipe.fileno()
     streams: dict[int, tuple[IO[bytes], bytearray, int]] = {
-        stdout_pipe.fileno(): (stdout_pipe, stdout, stdout_byte_cap),
+        stdout_fd: (stdout_pipe, stdout, stdout_byte_cap),
         stderr_pipe.fileno(): (stderr_pipe, stderr, stderr_byte_cap),
     }
+    # EOF on stdout means this buffer is the whole stream. A timeout
+    # while the pipe is still open is not that: the kernel buffer is
+    # discarded when the pipe is closed below.
+    stdout_complete = False
     for pipe, _buf, _cap in streams.values():
         os.set_blocking(pipe.fileno(), False)
     deadline = (
@@ -1368,6 +1448,8 @@ def _run_process(
                 except BlockingIOError:
                     continue
                 if chunk == b"":
+                    if fd == stdout_fd:
+                        stdout_complete = True
                     del streams[fd]
                     continue
                 room = cap - len(buf)
@@ -1401,6 +1483,7 @@ def _run_process(
         stderr=bytes(stderr),
         timed_out=timed_out,
         truncated=truncated,
+        stdout_complete=stdout_complete,
     )
 
 
@@ -1463,9 +1546,22 @@ def _interpret(captured: _Captured) -> CodexCliResponse:
     # that prefix is still a violation.
     _reject_forbidden_items(captured.stdout)
     if captured.timed_out:
-        raise CodexCliTimeoutError(
-            "codex exec exceeded the per-call timeout and its process "
-            "group was killed"
+        # Same rule as truncation. A clean prefix is proof only when it
+        # is the whole stream. ``_run_process`` sets ``stdout_complete``
+        # only after stdout EOF. A deadline that closes the pipe first
+        # leaves unread bytes, so the call is not retried.
+        if _retained_prefix_proves_no_forbidden_item(
+            captured.stdout, tail_unseen=not captured.stdout_complete
+        ):
+            raise CodexCliTimeoutError(
+                "codex exec exceeded the per-call timeout and its "
+                "process group was killed"
+            )
+        raise CodexCliIsolationError(
+            "codex exec exceeded the per-call timeout and the retained "
+            "stdout prefix does not prove that no command, MCP, or "
+            "web-search item occurred. The pipes were not drained, so "
+            "unread bytes were discarded. The call is not retried."
         )
     if captured.truncated:
         # The reader keeps a prefix and drops the rest. A command item
@@ -1509,7 +1605,13 @@ def _interpret(captured: _Captured) -> CodexCliResponse:
         raise CodexCliRateLimitError("codex exec reported a rate limit")
     if kind == "server":
         raise CodexCliServerError("codex exec reported a server error")
-    return _parse_success(captured.stdout)
+    # Exit 0 without turn.completed is not a finished turn. An
+    # agent_message by itself used to reach ``_parse_success``, which
+    # recorded finish_reason "stop" for a turn the CLI did not complete.
+    raise CodexCliProtocolError(
+        "codex exec exited 0 without turn.completed and a completed "
+        "agent_message. The output was not accepted."
+    )
 
 
 def _has_completed_agent_turn(stdout: bytes) -> bool:
@@ -1639,6 +1741,11 @@ def _parse_success(stdout: bytes) -> CodexCliResponse:
     if not events:
         raise CodexCliProtocolError("codex exec --json produced no events")
     _reject_tool_events(events)
+    if not any(event.get("type") == "turn.completed" for event in events):
+        raise CodexCliProtocolError(
+            "codex exec JSONL had no turn.completed event, so the "
+            "output was not accepted"
+        )
     message = _final_message(events)
     usage = _final_usage(events)
     thread_id = _thread_id(events)

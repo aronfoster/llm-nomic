@@ -65,6 +65,19 @@ def main() -> int:
     _write_record(record_dir, stdin)
     if mode == "sleep":
         return _sleep(record_dir)
+    if mode == "complete_then_sleep":
+        # A finished turn, then a hang. Closing the TextIO wrapper does
+        # not close fd 1 (the standard stream keeps the fd), so the
+        # pipe stays open and the adapter never sees EOF. Close the fd.
+        _emit("ok", usage=True, zero=False, tools=False)
+        sys.stdout.flush()
+        stdout_fd = sys.stdout.fileno()
+        sys.stdout.close()
+        try:
+            os.close(stdout_fd)
+        except OSError:
+            pass
+        return _sleep(record_dir)
     if mode == "auth":
         print("Not logged in. Run `codex login`.", file=sys.stderr)
         return 1

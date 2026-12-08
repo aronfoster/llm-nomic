@@ -87,8 +87,15 @@ a multi-byte character, an npm-style `#!/usr/bin/env node` wrapper whose
 executable (or one found through a relative PATH entry) made absolute
 before the game directory is created, and a refusal before any process
 starts when a managed or requirements policy file is present or cannot
-be statted. The cache refusal names the file and points at
-docs/LIVE_RUN.md.
+be statted. A top-level `managed-config-<namespace>.json` is included:
+the home directory is listed by name, the file is not opened, and an
+existing directory that cannot be listed refuses the start. A missing
+home has no cache file. A per-call timeout
+whose retained stdout is not the whole stream stops the game instead of
+retrying. Exit 0 with an agent message and no `turn.completed` is a
+protocol error. A deadline that elapses during the feature probe does
+not count as a started `codex exec`. The cache refusal names the file
+and points at docs/LIVE_RUN.md.
 Preserve existing API-key modes without silent
 paid fallback. Exact-head CI and independent review still gate the merge.
 
@@ -99,9 +106,14 @@ registers `exec` and `wait`. A ChatGPT Business cloud requirements
 fetch happens inside `codex exec`, after the preflight, when no cache
 file is already on disk. The read-only sandbox still permits reads of
 `CODEX_HOME`. Rejecting the JSONL event afterward does not undo that
-read. macOS MDM preferences are not a file this check can see. Hiding
-the credential directory from tool subprocesses is filesystem isolation
-and is not in this repository.
+read. macOS MDM preferences are not a file this check can see. An
+offline `codex features list` cannot prove that no command-capable
+tool will be exposed. Hiding the credential directory from tool
+subprocesses is filesystem isolation and is not in this repository.
+The options that do not copy auth are a separate OS user for the tool
+sandbox, a container whose mount namespace does not expose
+`CODEX_HOME` to tool processes, or a bind mount the sandbox cannot
+read. That choice is still Aron's, before the first live game.
 
 **Live acceptance is outstanding.** It is Aron's manual steps on the
 Grok Bot VM, not a personal desktop and not a CI job. Before the first
