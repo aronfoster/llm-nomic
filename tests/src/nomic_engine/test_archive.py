@@ -305,6 +305,18 @@ def test_secret_canary_refuses_export(tmp_path: Path) -> None:
     assert not archive.exists()
 
 
+def test_ordinary_words_are_not_openai_key_canaries(tmp_path: Path) -> None:
+    game_dir = tmp_path / "ordinary-words"
+    _make_game(game_dir)
+    (game_dir / "game_transcript.md").write_text(
+        "Use a task-specific, risk-adjusted, risk-management approach.\n",
+        encoding="utf-8",
+    )
+    archive = export_game(game_dir, tmp_path / "ordinary.lnomic.zip")
+    manifest = verify_archive(archive)
+    assert manifest.checkpoint.kind == "resumable"
+
+
 def test_env_assignment_canary_refuses_export(tmp_path: Path) -> None:
     game_dir = tmp_path / "env-canary"
     _make_game(game_dir)

@@ -116,7 +116,9 @@ _CANARIES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "openai-key",
-        re.compile(r"sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{8,}"),
+        re.compile(
+            r"(?<![A-Za-z0-9])" r"sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{8,}"
+        ),
     ),
     (
         "github-token",

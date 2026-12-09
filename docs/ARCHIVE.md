@@ -90,8 +90,10 @@ name points outside the game directory.
 Included text is scanned for secret canaries (private keys, bearer
 tokens, `sk-` / `sk-ant-` / `sk-proj-` keys, GitHub and Slack tokens,
 AWS access-key ids, and `KEY=value` assignments for provider
-credentials). A match refuses the export or verify. The error names the
-pattern and the archive path, not the matched text.
+credentials). An `sk-` key must begin at a token boundary, so a word
+such as `task-specific` is not a key. A match refuses the export or
+verify. The error names the pattern and the archive path, not the
+matched text.
 
 ## manifest.json
 
