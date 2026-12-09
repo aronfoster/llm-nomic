@@ -45,8 +45,11 @@ as illegal only because automation is missing.
 
 From the rules then in force and the recorded events, calculate the
 awards, deductions, recipients, timing, totals, and any victory
-consequence. Separate wrong judge output, wrong application of correct
-judge output, missing automation, and incorrect persisted state.
+consequence. The ruleset in force decides that timing. In the initial
+set, scoring is after the vote, so a change adopted on that turn can
+apply to that turn's score when its own text covers that step. Separate
+wrong judge output, wrong application of correct judge output, missing
+automation, and incorrect persisted state.
 
 ### 4. Participant information (`participant_information`)
 

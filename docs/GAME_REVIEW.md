@@ -55,13 +55,16 @@ ruleset.
    context, never as the effective input, unless the archive itself
    contains that input.
 
-5. Reconstruct the rules in force at the start of each turn, and again
-   at the vote, from `game/game_transcript.md`. A proposal that shows
-   `**Vote Result:** PASSED` and `**Judge Approval:** YES` takes effect
-   at the completion of that vote (rules 107 and 205 in the initial
-   set, unless those rules themselves were changed earlier). Do not
-   apply that rule to the proposal, the vote, or the score of the turn
-   that adopted it, and do not apply a later rule to an earlier turn.
+5. Reconstruct the rules in force at each step from
+   `game/game_transcript.md`. The ruleset in force in that game decides
+   when an adopted change takes effect. A proposal that shows
+   `**Vote Result:** PASSED` and `**Judge Approval:** YES` is adopted.
+   In the initial set, rules 107 and 205 put that moment at the
+   completion of the vote, and rule 202 scores after the vote, so the
+   new rule can already apply to that turn's score. Do not apply it to
+   the proposal or the vote that adopted it, and do not apply a later
+   rule to an earlier turn. If 107, 202, or 205 have been changed,
+   follow the text then in force instead of this initial reading.
    The final `rules_in_force` list and the final `game/rules.jsonl` are
    the end state. Quote rule text from `game/rules.jsonl` only when
    that text is the text that was in force at the step you are judging.
@@ -113,8 +116,10 @@ this archive? Name timing, recipients, amount, and recurrence. Do not
 prohibit the rule only because the engine cannot yet automate it.
 
 **Scoring correctness.** Independently calculate awards, deductions,
-recipients, timing, totals, and victory consequences. Separate wrong
-judge output, wrong application of correct judge output, missing
+recipients, timing, totals, and victory consequences. The ruleset in
+force decides that timing. Under the initial set, scoring follows the
+vote, so the adopting turn's score can include the new rule. Separate
+wrong judge output, wrong application of correct judge output, missing
 automation, and incorrect persisted state.
 
 **Participant information.** Did a player or the judge lack public

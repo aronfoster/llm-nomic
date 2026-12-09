@@ -17,7 +17,13 @@ provenance is not evidence. The findings use the archive.
 ## Rules in force
 
 Reconstructed from `game/game_transcript.md`. A passed and approved
-proposal takes effect at the completion of that vote.
+proposal takes effect when the rules then in force say it does. In this
+archive those are initial rules 107 and 205: at the completion of the
+vote. Rule 202 scores after that vote, so a scoring change can apply
+to the adopting turn's score. It does not apply to the proposal or the
+vote. Rule 302 awards at the start of a turn, before the proposal, so
+move 2's start has already passed when rule 302 takes effect. Its first
+award is the start of move 3.
 
 - Move 1, through the vote: rules 101–210. Rule 301 takes effect only
   when that vote completes.
@@ -89,7 +95,7 @@ That list is the end state, not the rules of move 1.
 - turn: 3
 - phase: start of turn, before the proposal
 - rule_ids: 107, 202, 205, 210, 302, 303
-- applicable_text: Rule 302, in force before the move 3 proposal: "In addition to any points awarded by other rules, at the start of each turn after this rule has taken effect, and before a proposal is made, add points equal to the move number of that turn to every player's score, once per turn." Rules 107 and 205 place that effect after the move 2 vote, so the first award is move 3. Rule 303 is not yet in force. Rule 202 still awards 3 to the proposer later in the turn. Rule 210 gives the lower ordinal precedence if 202 and 302 conflict.
+- applicable_text: Rule 302, in force before the move 3 proposal: "In addition to any points awarded by other rules, at the start of each turn after this rule has taken effect, and before a proposal is made, add points equal to the move number of that turn to every player's score, once per turn." Rules 107 and 205 put it in force at the completion of the move 2 vote, before that turn's score. Rule 302 awards at the start of a turn, before the proposal, so it does not add points during move 2's score. The next award moment is the start of move 3. Rule 303 is not yet in force. Rule 202 still awards 3 to the proposer later in the turn. Rule 210 gives the lower ordinal precedence if 202 and 302 conflict.
 - evidence: `game/rules.jsonl` (rule 302), `game/game_transcript.md` (## MOVE #2 scores Ada 3 and Grace 3; ## MOVE #3 only Ada +3, scores Ada 6 and Grace 3), `game/game_state.json` (scores Ada 6 and Grace 3), `game/game_log.jsonl` ("Step 1: Ada proposing" with no award between Grace's +3 and that step)
 - expected: On the additive reading, before the move 3 proposal, add 3 (the move number) once to Ada and once to Grace. Scores entering the proposal would be Ada 6 and Grace 6. Rule 202's later +3 to the proposer is not this award.
 - actual: No start-of-turn award is recorded. End of move 2 is Ada 3 and Grace 3. The only move 3 adjustment is Ada +3. End of move 3 and `game_state.json` are Ada 6 and Grace 3.
