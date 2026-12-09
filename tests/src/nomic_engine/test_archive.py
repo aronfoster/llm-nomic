@@ -115,7 +115,13 @@ def _allowlisted(game_dir: Path) -> dict[str, bytes]:
             paths.append(candidate)
     memory_dir = game_dir / "memories"
     if memory_dir.is_dir():
-        paths.extend(sorted(memory_dir.glob("*_MEMORY.md")))
+        paths.extend(
+            sorted(
+                path
+                for path in memory_dir.rglob("*_MEMORY.md")
+                if path.is_file() and not path.is_symlink()
+            )
+        )
     snapshot_dir = game_dir / "snapshots"
     if snapshot_dir.is_dir():
         paths.extend(
@@ -659,6 +665,66 @@ def test_export_applies_entry_limit_before_writing(tmp_path: Path) -> None:
         patch("src.nomic_engine.archive.MAX_ENTRIES", 2),
         pytest.raises(ArchiveError, match="too many entries"),
     ):
+        export_game(game_dir, destination)
+    assert not destination.exists()
+    assert not partial.exists()
+
+
+def test_unicode_participant_memories_round_trip(tmp_path: Path) -> None:
+    """Names the game creator accepts must not be dropped from the archive."""
+    game_dir = tmp_path / "unicode-names"
+    create_game_files(
+        game_dir=game_dir,
+        players=[
+            PlayerConfig(
+                name="José",
+                model_id=SCRIPTED_MODEL.id,
+                personality="none",
+            ),
+            PlayerConfig(
+                name="O'Neil",
+                model_id=SCRIPTED_MODEL.id,
+                personality="none",
+            ),
+        ],
+        initial_rules=load_initial_rules(),
+        judge_type=JudgeType.LLM,
+        judge_model=SCRIPTED_MODEL,
+        target_score=100,
+    )
+    memories = {
+        "memories/José_MEMORY.md": "José remembers the opening.\n",
+        "memories/O'Neil_MEMORY.md": "O'Neil remembers the vote.\n",
+        "memories/Ann/Marie_MEMORY.md": "Ann/Marie remembers the rule.\n",
+    }
+    for relative, text in memories.items():
+        path = game_dir.joinpath(*relative.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    archive = export_game(game_dir, tmp_path / "unicode-names.lnomic.zip")
+    manifest = verify_archive(archive)
+    assert manifest.checkpoint.kind == "resumable"
+    names = _names(archive)
+    for relative in memories:
+        assert f"game/{relative}" in names
+    restored_parent = tmp_path / "restored"
+    restored_parent.mkdir()
+    restored = import_archive(archive, restored_parent)
+    for relative, text in memories.items():
+        path = restored.joinpath(*relative.split("/"))
+        assert path.read_text(encoding="utf-8") == text
+
+
+def test_unsafe_memory_filename_refuses_export(tmp_path: Path) -> None:
+    game_dir = tmp_path / "unsafe-memory"
+    _make_game(game_dir)
+    (game_dir / "memories" / "bad:name_MEMORY.md").write_text(
+        "accumulated notes\n", encoding="utf-8"
+    )
+    destination = tmp_path / "unsafe.lnomic.zip"
+    partial = destination.with_name(destination.name + ".partial")
+    with pytest.raises(ArchiveError, match="cannot be archived safely"):
         export_game(game_dir, destination)
     assert not destination.exists()
     assert not partial.exists()

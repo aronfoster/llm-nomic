@@ -27,7 +27,7 @@ import tempfile
 import zipfile
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import pydantic
@@ -49,6 +49,7 @@ from .core.rules_manager import RulesManager
 from .data_models import (
     GameConfig,
     GameState,
+    JudgeType,
     ModelLibrary,
     Proposal,
     ProposalType,
@@ -80,7 +81,7 @@ FIXED_FILES: tuple[str, ...] = (
 
 _GAME_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_MEMORY_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,64}_MEMORY\.md$")
+_MEMORY_SUFFIX = "_MEMORY.md"
 _PERSONALITY_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,64}$")
 _ENV_VAR_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,64}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -511,11 +512,18 @@ def _engine_record() -> EngineRecord:
 
 
 def _is_memory_path(path: str) -> bool:
+    """True for a memory file that can be stored under game/memories/.
+
+    Player names may contain Unicode, apostrophes, and slashes. The
+    engine writes those as ``memories/<name>_MEMORY.md``. The archive
+    path must stay under that directory and must not be absolute or
+    contain ``..``, a backslash, or a colon.
+    """
     prefix = f"{GAME_PREFIX}memories/"
-    if not path.startswith(prefix):
+    if not path.startswith(prefix) or _path_problem(path) is not None:
         return False
-    name = path[len(prefix) :]
-    return "/" not in name and _MEMORY_FILE.fullmatch(name) is not None
+    leaf = path[len(prefix) :].rsplit("/", 1)[-1]
+    return leaf.endswith(_MEMORY_SUFFIX)
 
 
 def _is_snapshot_path(path: str) -> bool:
@@ -1499,6 +1507,78 @@ def _consider(
     mtimes[label] = mtime
 
 
+def _memory_archive_relative(name: str) -> str | None:
+    """Return ``memories/<name>_MEMORY.md`` when that path is safe."""
+    filename = f"{name}{_MEMORY_SUFFIX}"
+    if (
+        "\x00" in filename
+        or "\\" in filename
+        or ":" in filename
+        or filename.startswith("/")
+    ):
+        return None
+    parts = PurePosixPath(filename).parts
+    if not parts or PurePosixPath(filename).is_absolute():
+        return None
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    relative = PurePosixPath("memories", *parts).as_posix()
+    archive_path = f"{GAME_PREFIX}{relative}"
+    if not _is_memory_path(archive_path):
+        return None
+    return relative
+
+
+def _memory_participants(config: GameConfig) -> list[str]:
+    names = [
+        player.name for player in config.players if player.model_id != "human"
+    ]
+    if config.judge_type == JudgeType.LLM:
+        names.append("Judge")
+    return names
+
+
+def _unsafe_memory_exists(game_dir: Path, name: str) -> bool:
+    """True when a participant memory exists but cannot be archived.
+
+    Absolute names are refused without reading a path outside the game.
+    A ``..`` name is checked only when the normalized file stays inside
+    the game directory.
+    """
+    filename = f"{name}{_MEMORY_SUFFIX}"
+    if "\x00" in filename or filename.startswith("/"):
+        return True
+    raw = game_dir / "memories" / filename
+    game_root = game_dir.resolve()
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        return True
+    if resolved != game_root and game_root not in resolved.parents:
+        return True
+    return resolved.exists() or raw.is_symlink()
+
+
+def _refuse_unsafe_memory(label: str) -> None:
+    raise ArchiveError(
+        "refusing memory file that cannot be archived safely: " + label
+    )
+
+
+def _dir_contains_memory_file(path: Path) -> bool:
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        current = Path(dirpath)
+        for dirname in dirnames:
+            child = current / dirname
+            if child.is_symlink():
+                raise ArchiveError(
+                    "refusing symlink: " + child.relative_to(path).as_posix()
+                )
+        if any(filename.endswith(_MEMORY_SUFFIX) for filename in filenames):
+            return True
+    return False
+
+
 def _collect_memories(
     game_dir: Path,
     contents: dict[str, bytes],
@@ -1508,15 +1588,53 @@ def _collect_memories(
     label = f"{GAME_PREFIX}memories"
     if memory_dir.is_symlink():
         raise ArchiveError(f"refusing symlink: {label}")
-    if not memory_dir.is_dir():
+    if memory_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(
+            memory_dir, followlinks=False
+        ):
+            current = Path(dirpath)
+            kept: list[str] = []
+            for dirname in dirnames:
+                child = current / dirname
+                relative = child.relative_to(memory_dir).as_posix()
+                arc = f"{GAME_PREFIX}memories/{relative}"
+                if child.is_symlink():
+                    raise ArchiveError(f"refusing symlink: {arc}")
+                if _path_problem(arc) is not None:
+                    if _dir_contains_memory_file(child):
+                        _refuse_unsafe_memory(relative)
+                    continue
+                kept.append(dirname)
+            dirnames[:] = kept
+            for filename in sorted(filenames):
+                child = current / filename
+                relative = child.relative_to(memory_dir).as_posix()
+                arc = f"{GAME_PREFIX}memories/{relative}"
+                if child.is_symlink():
+                    raise ArchiveError(f"refusing symlink: {arc}")
+                if not filename.endswith(_MEMORY_SUFFIX):
+                    continue
+                if not _is_memory_path(arc) or not child.is_file():
+                    _refuse_unsafe_memory(relative)
+                _consider(child, arc, contents, mtimes)
+    config = _settings_from_bytes(contents.get(f"{GAME_PREFIX}{CONFIG_FILE}"))
+    if config is None:
         return
-    for child in sorted(memory_dir.iterdir(), key=lambda item: item.name):
-        arc = f"{GAME_PREFIX}memories/{child.name}"
-        if child.is_symlink():
-            raise ArchiveError(f"refusing symlink: {arc}")
-        if _MEMORY_FILE.fullmatch(child.name) is None or not child.is_file():
+    for name in _memory_participants(config):
+        archived = _memory_archive_relative(name)
+        memory_label = f"{name}{_MEMORY_SUFFIX}"
+        if archived is None:
+            if _unsafe_memory_exists(game_dir, name):
+                _refuse_unsafe_memory(memory_label)
             continue
-        _consider(child, arc, contents, mtimes)
+        archive_path = f"{GAME_PREFIX}{archived}"
+        path = game_dir.joinpath(*archived.split("/"))
+        if path.is_symlink():
+            raise ArchiveError(f"refusing symlink: {archive_path}")
+        if not path.exists():
+            continue
+        if archive_path not in contents:
+            _refuse_unsafe_memory(memory_label)
 
 
 def _safe_snapshot_relative(relative: str) -> bool:
@@ -1615,6 +1733,10 @@ def _zip_info(name: str) -> zipfile.ZipInfo:
     info.compress_type = zipfile.ZIP_DEFLATED
     info.create_system = 3
     info.external_attr = (stat.S_IFREG | 0o644) << 16
+    try:
+        name.encode("ascii")
+    except UnicodeEncodeError:
+        info.flag_bits |= 0x800
     return info
 
 

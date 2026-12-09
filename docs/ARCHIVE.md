@@ -75,7 +75,7 @@ Only these game files are read:
 | `game_transcript.md` | Human-readable history |
 | `game_log.jsonl` | Structured engine log |
 | `token_usage.jsonl` | Per-call usage |
-| `memories/<Name>_MEMORY.md` | Game-local memory. `<Name>` is a single safe path segment ending in `_MEMORY.md` |
+| `memories/<Name>_MEMORY.md` | Game-local memory. `<Name>` is the participant name, including Unicode, apostrophes, and slashes. The path must stay under `memories/`, end in `_MEMORY.md`, and must not be absolute or contain `..`, a backslash, or a colon. Export refuses a memory file that cannot be stored that way instead of leaving it out |
 | `snapshots/<path>` | Game-local snapshot files. Each path segment is a letter or digit followed by letters, digits, `.`, `_`, or `-`, at most four segments deep |
 
 A listed file that is absent is recorded as `missing` with null
