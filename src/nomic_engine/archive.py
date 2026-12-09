@@ -46,7 +46,15 @@ from .constants import (
     TOKEN_USAGE_FILE,
 )
 from .core.rules_manager import RulesManager
-from .data_models import GameConfig, GameState, ModelLibrary, Rule
+from .data_models import (
+    GameConfig,
+    GameState,
+    ModelLibrary,
+    Proposal,
+    ProposalType,
+    Rule,
+)
+from .utils.parsers import parse_rules_md
 
 FORMAT_VERSION: Literal[1] = 1
 ARCHIVE_TYPE: Literal["lnomic-game-archive"] = "lnomic-game-archive"
@@ -80,6 +88,9 @@ _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _MOVE_HEADING = re.compile(r"(?m)^## MOVE #(\d+)\b.*$")
 _VOTE_RESULT = "**Vote Result:**"
+_PASSED_LINE = "**Vote Result:** PASSED"
+_JUDGE_YES_LINE = "**Judge Approval:** YES"
+_RULE_208_POINTS = "100 (positive) points"
 
 LogStatus = Literal["capped", "failed", "interrupted"]
 
@@ -676,15 +687,259 @@ def _omitted_personality_count(config: GameConfig) -> int:
     return omitted
 
 
+def _labeled(stripped: str, label: str) -> str | None:
+    prefix = f"**{label}:**"
+    if not stripped.startswith(prefix):
+        return None
+    return stripped[len(prefix) :].strip()
+
+
+def _new_text_line(line: str) -> str | None:
+    marker = "**New Text:**"
+    stripped = line.lstrip()
+    if not stripped.startswith(marker):
+        return None
+    rest = stripped[len(marker) :]
+    if rest.startswith(" "):
+        rest = rest[1:]
+    return rest
+
+
+def _proposal_from_fields(
+    move: int,
+    proposal_id: str | None,
+    type_name: str | None,
+    target: str | None,
+    new_text: str | None,
+) -> Proposal | None:
+    if proposal_id is None or proposal_id == "" or type_name is None:
+        return None
+    try:
+        proposal_type = ProposalType(type_name)
+    except ValueError:
+        return None
+    target_rule_id = target if target else None
+    if proposal_type == ProposalType.ADD:
+        if new_text is None:
+            return None
+        target_rule_id = None
+    elif proposal_type == ProposalType.AMEND:
+        if target_rule_id is None or new_text is None:
+            return None
+    elif proposal_type in (ProposalType.REPEAL, ProposalType.TRANSMUTE):
+        if target_rule_id is None:
+            return None
+    return Proposal(
+        proposer_name="archive-replay",
+        move_number=move,
+        type=proposal_type,
+        proposal_id=proposal_id,
+        target_rule_id=target_rule_id,
+        new_text=new_text,
+        rationale=None,
+        private_thoughts=None,
+    )
+
+
+def _proposal_from_section(move: int, lines: list[str]) -> Proposal | None:
+    """Parse the proposal that was applied, ignoring an original draft."""
+    mode = "applied"
+    proposal_id: str | None = None
+    type_name: str | None = None
+    target: str | None = None
+    new_text: str | None = None
+    collecting = False
+    parts: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if collecting and mode == "applied":
+            ended = line.strip() == "" or line.lstrip().startswith(("**", "#"))
+            if not ended:
+                parts.append(line)
+                index += 1
+                continue
+            collecting = False
+            new_text = "\n".join(parts)
+            if line.strip() == "":
+                index += 1
+                continue
+        stripped = line.strip()
+        if stripped == "**Original Submission**":
+            mode = "original"
+            index += 1
+            continue
+        if stripped == "**Revised Submission**":
+            mode = "applied"
+            type_name = None
+            target = None
+            new_text = None
+            collecting = False
+            parts = []
+            index += 1
+            continue
+        if mode == "applied":
+            parsed_type = _labeled(stripped, "Type")
+            parsed_target = _labeled(stripped, "Target Rule ID")
+            parsed_text = _new_text_line(line)
+            parsed_id = _labeled(stripped, "Proposal ID")
+            if parsed_id is not None:
+                proposal_id = parsed_id
+            elif parsed_type is not None:
+                type_name = parsed_type
+            elif parsed_target is not None:
+                target = parsed_target
+            elif parsed_text is not None:
+                parts = [parsed_text]
+                collecting = True
+        else:
+            parsed_id = _labeled(stripped, "Proposal ID")
+            if parsed_id is not None:
+                proposal_id = parsed_id
+        index += 1
+    if collecting:
+        new_text = "\n".join(parts)
+    return _proposal_from_fields(
+        move, proposal_id, type_name, target, new_text
+    )
+
+
+def _approved_rule_changes(transcript: str) -> list[Proposal] | None:
+    """Rule changes the transcript shows as passed and judge-approved.
+
+    Returns None when a passed, approved section cannot be parsed or the
+    move order is not a single forward sequence. Failed votes, vetoes,
+    withdrawals, and illegal proposals are not rule changes.
+    """
+    matches = list(_MOVE_HEADING.finditer(transcript))
+    changes: list[Proposal] = []
+    seen: set[int] = set()
+    last_move = 0
+    for index, match in enumerate(matches):
+        heading = match.group(0)
+        if "(Withdrawn Proposal)" in heading:
+            continue
+        start = match.end()
+        end = (
+            matches[index + 1].start()
+            if index + 1 < len(matches)
+            else len(transcript)
+        )
+        lines = transcript[start:end].splitlines()
+        passed = any(line.strip() == _PASSED_LINE for line in lines)
+        approved = any(line.strip() == _JUDGE_YES_LINE for line in lines)
+        if not passed or not approved:
+            continue
+        move = int(match.group(1))
+        if move in seen or move <= last_move:
+            return None
+        proposal = _proposal_from_section(move, lines)
+        if proposal is None:
+            return None
+        seen.add(move)
+        last_move = move
+        changes.append(proposal)
+    return changes
+
+
+def _baseline_rules(config: GameConfig) -> list[Rule] | None:
+    """Initial rules, with game creation's rule 208 substitution."""
+    path = _repo_root() / INITIAL_RULES_FILE
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        parsed = parse_rules_md(path)
+    except (OSError, ValueError):
+        return None
+    target = config.target_score
+    if target is None or target == 100:
+        return parsed
+    adjusted: list[Rule] = []
+    for rule in parsed:
+        if rule.rule_id != "208":
+            adjusted.append(rule)
+            continue
+        adjusted.append(
+            Rule(
+                rule_id=rule.rule_id,
+                text=rule.text.replace(
+                    _RULE_208_POINTS,
+                    f"{target} (positive) points",
+                ),
+                status=rule.status,
+            )
+        )
+    return adjusted
+
+
+def _replayed_rules(
+    baseline: list[Rule], transcript: str | None
+) -> list[Rule] | None:
+    """Apply transcript rule changes to a copy of the initial ruleset.
+
+    A missing transcript can only be checked against the initial ruleset.
+    That still catches a repeal saved before the transcript and state,
+    which is the crash window this replay exists for.
+    """
+    if transcript:
+        changes = _approved_rule_changes(transcript)
+        if changes is None:
+            return None
+    else:
+        changes = []
+    manager = RulesManager(rules=list(baseline))
+    try:
+        for proposal in changes:
+            manager.apply_proposal(proposal)
+    except ValueError:
+        return None
+    return manager.rules
+
+
+def _rules_boundary_problem(
+    config: GameConfig,
+    rules: list[Rule],
+    transcript: str | None,
+) -> str | None:
+    """Return why rules.jsonl is not a saved boundary, or None.
+
+    REPEAL removes a rule and does not add the proposal id, so the
+    numeric-id check cannot see a rules file saved before game_state.
+    Replaying the transcript onto the initial ruleset can.
+    """
+    baseline = _baseline_rules(config)
+    if baseline is None:
+        return (
+            "initial ruleset is unavailable, so rules.jsonl was not "
+            "verified against a saved boundary"
+        )
+    expected = _replayed_rules(baseline, transcript)
+    if expected is None:
+        return (
+            "transcript rule changes could not be replayed, so a repeal "
+            "saved ahead of game_state cannot be ruled out"
+        )
+    if expected != rules:
+        return (
+            "rules.jsonl does not match the initial ruleset replayed "
+            "through the transcript; a repeal or other rule change was "
+            "saved ahead of game_state"
+        )
+    return None
+
+
 def _classify(contents: Mapping[str, bytes]) -> CheckpointRecord:
     """Decide resumable versus diagnostic-only from archived bytes.
 
     A resumable checkpoint is config, game_state, and rules.jsonl that
     validate and agree: proposal rule ids are below next_proposal_id,
+    rules.jsonl matches the initial ruleset plus transcript replay,
     rules.md matches a fresh render when it is present, and the
     transcript does not show a resolved turn that game_state never
     saved. Anything else is diagnostic-only. Notes record residue that
-    does not by itself make the saved boundary unsafe.
+    does not by itself make the saved boundary unsafe. Replay reads the
+    repository initial ruleset; without that file the snapshot is not
+    claimed resumable.
     """
     reasons: list[str] = []
     notes: list[str] = []
@@ -759,6 +1014,11 @@ def _classify(contents: Mapping[str, bytes]) -> CheckpointRecord:
                 "transcript records an entry for the current move "
                 "without a saved resolution"
             )
+
+    if config is not None and rules is not None:
+        boundary = _rules_boundary_problem(config, rules, transcript)
+        if boundary is not None:
+            reasons.append(boundary)
 
     usage = contents.get(f"{GAME_PREFIX}{TOKEN_USAGE_FILE}")
     if usage is not None and state is not None:
@@ -1383,17 +1643,37 @@ def _write_zip(
         raise
 
 
+def _reject_over_reader_limits(
+    contents: Mapping[str, bytes], manifest_bytes: bytes
+) -> None:
+    """Refuse an archive verify would reject, before any zip is created."""
+    entry_count = len(contents) + 1
+    if entry_count > MAX_ENTRIES:
+        raise ArchiveError(
+            "archive has too many entries "
+            f"({entry_count}; limit {MAX_ENTRIES})"
+        )
+    if len(manifest_bytes) > MAX_FILE_BYTES:
+        raise ArchiveError(f"file exceeds size limit: {MANIFEST_NAME}")
+    total = len(manifest_bytes) + sum(len(data) for data in contents.values())
+    if total > MAX_ARCHIVE_BYTES:
+        raise ArchiveError("archive exceeds size limit")
+
+
 def export_game(game_dir: Path, output: Path | None = None) -> Path:
     """Write one archive for *game_dir*. Refuse secrets and symlinks.
 
     The default path is ``<game-id>-<revision>.lnomic.zip`` in the
     current directory. An existing output path is left untouched.
+    Entry count and total size are the same limits verify enforces,
+    including the manifest, and are applied before the zip is created.
     """
     game_id = _require_game_dir(game_dir)
     contents, mtimes = _collect_game(game_dir)
     manifest = _build_manifest(game_id, contents, mtimes)
     manifest_bytes = _dump_manifest(manifest)
     _scan_text(MANIFEST_NAME, manifest_bytes)
+    _reject_over_reader_limits(contents, manifest_bytes)
     destination = (
         output
         if output is not None

@@ -129,8 +129,10 @@ version, so `engine.version` is null and `engine.version_source` is
 the config-derived participant fields from the archived `config.yml`.
 When the local `config/models.yml` has the same SHA-256 the manifest
 recorded, player provider lookups are checked against that file too.
-Prompt, personality, and ruleset hashes are evidence of the exporter's
-tree. They are not required to equal a different checkout. Recompute a
+Prompt and personality hashes are evidence of the exporter's tree. They
+are not required to equal a different checkout. The checkpoint replay
+below reads `docs/rulesets/Nomic_Initial_Ruleset_v1.md` again, so a
+different copy of that file makes `verify` fail. Recompute a
 personality hash with:
 
 ```bash
@@ -149,6 +151,17 @@ A snapshot is resumable only when all of the following hold:
 - Every numeric rule id of 301 or higher is strictly below
   `next_proposal_id`. A rule id that has not been consumed means
   `rules.jsonl` was saved ahead of `game_state.json`.
+- `rules.jsonl` equals the repository initial ruleset after the same
+  rule 208 target-score substitution game creation applies, then after
+  every transcript turn whose vote passed and whose judge approved.
+  Replay uses the revised submission when the transcript has one.
+  Failed votes, vetoes, withdrawals, and illegal proposals are not
+  applied. A repeal removes its target and does not add the proposal
+  id, so this replay is what catches rules saved after `save_rules` and
+  before the transcript and `game_state.json`. A missing initial
+  ruleset, or a passed and approved turn that cannot be parsed, is
+  diagnostic-only. A new-text value that contains a blank line cannot
+  be parsed and is diagnostic-only too.
 - When `rules.md` is present, its bytes equal a fresh render of
   `rules.jsonl`. A missing `rules.md` is a note, not a failure; resume
   uses `rules.jsonl`.
@@ -219,7 +232,10 @@ checksum, and size. It does not recompute mtimes from the zip.
 - Settings or participant identities that do not match `config.yml`
 - A secret canary in an included file
 - More than 500 entries, or a single file or total payload over the
-  reader limits (32 MiB per file, 128 MiB total)
+  reader limits (32 MiB per file, 128 MiB total). `export` applies
+  those same limits, including the manifest, before it creates the zip.
+  A game that would exceed them is refused and no archive is left on
+  disk.
 
 Import adds two refusals: the destination game directory already
 exists, or the checkpoint is diagnostic-only and
@@ -229,7 +245,8 @@ exists, or the checkpoint is diagnostic-only and
 
 Player provider strings are checked against `config/models.yml` only
 when that file's hash matches the manifest. Otherwise `model_id` in
-`config.yml` is the identity verify enforces. Google Drive upload is
-out of scope (P1b). The archive does not add a turn-phase file to the
-game directory; the checkpoint is computed from the files the engine
-already writes.
+`config.yml` is the identity verify enforces. Checkpoint replay reads
+the repository copy of the initial ruleset in addition to the archived
+files. Google Drive upload is out of scope (P1b). The archive does not
+add a turn-phase file to the game directory; the checkpoint is computed
+from the files the engine already writes plus that ruleset.

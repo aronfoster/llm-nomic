@@ -20,6 +20,7 @@ from src.nomic_engine.archive import (
     main,
     verify_archive,
 )
+from src.nomic_engine.core.rules_manager import RulesManager
 from src.nomic_engine.data_models import (
     GameState,
     JudgeType,
@@ -591,3 +592,87 @@ def test_recorded_engine_commit_is_head(tmp_path: Path) -> None:
     assert (
         manifest.engine.prompts_sha256 == hashlib.sha256(prompts).hexdigest()
     )
+
+
+def test_repeal_saved_before_state_is_diagnostic(tmp_path: Path) -> None:
+    """A repeal persisted before transcript and state is not resumable.
+
+    REPEAL removes the target and does not add the proposal id, so the
+    rule-id check still passes and a re-rendered rules.md matches. The
+    saved game_state is still the previous boundary.
+    """
+    game_dir = tmp_path / "repeal-gap"
+    _make_game(game_dir)
+    rules = RulesManager.load_from_jsonl(game_dir / "rules.jsonl")
+    target = next(rule for rule in rules.rules if rule.rule_id == "201")
+    rules.rules.remove(target)
+    rules.save_to_jsonl(game_dir / "rules.jsonl")
+    rules.render_to_markdown(game_dir / "rules.md")
+
+    archive = export_game(game_dir, tmp_path / "repeal-gap.lnomic.zip")
+    manifest = verify_archive(archive)
+    assert manifest.checkpoint.kind == "diagnostic_only"
+    assert manifest.checkpoint.verified is False
+    assert manifest.checkpoint.completed_turn is None
+    assert any(
+        "saved ahead of game_state" in reason
+        for reason in manifest.checkpoint.reasons
+    )
+    assert not any(
+        "rules.md" in reason for reason in manifest.checkpoint.reasons
+    )
+    assert not any(
+        "next_proposal_id" in reason for reason in manifest.checkpoint.reasons
+    )
+    parent = tmp_path / "dest"
+    parent.mkdir()
+    with pytest.raises(ArchiveError) as caught:
+        import_archive(archive, parent)
+    assert "diagnostic-only" in str(caught.value)
+    assert list(parent.iterdir()) == []
+
+
+def test_missing_initial_ruleset_is_not_resumable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    game_dir = tmp_path / "no-ruleset"
+    _make_game(game_dir)
+    monkeypatch.setattr(
+        "src.nomic_engine.archive.INITIAL_RULES_FILE",
+        "docs/rulesets/does-not-exist.md",
+    )
+    archive = export_game(game_dir, tmp_path / "no-ruleset.lnomic.zip")
+    manifest = verify_archive(archive)
+    assert manifest.checkpoint.kind == "diagnostic_only"
+    assert any(
+        "initial ruleset is unavailable" in reason
+        for reason in manifest.checkpoint.reasons
+    )
+
+
+def test_export_applies_entry_limit_before_writing(tmp_path: Path) -> None:
+    game_dir = tmp_path / "wide"
+    _make_game(game_dir)
+    destination = tmp_path / "wide.lnomic.zip"
+    partial = destination.with_name(destination.name + ".partial")
+    with (
+        patch("src.nomic_engine.archive.MAX_ENTRIES", 2),
+        pytest.raises(ArchiveError, match="too many entries"),
+    ):
+        export_game(game_dir, destination)
+    assert not destination.exists()
+    assert not partial.exists()
+
+
+def test_export_applies_size_limit_before_writing(tmp_path: Path) -> None:
+    game_dir = tmp_path / "bulky"
+    _make_game(game_dir)
+    destination = tmp_path / "bulky.lnomic.zip"
+    partial = destination.with_name(destination.name + ".partial")
+    with (
+        patch("src.nomic_engine.archive.MAX_ARCHIVE_BYTES", 64),
+        pytest.raises(ArchiveError, match="exceeds size limit"),
+    ):
+        export_game(game_dir, destination)
+    assert not destination.exists()
+    assert not partial.exists()
