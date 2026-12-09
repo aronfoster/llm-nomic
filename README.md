@@ -17,6 +17,8 @@ This project runs full games of Nomic with any mix of human and LLM players. The
 
 - **[RULESET_DESIGN.md](docs/RULESET_DESIGN.md)** — Why and how the ruleset differs from Suber’s original (plus a side-by-side table of changes). Essential context for anyone playing or extending the game.
 
+- **[ARCHIVE.md](docs/ARCHIVE.md)** — Versioned local game archive: export, verify, and import.
+
 - [Peter Suber’s original 1982 rules](http://legacy.earlham.edu/~peters/writing/nomic.htm) (external reference)
 
 ## Prerequisites
