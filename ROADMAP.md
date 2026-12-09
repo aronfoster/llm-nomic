@@ -190,6 +190,12 @@ do not create a second game-state database.
   the archive without executing its contents or invoking a model.
   Document the format and reproducible commands.
 
+**P1a status:** implemented for review in
+[LN-15](https://foster.youtrack.cloud/issue/LN-15).
+`python -m src.nomic_engine.archive` exports, verifies, and imports a
+sanitized zip. The format and commands are in
+[docs/ARCHIVE.md](docs/ARCHIVE.md). Drive upload remains P1b.
+
 **P1b — Google Drive handoff.** Depends on P1a; investigate authorized
 Drive access on both hosts in parallel. Use an owner-controlled private
 Drive location for game archives, not a public link or source repo.
