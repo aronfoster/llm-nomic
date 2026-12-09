@@ -27,6 +27,8 @@ from src.nomic_engine.data_models import (
     ModelDefinition,
     ModelLibrary,
     PlayerConfig,
+    Proposal,
+    ProposalType,
 )
 from src.nomic_engine.game_creator import create_game_files, load_initial_rules
 from src.nomic_engine.main import run_game
@@ -648,6 +650,102 @@ def test_repeal_saved_before_state_is_diagnostic(tmp_path: Path) -> None:
         import_archive(archive, parent)
     assert "diagnostic-only" in str(caught.value)
     assert list(parent.iterdir()) == []
+
+
+def test_multiline_rule_text_stays_resumable(tmp_path: Path) -> None:
+    """A saved rule with paragraphs and markdown labels is a real boundary.
+
+    The transcript stores that prose unchanged. Replay must not cut it
+    at a blank line or a line starting with ``**`` or ``#`` and then
+    claim the rules were saved ahead of game state.
+    """
+    game_dir = tmp_path / "multiline-rule"
+    _make_game(game_dir)
+    text = (
+        "Players may trade points.\n"
+        "\n"
+        "Each trade costs 1 point.\n"
+        "**Exception:** the Judge may veto a trade.\n"
+        "# Notes\n"
+        "Trades are public."
+    )
+    rules = RulesManager.load_from_jsonl(game_dir / "rules.jsonl")
+    rules.apply_proposal(
+        Proposal(
+            proposer_name="Ada",
+            move_number=1,
+            type=ProposalType.ADD,
+            proposal_id="301",
+            new_text=text,
+            rationale=None,
+            private_thoughts=None,
+        )
+    )
+    rules.save_to_jsonl(game_dir / "rules.jsonl")
+    rules.render_to_markdown(game_dir / "rules.md")
+    state = _load_state(game_dir)
+    state.move_number = 2
+    state.next_proposal_id = 302
+    state.current_player_name = "Grace"
+    (game_dir / "game_state.json").write_text(
+        state.model_dump_json(indent=2), encoding="utf-8"
+    )
+    (game_dir / "game_transcript.md").write_text(
+        "\n\n".join(
+            (
+                "## MOVE #1",
+                "**Proposal ID:** 301",
+                "**Proposer:** Ada",
+                "**Type:** Add",
+                f"**New Text:** {text}",
+                "**Vote Result:** PASSED",
+                "**Judge Approval:** YES",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    manifest = verify_archive(
+        export_game(game_dir, tmp_path / "multiline-rule.lnomic.zip")
+    )
+    assert manifest.checkpoint.kind == "resumable"
+    assert manifest.checkpoint.verified is True
+    assert manifest.checkpoint.completed_turn == 1
+    assert manifest.checkpoint.reasons == []
+
+
+def test_ambiguous_transcript_does_not_claim_a_torn_save(
+    tmp_path: Path,
+) -> None:
+    game_dir = tmp_path / "ambiguous-turn"
+    _make_game(game_dir)
+    (game_dir / "game_transcript.md").write_text(
+        "\n\n".join(
+            (
+                "## MOVE #1",
+                "**Proposal ID:** 301",
+                "**Type:** Add",
+                "**Type:** Repeal",
+                "**Target Rule ID:** 201",
+                "**Vote Result:** PASSED",
+                "**Judge Approval:** YES",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    manifest = verify_archive(
+        export_game(game_dir, tmp_path / "ambiguous-turn.lnomic.zip")
+    )
+    assert manifest.checkpoint.kind == "diagnostic_only"
+    assert any(
+        "could not be replayed" in reason
+        for reason in manifest.checkpoint.reasons
+    )
+    assert not any(
+        "rule ids do not match" in reason
+        for reason in manifest.checkpoint.reasons
+    )
 
 
 def test_missing_initial_ruleset_is_not_resumable(

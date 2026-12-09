@@ -92,6 +92,8 @@ _VOTE_RESULT = "**Vote Result:**"
 _PASSED_LINE = "**Vote Result:** PASSED"
 _JUDGE_YES_LINE = "**Judge Approval:** YES"
 _RULE_208_POINTS = "100 (positive) points"
+# Placeholder only. Replay compares rule id and status, not this text.
+_REPLAY_RULE_TEXT = "archive-replay"
 
 LogStatus = Literal["capped", "failed", "interrupted"]
 
@@ -704,23 +706,11 @@ def _labeled(stripped: str, label: str) -> str | None:
     return stripped[len(prefix) :].strip()
 
 
-def _new_text_line(line: str) -> str | None:
-    marker = "**New Text:**"
-    stripped = line.lstrip()
-    if not stripped.startswith(marker):
-        return None
-    rest = stripped[len(marker) :]
-    if rest.startswith(" "):
-        rest = rest[1:]
-    return rest
-
-
 def _proposal_from_fields(
     move: int,
     proposal_id: str | None,
     type_name: str | None,
     target: str | None,
-    new_text: str | None,
 ) -> Proposal | None:
     if proposal_id is None or proposal_id == "" or type_name is None:
         return None
@@ -730,11 +720,9 @@ def _proposal_from_fields(
         return None
     target_rule_id = target if target else None
     if proposal_type == ProposalType.ADD:
-        if new_text is None:
-            return None
         target_rule_id = None
     elif proposal_type == ProposalType.AMEND:
-        if target_rule_id is None or new_text is None:
+        if target_rule_id is None:
             return None
     elif proposal_type in (ProposalType.REPEAL, ProposalType.TRANSMUTE):
         if target_rule_id is None:
@@ -745,73 +733,60 @@ def _proposal_from_fields(
         type=proposal_type,
         proposal_id=proposal_id,
         target_rule_id=target_rule_id,
-        new_text=new_text,
+        new_text=_REPLAY_RULE_TEXT,
         rationale=None,
         private_thoughts=None,
     )
 
 
 def _proposal_from_section(move: int, lines: list[str]) -> Proposal | None:
-    """Parse the proposal that was applied, ignoring an original draft."""
+    """Read the applied proposal's id, type, and target.
+
+    The rule text is not read back out of the transcript. ``rules.jsonl``
+    already holds it, and a blank line or a line starting with ``**`` or
+    ``#`` cannot be split out of the markdown without guessing. Replay
+    compares rule id and status only.
+    """
     mode = "applied"
     proposal_id: str | None = None
     type_name: str | None = None
     target: str | None = None
-    new_text: str | None = None
-    collecting = False
-    parts: list[str] = []
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if collecting and mode == "applied":
-            ended = line.strip() == "" or line.lstrip().startswith(("**", "#"))
-            if not ended:
-                parts.append(line)
-                index += 1
-                continue
-            collecting = False
-            new_text = "\n".join(parts)
-            if line.strip() == "":
-                index += 1
-                continue
+    saw_type = False
+    saw_target = False
+    for line in lines:
         stripped = line.strip()
         if stripped == "**Original Submission**":
             mode = "original"
-            index += 1
             continue
         if stripped == "**Revised Submission**":
             mode = "applied"
             type_name = None
             target = None
-            new_text = None
-            collecting = False
-            parts = []
-            index += 1
+            saw_type = False
+            saw_target = False
             continue
-        if mode == "applied":
-            parsed_type = _labeled(stripped, "Type")
-            parsed_target = _labeled(stripped, "Target Rule ID")
-            parsed_text = _new_text_line(line)
-            parsed_id = _labeled(stripped, "Proposal ID")
-            if parsed_id is not None:
-                proposal_id = parsed_id
-            elif parsed_type is not None:
-                type_name = parsed_type
-            elif parsed_target is not None:
-                target = parsed_target
-            elif parsed_text is not None:
-                parts = [parsed_text]
-                collecting = True
-        else:
-            parsed_id = _labeled(stripped, "Proposal ID")
-            if parsed_id is not None:
-                proposal_id = parsed_id
-        index += 1
-    if collecting:
-        new_text = "\n".join(parts)
-    return _proposal_from_fields(
-        move, proposal_id, type_name, target, new_text
-    )
+        parsed_id = _labeled(stripped, "Proposal ID")
+        if parsed_id is not None:
+            if proposal_id is not None and proposal_id != parsed_id:
+                return None
+            proposal_id = parsed_id
+            continue
+        if mode != "applied":
+            continue
+        parsed_type = _labeled(stripped, "Type")
+        if parsed_type is not None:
+            if saw_type:
+                return None
+            saw_type = True
+            type_name = parsed_type
+            continue
+        parsed_target = _labeled(stripped, "Target Rule ID")
+        if parsed_target is not None:
+            if saw_target:
+                return None
+            saw_target = True
+            target = parsed_target
+    return _proposal_from_fields(move, proposal_id, type_name, target)
 
 
 def _approved_rule_changes(transcript: str) -> list[Proposal] | None:
@@ -882,6 +857,11 @@ def _baseline_rules(config: GameConfig) -> list[Rule] | None:
     return adjusted
 
 
+def _rule_identity(rules: list[Rule]) -> list[tuple[str, str]]:
+    """Rule id and status. Prose stays in rules.jsonl."""
+    return [(rule.rule_id, rule.status.value) for rule in rules]
+
+
 def _replayed_rules(
     baseline: list[Rule], transcript: str | None
 ) -> list[Rule] | None:
@@ -926,13 +906,13 @@ def _rules_boundary_problem(
     expected = _replayed_rules(baseline, transcript)
     if expected is None:
         return (
-            "transcript rule changes could not be replayed, so a repeal "
-            "saved ahead of game_state cannot be ruled out"
+            "transcript rule changes could not be replayed, so the "
+            "snapshot was not verified as a saved boundary"
         )
-    if expected != rules:
+    if _rule_identity(expected) != _rule_identity(rules):
         return (
-            "rules.jsonl does not match the initial ruleset replayed "
-            "through the transcript; a repeal or other rule change was "
+            "rules.jsonl rule ids do not match the transcript replayed "
+            "onto the initial ruleset; a repeal or other rule change was "
             "saved ahead of game_state"
         )
     return None
@@ -943,13 +923,13 @@ def _classify(contents: Mapping[str, bytes]) -> CheckpointRecord:
 
     A resumable checkpoint is config, game_state, and rules.jsonl that
     validate and agree: proposal rule ids are below next_proposal_id,
-    rules.jsonl matches the initial ruleset plus transcript replay,
-    rules.md matches a fresh render when it is present, and the
-    transcript does not show a resolved turn that game_state never
-    saved. Anything else is diagnostic-only. Notes record residue that
-    does not by itself make the saved boundary unsafe. Replay reads the
-    repository initial ruleset; without that file the snapshot is not
-    claimed resumable.
+    rules.jsonl has the same rule ids and statuses as the initial
+    ruleset plus transcript replay, rules.md matches a fresh render
+    when it is present, and the transcript does not show a resolved
+    turn that game_state never saved. Anything else is diagnostic-only.
+    Notes record residue that does not by itself make the saved boundary
+    unsafe. Replay reads the repository initial ruleset; without that
+    file the snapshot is not claimed resumable.
     """
     reasons: list[str] = []
     notes: list[str] = []

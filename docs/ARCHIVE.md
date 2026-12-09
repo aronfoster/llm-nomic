@@ -153,17 +153,18 @@ A snapshot is resumable only when all of the following hold:
 - Every numeric rule id of 301 or higher is strictly below
   `next_proposal_id`. A rule id that has not been consumed means
   `rules.jsonl` was saved ahead of `game_state.json`.
-- `rules.jsonl` equals the repository initial ruleset after the same
-  rule 208 target-score substitution game creation applies, then after
-  every transcript turn whose vote passed and whose judge approved.
-  Replay uses the revised submission when the transcript has one.
-  Failed votes, vetoes, withdrawals, and illegal proposals are not
-  applied. A repeal removes its target and does not add the proposal
-  id, so this replay is what catches rules saved after `save_rules` and
-  before the transcript and `game_state.json`. A missing initial
-  ruleset, or a passed and approved turn that cannot be parsed, is
-  diagnostic-only. A new-text value that contains a blank line cannot
-  be parsed and is diagnostic-only too.
+- `rules.jsonl` has the same rule ids and statuses as the repository
+  initial ruleset after the same rule 208 target-score substitution game
+  creation applies, then after every transcript turn whose vote passed
+  and whose judge approved. Replay uses the revised submission when the
+  transcript has one, and it does not read the rule prose back out of
+  the transcript. A multi-paragraph rule, or a line that starts with
+  `**` or `#`, stays resumable. Failed votes, vetoes, withdrawals, and
+  illegal proposals are not applied. A repeal removes its target and
+  does not add the proposal id, so this replay is what catches rules
+  saved after `save_rules` and before the transcript and
+  `game_state.json`. A missing initial ruleset, or a passed and approved
+  turn whose id, type, or target cannot be read, is diagnostic-only.
 - When `rules.md` is present, its bytes equal a fresh render of
   `rules.jsonl`. A missing `rules.md` is a note, not a failure; resume
   uses `rules.jsonl`.
