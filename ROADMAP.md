@@ -191,7 +191,8 @@ do not create a second game-state database.
   Document the format and reproducible commands.
 
 **P1a status:** implemented for review in
-[LN-15](https://foster.youtrack.cloud/issue/LN-15).
+[LN-15](https://foster.youtrack.cloud/issue/LN-15)
+([PR #155](https://github.com/aronfoster/llm-nomic/pull/155)).
 `python -m src.nomic_engine.archive` exports, verifies, and imports a
 sanitized zip. The format and commands are in
 [docs/ARCHIVE.md](docs/ARCHIVE.md). Drive upload remains P1b.
