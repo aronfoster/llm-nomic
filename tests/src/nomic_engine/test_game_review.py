@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -137,3 +140,20 @@ def test_sample_archive_verifies_and_review_cites_inventory() -> None:
             assert path == "manifest.json" or path in present
         assert any(path in present for path in paths)
     assert seen == set(CATEGORIES)
+
+
+def test_builder_imports_when_run_as_a_file() -> None:
+    """A direct run must resolve `src` without PYTHONPATH."""
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env["P3B_SAMPLE_IMPORT_CHECK"] = "1"
+    completed = subprocess.run(
+        [sys.executable, "tests/fixtures/game_review/build_sample.py"],
+        cwd=Path(__file__).resolve().parents[3],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert ARCHIVE.is_file()

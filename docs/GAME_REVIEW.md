@@ -136,8 +136,15 @@ The checked-in pair is a three-turn game built offline with fakes:
 - Review: [docs/examples/game_review/p3b-sample-review.md](examples/game_review/p3b-sample-review.md)
 - Builder: `tests/fixtures/game_review/build_sample.py`
 
-The builder uses in-process fakes. It does not call a model. The
-committed zip was exported with:
+The builder uses in-process fakes. It does not call a model. Run it
+from the repository root. The script puts that root on `sys.path`, so
+`PYTHONPATH` is not required:
+
+```bash
+python tests/fixtures/game_review/build_sample.py
+```
+
+The committed zip was exported with:
 
 ```bash
 python -m src.nomic_engine.archive export \

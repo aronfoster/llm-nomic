@@ -1,6 +1,7 @@
 """Build the offline P3b sample game and export its archive.
 
-Run from the repository root:
+Run from the repository root. This file puts that root on ``sys.path``
+before importing the engine, so ``PYTHONPATH`` is not required:
 
     python tests/fixtures/game_review/build_sample.py
 
@@ -22,18 +23,30 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from src.nomic_engine.data_models import (
+# E402: executing this file as a path puts tests/fixtures/game_review on
+# sys.path instead of the repository root, so `import src` fails. The
+# root has to be inserted before the first src import, and those imports
+# cannot move above this assignment. Drop the noqa if the builder is no
+# longer run as a file path.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.nomic_engine.data_models import (  # noqa: E402
     ChatMessage,
     JudgeType,
     ModelDefinition,
     ModelLibrary,
     PlayerConfig,
 )
-from src.nomic_engine.game_creator import create_game_files, load_initial_rules
-from src.nomic_engine.main import run_game, setup_logging
-from tests.scripted_client import ScriptedApiClient
+from src.nomic_engine.game_creator import (  # noqa: E402
+    create_game_files,
+    load_initial_rules,
+)
+from src.nomic_engine.main import run_game, setup_logging  # noqa: E402
+from tests.scripted_client import ScriptedApiClient  # noqa: E402
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = _REPO_ROOT
 OUTPUT = (
     REPO_ROOT / "tests" / "fixtures" / "game_review" / "p3b-sample.lnomic.zip"
 )
@@ -142,7 +155,9 @@ def main() -> None:
         game_dir = Path(temporary) / GAME_ID
         _build(game_dir)
         env = os.environ.copy()
-        env["PYTHONPATH"] = ".:src"
+        env["PYTHONPATH"] = os.pathsep.join(
+            (str(REPO_ROOT), str(REPO_ROOT / "src"))
+        )
         subprocess.run(
             [
                 sys.executable,
@@ -161,4 +176,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # P3B_SAMPLE_IMPORT_CHECK skips the build after imports succeed.
+    # The import-path test uses it so a direct run does not rewrite the
+    # committed archive.
+    if os.environ.get("P3B_SAMPLE_IMPORT_CHECK") == "1":
+        raise SystemExit(0)
     main()
