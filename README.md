@@ -19,6 +19,8 @@ This project runs full games of Nomic with any mix of human and LLM players. The
 
 - **[ARCHIVE.md](docs/ARCHIVE.md)** — Versioned local game archive: export, verify, and import.
 
+- **[GAME_REVIEW.md](docs/GAME_REVIEW.md)** — Offline checklist for reviewing an archive without running it or calling a model.
+
 - [Peter Suber’s original 1982 rules](http://legacy.earlham.edu/~peters/writing/nomic.htm) (external reference)
 
 ## Prerequisites
