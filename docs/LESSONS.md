@@ -57,7 +57,7 @@ work item; the register is the knowledge.
 
 | id | date | category | actor | status | linked |
 | --- | --- | --- | --- | --- | --- |
-| LL-001 | 2026-12-09 | judge ruling, prompt-design | judge, prompt (veto) | accepted | LN-18 |
+| LL-001 | 2026-12-09 | rule-interpretation, prompt-design | judge, prompt (veto) | accepted | LN-18 |
 | LL-002 | 2026-12-09 | prompt-design | prompt (judge scoring) | accepted | LN-18 |
 | LL-003 | 2026-12-09 | prompt-design | prompt (judge context) | open | LN-18 |
 
@@ -73,7 +73,7 @@ the repository.
 - date: 2026-12-09
 - turn / phase: turn 1 (proposal #301), resolution, judge veto
 - actor: judge; prompt (veto)
-- category: judge ruling, prompt-design
+- category: rule-interpretation, prompt-design
 - observation: Revised #301 amended Rule 202 so the turn reward is 3
   points for the adoption round and 10 from the next round. It also said
   turn rewards are "recorded" and credited simultaneously at the end of
@@ -175,9 +175,10 @@ the repository.
     vote completion, but the actual ruling used the pre-turn rule."
   - Same conflicting reading elsewhere: `ROADMAP.md` bug list (Low
     Priority, "Rules 107, 202, and 205 interaction ... contrary to
-    current interpretation") and PR #156 `docs/GAME_REVIEW.md` step 5
-    ("Do not apply that rule to ... the score of the turn that adopted
-    it").
+    current interpretation") and an earlier revision of PR #156
+    `docs/GAME_REVIEW.md` step 5 ("Do not apply that rule to ... the
+    score of the turn that adopted it"), fixed in 7ddff2b before #156
+    merged.
   - Prompt inclusion: `src/nomic_engine/llm/prompt_builder.py` puts an
     "=== ALL CURRENT RULES ===" block with every current rule into each
     player system message. The archive does not store the prompts that
