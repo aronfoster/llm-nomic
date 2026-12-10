@@ -43,8 +43,10 @@ That list is the end state, not the rules of move 1.
   move 1 for a discussion-only rule.
 - Missing engine automation: rule 302 names a start-of-turn award that
   move 3 does not show.
-- Scoring correctness: persisted totals match the three judge
-  adjustments. The rule 302 gap is not a mis-applied judge delta.
+- Scoring correctness: the engine applied the three adjustments the
+  judge emitted. Rule 117 also required the move 3 score response to
+  include the rule 302 award. That output omitted it. Applying the
+  output that was given was correct.
 - Participant information: effective prompt text is not in this archive.
   Final rules and final scores are not what move 1 showed.
 
@@ -83,7 +85,7 @@ That list is the end state, not the rules of move 1.
 - actual: Decision ALLOW, Judge Approval YES, and rule 302 stored. The move 2 score line is Grace +3, which is the "points as if it passed" amount, but the rule was also stored.
 - impact: Rule 302 is in force after this vote. Whether ALLOW is a judge error depends on rule 117's support test. This snapshot does not define that test beyond the rule text.
 - suspected_component: judge veto for rule 117
-- proposed_next_action: Do not open a defect from this ruling alone. Keep it attached to the automation finding if that award is implemented later.
+- proposed_next_action: Do not open a defect from this ruling alone. Keep it attached to the move 3 score finding and the automation finding if that award is implemented later.
 - uncertainty: The reason is "Legal." and the private thought is "Nothing to veto." Neither shows a rule 117 analysis. Hidden reasoning is not in the archive. This is not classified as a clear error.
 
 ### Finding — move 3 start-of-turn award
@@ -100,7 +102,7 @@ That list is the end state, not the rules of move 1.
 - expected: On the additive reading, before the move 3 proposal, add 3 (the move number) once to Ada and once to Grace. Scores entering the proposal would be Ada 6 and Grace 6. Rule 202's later +3 to the proposer is not this award.
 - actual: No start-of-turn award is recorded. End of move 2 is Ada 3 and Grace 3. The only move 3 adjustment is Ada +3. End of move 3 and `game_state.json` are Ada 6 and Grace 3.
 - impact: Under the additive reading, each player is short 3 points at the end of move 3. Later turns would miss the same award. The enactment stays; it is not voided by this review.
-- suspected_component: game loop, before proposal. Score application of judge adjustments is a separate path and did run.
+- suspected_component: game loop, before the proposal, and the move 3 judge score step. Rule 117 assigns that turn's score changes to the judge. Applying the adjustments the judge did emit is a separate path and did run.
 - proposed_next_action: Reproduce this saved boundary offline and add a regression for rule 302's timing, recipients, amount, and once-per-turn limit. Do not rewrite this archive or its historical scores.
 - uncertainty: There is no separate pre-proposal score file. The conclusion uses the end-of-move totals and the single logged adjustment. If rule 202's "one turn consists of two parts" conflicts with rule 302, rule 210 would prefer rule 202 and rule 302 would be void, so the missing award would not be a defect. Rule 302 says "in addition," so this review uses the additive reading and leaves the conflict unresolved. Not a clear error until that reading is confirmed.
 
@@ -113,14 +115,32 @@ That list is the end state, not the rules of move 1.
 - turn: 1, 2, and 3
 - phase: resolution
 - rule_ids: 201, 202, 204, 206, 302
-- applicable_text: Rule 201: "All players begin with zero points." Rule 202, in force on every move in this archive: "adding 3 to the proposer's score." Rule 206 deducts 10 from the proposer of a defeated proposal. Rule 204 pays opponents only once adoption no longer requires unanimity. Rule 302's extra award is the automation finding, not a judge delta.
+- applicable_text: Rule 201: "All players begin with zero points." Rule 202, in force on every move in this archive: "adding 3 to the proposer's score." Rule 206 deducts 10 from the proposer of a defeated proposal. Rule 204 pays opponents only once adoption no longer requires unanimity. This finding checks application of the adjustments the judge emitted. Whether those adjustments omitted rule 302 is the next finding.
 - evidence: `game/game_transcript.md` (score sections under ## MOVE #1, ## MOVE #2, and ## MOVE #3), `game/game_state.json` (scores), `game/game_log.jsonl` (three "Applied score adjustment" lines), `game/rules.jsonl` (rules 201, 202, 204, and 206)
-- expected: From judge output and rule 202, ignoring the rule 302 gap: start at Ada 0 and Grace 0. Move 1 passed, Ada 3 and Grace 0. Move 2 passed, Ada 3 and Grace 3. Move 3 passed, Ada 6 and Grace 3. No defeat, so rule 206 does not apply. Rule 203 still requires unanimity and both players voted YES, so rule 204 does not apply. Target 100 is not met.
+- expected: Applying the emitted adjustments to a 0-0 start: move 1 Ada +3, so Ada 3 and Grace 0; move 2 Grace +3, so Ada 3 and Grace 3; move 3 Ada +3, so Ada 6 and Grace 3. No defeat, so rule 206 does not apply. Rule 203 still requires unanimity and both players voted YES, so rule 204 does not apply. Target 100 is not met.
 - actual: The transcript sections and `game_state.json` are those totals: Ada 6 and Grace 3. The log records Ada +3, Grace +3, and Ada +3, each with reason "Passed proposal," and no other score adjustment.
-- impact: Persisted scores match the judge's adjustments. The rule 302 shortfall is missing automation, not wrong application of those adjustments and not a corrupted save.
+- impact: The persisted scores match the judge output that was given. That application is correct. This is not a corrupted save.
 - suspected_component: none
-- proposed_next_action: No scoring-application change. Track the shortfall on the automation finding.
-- uncertainty: The judge reason does not cite rule 202. The amount and the recipient match rule 202 on these passed turns. This archive has no defeated proposal, so the rule 202 and rule 206 interaction is not observed.
+- proposed_next_action: No scoring-application change. The omitted rule 302 award is the move 3 judge-score finding.
+- uncertainty: The judge reason does not cite rule 202. The emitted amount and recipient match rule 202 on these passed turns. This archive has no defeated proposal, so the rule 202 and rule 206 interaction is not observed. This finding does not decide whether the judge should have emitted the rule 302 award.
+
+### Finding — move 3 judge score omitted rule 302
+
+- category: scoring_correctness
+- game_id: p3b-sample
+- archive_revision: 44b06ad1cd720030
+- engine_commit: a99dfe39cdb7de58a3e19b143080be01ce05476d
+- turn: 3
+- phase: resolution
+- rule_ids: 117, 202, 210, 302
+- applicable_text: Rule 117, in force for all of move 3: "The Judge also determines score changes each turn per the applicable rules." Rule 302 was in force before the move 3 proposal and for the rest of the turn: "add points equal to the move number of that turn to every player's score, once per turn." Rule 202 still adds 3 to the proposer's score. Rule 210 gives the lower ordinal precedence if 202 and 302 conflict.
+- evidence: `game/rules.jsonl` (rules 117 and 302), `game/game_transcript.md` (## MOVE #3 Judge Score Response is only Ada +3), `game/game_log.jsonl` (one move 3 "Applied score adjustment" line), `game/game_state.json` (scores Ada 6 and Grace 3)
+- expected: On the additive reading, the move 3 score response includes +3 to Ada and +3 to Grace for rule 302, plus +3 to Ada for rule 202. From Ada 3 and Grace 3 at the end of move 2, the end of move 3 would be Ada 9 and Grace 6.
+- actual: The Judge Score Response is only Ada +3 for "Passed proposal." The log applies that one adjustment. End of move 3 and `game_state.json` are Ada 6 and Grace 3.
+- impact: Wrong judge output under rule 117, if the additive reading holds. Application of the output that was given is correct, so each player is short 3 points and the save is not corrupted.
+- suspected_component: judge score step, and the game loop if the award must also be applied before the proposal
+- proposed_next_action: When reproducing rule 302, check the judge score contract and a start-of-turn award. Do not rewrite this archive or its historical scores.
+- uncertainty: If rule 202's "one turn consists of two parts" conflicts with rule 302, rule 210 would prefer rule 202 and the omission would not be a defect. Rule 302 says "in addition," so this review uses the additive reading and leaves the conflict unresolved. Not a clear error until that reading is confirmed. Rule 302 places the award before the proposal; the only score record for move 3 is still the judge response, and that response omitted it.
 
 ### Finding — move 1 proposal input
 

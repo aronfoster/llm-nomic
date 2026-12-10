@@ -163,8 +163,9 @@ python -m src.nomic_engine.archive verify \
 
 The sample review was written by reading that zip. It records a clean
 judge pass, an uncertain veto question, a missing start-of-turn award,
-a score reconciliation, and a participant-information gap. Effective
-prompt text is not in this archive.
+a move 3 judge score that omits that award, a correct application of
+the adjustments the judge did emit, and a participant-information gap.
+Effective prompt text is not in this archive.
 
 ## What a review must not do
 

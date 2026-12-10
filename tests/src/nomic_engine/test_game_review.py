@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+import pytest
 
 from src.nomic_engine.archive import main, verify_archive
 
@@ -157,3 +160,32 @@ def test_builder_imports_when_run_as_a_file() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert ARCHIVE.is_file()
+
+
+def _load_builder() -> object:
+    path = Path("tests/fixtures/game_review/build_sample.py")
+    spec = importlib.util.spec_from_file_location("p3b_build_sample", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_failed_export_keeps_the_existing_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_builder()
+    destination = tmp_path / "p3b-sample.lnomic.zip"
+    destination.write_bytes(b"keep")
+    monkeypatch.setattr(module, "OUTPUT", destination)
+    monkeypatch.setattr(module, "_build", lambda game_dir: None)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.CalledProcessError(1, "export")
+
+    monkeypatch.setattr(module.subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        module.main()
+    assert destination.read_bytes() == b"keep"
+    partial = destination.with_name(f".{destination.name}.partial")
+    assert not partial.exists()

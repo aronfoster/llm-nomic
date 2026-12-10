@@ -147,10 +147,13 @@ def _build(game_dir: Path) -> None:
 
 
 def main() -> None:
-    """Create the sample game and export it with the archive CLI."""
+    """Create the sample game and export it with the archive CLI.
+
+    The committed zip is replaced only after export succeeds. A failed
+    build leaves the previous archive in place.
+    """
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    if OUTPUT.exists():
-        OUTPUT.unlink()
+    staged = OUTPUT.with_name(f".{OUTPUT.name}.partial")
     with tempfile.TemporaryDirectory(prefix="p3b-sample-") as temporary:
         game_dir = Path(temporary) / GAME_ID
         _build(game_dir)
@@ -158,21 +161,28 @@ def main() -> None:
         env["PYTHONPATH"] = os.pathsep.join(
             (str(REPO_ROOT), str(REPO_ROOT / "src"))
         )
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "src.nomic_engine.archive",
-                "export",
-                "--game-dir",
-                str(game_dir),
-                "--output",
-                str(OUTPUT),
-            ],
-            check=True,
-            cwd=REPO_ROOT,
-            env=env,
-        )
+        try:
+            if staged.exists() or staged.is_symlink():
+                staged.unlink()
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "src.nomic_engine.archive",
+                    "export",
+                    "--game-dir",
+                    str(game_dir),
+                    "--output",
+                    str(staged),
+                ],
+                check=True,
+                cwd=REPO_ROOT,
+                env=env,
+            )
+            os.replace(staged, OUTPUT)
+        finally:
+            if staged.exists() or staged.is_symlink():
+                staged.unlink()
 
 
 if __name__ == "__main__":
