@@ -207,7 +207,10 @@ class PromptBuilder:
         return "\n".join(formatted_lines)
 
     def _format_proposal(
-        self, proposal: Proposal, rules: list[Rule], player_name: str
+        self,
+        proposal: Proposal,
+        rules: list[Rule],
+        player_name: str | None,
     ) -> str:
         """
         Format a proposal into a PROPOSAL_BLOCK.
@@ -215,7 +218,10 @@ class PromptBuilder:
         Args:
             proposal: The proposal to format
             rules: All current rules (to find original text for amendments)
-            player_name: The current player (to mark if they're the proposer)
+            player_name: The player reading this block. When it matches
+                the proposer, the name is marked "(YOU)". None leaves
+                the proposer unmarked, which is what the judge context
+                uses.
 
         Returns:
             Formatted PROPOSAL_BLOCK string
@@ -233,9 +239,9 @@ class PromptBuilder:
         new_text = proposal.new_text or "N/A"
         rationale = proposal.rationale or "No rationale provided."
 
-        # Mark proposer as (YOU) if they're the current player
+        # (YOU) is for the player reading the block, never the judge.
         display_proposer = proposal.proposer_name
-        if proposal.proposer_name == player_name:
+        if player_name is not None and proposal.proposer_name == player_name:
             display_proposer = f"{proposal.proposer_name} (YOU)"
 
         return prompts.PROPOSAL_BLOCK.format(
@@ -835,14 +841,13 @@ class PromptBuilder:
 
         Produces the same content as the removed
         ``build_judge_context_message`` but as a raw string for embedding
-        directly in the system message.
+        directly in the system message. The proposer is not marked
+        "(YOU)"; that label is only for a player context.
         """
         rules_block = prompts.RULES_BLOCK.format(
             rules_text=self._format_rules(rules)
         )
-        proposal_block = self._format_proposal(
-            proposal, rules, proposal.proposer_name
-        )
+        proposal_block = self._format_proposal(proposal, rules, None)
         discussions_block = prompts.DISCUSSION_BLOCK.format(
             discussions_text=self._format_discussions(discussions)
         )
