@@ -357,7 +357,22 @@ Our architecture is built on these principles:
 
 ### HIGH PRIORITY
 
-- None
+- [LN-18](https://foster.youtrack.cloud/issue/LN-18): Fix judge prompts
+  that contradict the current game's ruleset. The current game's ruleset
+  is the only authority (see [docs/LESSONS.md](docs/LESSONS.md)).
+  - Judge scoring prompt: remove the SCORING SCOPE instruction that rule
+    changes "take effect on future turns only" (commit 49069b8). Under
+    Rules 107 and 205 an adopted change takes effect when the vote
+    completes, and Rule 202 puts the scoring step after the vote
+    (LL-002).
+  - Judge veto prompt: the "Supported Engine Capabilities" list is only
+    the voting flags. Reword it so the judge adopts a rule and
+    adjudicates unautomated mechanics by hand instead of vetoing them
+    (LL-001).
+  - Judge context: the proposal block labels the proposer "(YOU)"
+    (LL-003).
+  - Evidence: game `live-20261209-144151`, archive revision
+    `40e0dd469091f164`.
 
 ### Low Priority
 
