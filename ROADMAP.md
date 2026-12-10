@@ -289,6 +289,14 @@ synthetic archive. Store reviews separately alongside the game in Drive
 and reference actionable findings in LN. Independent review is useful
 for disputed rulings; avoid duplicate tickets.
 
+**P3b status:** the offline review checklist and a sample reviewed
+synthetic archive are implemented for review in
+[LN-16](https://foster.youtrack.cloud/issue/LN-16)
+([PR #156](https://github.com/aronfoster/llm-nomic/pull/156)).
+The procedure is in [docs/GAME_REVIEW.md](docs/GAME_REVIEW.md).
+Reviews stay outside the game archive. Drive storage of reviews remains
+with P1b.
+
 ### P4 — Gameplay-driven fixes and regression loop
 
 - Triage concrete findings into existing or new LN issues. Prioritize
