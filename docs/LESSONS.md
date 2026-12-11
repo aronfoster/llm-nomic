@@ -57,9 +57,9 @@ work item; the register is the knowledge.
 
 | id | date | category | actor | status | linked |
 | --- | --- | --- | --- | --- | --- |
-| LL-001 | 2026-12-09 | rule-interpretation, prompt-design | judge, prompt (veto) | accepted | LN-18 |
-| LL-002 | 2026-12-09 | prompt-design | prompt (judge scoring) | accepted | LN-18 |
-| LL-003 | 2026-12-09 | prompt-design | prompt (judge context) | open | LN-18 |
+| LL-001 | 2026-12-09 | rule-interpretation, prompt-design | judge, prompt (veto) | actioned | LN-18 |
+| LL-002 | 2026-12-09 | prompt-design | prompt (judge scoring) | actioned | LN-18 |
+| LL-003 | 2026-12-09 | prompt-design | prompt (judge context) | actioned | LN-18 |
 
 Source for all three: game `live-20261209-144151`, archive revision
 `40e0dd469091f164`, engine commit
@@ -126,7 +126,7 @@ the repository.
   rule and adjudicate unautomated mechanics by hand, reserving the veto
   for proposals that cannot be adjudicated at all.
 - linked LN issue: LN-18
-- status: accepted
+- status: actioned
 - review: Appendix A, Finding F1
 
 ---
@@ -200,7 +200,7 @@ the repository.
   review-procedure wording, so scoring follows the current game's
   ruleset (LN-18).
 - linked LN issue: LN-18
-- status: accepted
+- status: actioned
 - review: Appendix A, Findings F2 and F3
 
 ---
@@ -223,7 +223,7 @@ the repository.
 - proposed action: Stop marking the proposer "(YOU)" in the judge
   context (LN-18).
 - linked LN issue: LN-18
-- status: open
+- status: actioned
 - review: Appendix A, side note
 
 ---

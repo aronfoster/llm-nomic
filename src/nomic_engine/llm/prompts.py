@@ -64,11 +64,14 @@ JUDGE_VETO_TEMPLATE = """Review the proposal outcome.
 Current Engine Configuration:
 {dynamic_current_flags}
 
-Supported Engine Capabilities:
+Automated voting flags (not every mechanic the game can support):
 {dynamic_supported_flags}
 
-You should veto proposals that require engine capabilities that are not
-currently supported.
+Follow the current ruleset. If the engine cannot automate a mechanic
+but you can adjudicate it when scoring or maintaining state, adopt
+the rule and adjudicate it. Veto only a proposal that cannot be
+adjudicated at all. Do not veto only because a mechanic is absent
+from the voting flags above.
 
 Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
 1. "private_thoughts" (your reasoning for internal logging)
@@ -83,18 +86,11 @@ JUDGE_SCORE_TEMPLATE = """Assign score changes for this move.
 The proposal **{proposal_outcome}** the vote.
 
 Base your decision strictly on the current rules and the provided turn
-context (proposal, votes, and discussions). If no points should change,
-return an empty list for score_adjustments.
-
-SCORING SCOPE: Apply only rules that were in effect before this turn's
-proposal. Even if the proposal passed and its text introduces or modifies
-a scoring rule, do not apply it to this turn's point calculation; rule
-changes take effect on future turns only, never retroactively on the turn
-they were adopted.
-
-Example: If the passed proposal states "the proposer of any vote earns 500
-bonus points," that rule does NOT award 500 points this turn. Score this
-turn as if that rule does not yet exist.
+context (proposal, votes, and discussions). The rules block shows the
+rules before this vote. If the proposal passed and you did not veto
+it, the current rules decide whether it is already in effect for this
+scoring step. If no points should change, return an empty list for
+score_adjustments.
 
 Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
 1. "private_thoughts" (concise reasoning for the log)
@@ -112,6 +108,10 @@ Examples:
 
 JUDGE_MAINTAIN_STATE_TEMPLATE = """Review the rule change and determine
 if the game engine configuration needs to be updated.
+
+The rules block shows the rules before this vote. This proposal
+passed and was not vetoed. The current rules decide whether the
+adopted text is already in effect for this step.
 
 === RULE CHANGE SUMMARY ===
 Proposal Type: {proposal_type}

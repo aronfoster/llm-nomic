@@ -467,7 +467,7 @@ class TestJudgeVetoPromptIntegration:
             next_proposal_id=301,
         )
         msg = builder.build_judge_veto_prompt(game_state=game_state)
-        assert "Supported Engine Capabilities" in msg.content
+        assert "Automated voting flags" in msg.content
         assert "vote_mode (string)" in msg.content
         assert "Valid values:" in msg.content
         assert "unanimous" in msg.content
@@ -486,7 +486,9 @@ class TestJudgeVetoPromptIntegration:
             next_proposal_id=301,
         )
         msg = builder.build_judge_veto_prompt(game_state=game_state)
-        assert "engine capabilities" in msg.content
+        text = " ".join(msg.content.split())
+        assert "adopt the rule and adjudicate it" in text
+        assert "cannot be adjudicated at all" in text
 
     def test_veto_prompt_without_game_state(self) -> None:
         """Veto prompt works without game_state (backward compat)."""
@@ -495,7 +497,7 @@ class TestJudgeVetoPromptIntegration:
         builder = PromptBuilder()
         msg = builder.build_judge_veto_prompt()
         assert "No flags currently set." in msg.content
-        assert "Supported Engine Capabilities" in msg.content
+        assert "Automated voting flags" in msg.content
 
     def test_veto_prompt_with_majority_mode(self) -> None:
         """Judge veto prompt reflects current game flag state."""

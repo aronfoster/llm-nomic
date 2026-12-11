@@ -373,26 +373,27 @@ Our architecture is built on these principles:
 
 ### HIGH PRIORITY
 
-- [LN-18](https://foster.youtrack.cloud/issue/LN-18): Fix judge prompts
-  that contradict the current game's ruleset. The current game's ruleset
-  is the only authority (see [docs/LESSONS.md](docs/LESSONS.md)).
-  - Judge scoring prompt: remove the SCORING SCOPE instruction that rule
-    changes "take effect on future turns only" (commit 49069b8). Under
-    Rules 107 and 205 an adopted change takes effect when the vote
-    completes, and Rule 202 puts the scoring step after the vote
-    (LL-002).
-  - Judge veto prompt: the "Supported Engine Capabilities" list is only
-    the voting flags. Reword it so the judge adopts a rule and
-    adjudicates unautomated mechanics by hand instead of vetoing them
-    (LL-001).
-  - Judge context: the proposal block labels the proposer "(YOU)"
-    (LL-003).
+- Addressed. [LN-18](https://foster.youtrack.cloud/issue/LN-18): Judge
+  prompts follow the current ruleset. The current game's ruleset is
+  the only authority (see [docs/LESSONS.md](docs/LESSONS.md)).
+  - Judge scoring prompt: the SCORING SCOPE instruction (commit
+    49069b8) is removed. The rules block is the pre-vote snapshot.
+    The current rules decide whether an adopted change is already in
+    effect for that scoring step (Rules 107, 202, and 205; LL-002).
+    The state-maintenance prompt states the same fact, because it
+    reads that block.
+  - Judge veto prompt: voting flags are not the only mechanics the
+    game can support. The judge adopts a rule and adjudicates
+    unautomated mechanics, and vetoes only a proposal that cannot be
+    adjudicated at all (LL-001).
+  - Judge context: the proposal block no longer labels the proposer
+    "(YOU)" (LL-003).
   - Evidence: game `live-20261209-144151`, archive revision
-    `40e0dd469091f164`.
+    `40e0dd469091f164`. The archive and its scores are unchanged.
 
 ### Low Priority
 
-- Rules 107, 202, and 205 interaction: If players amend the base rules to allow newly-passed scoring rules to apply retroactively to the turn they were adopted (contrary to current interpretation), the judge scoring prompt would need updating to reflect this change. Currently the prompt explicitly instructs judges not to apply rule changes retroactively.
+- Rules 107, 202, and 205 interaction: an adopted change takes full effect at the completion of the vote that adopted it (Rules 107 and 205). Rule 202 scores after that vote, so a scoring change adopted this turn applies to this turn's score and does not apply before the vote. The judge scoring prompt follows the rules then in force and does not add a timing rule of its own. If 107, 202, or 205 are later amended, scoring follows the amended text.
 
 
 ## Future Work
