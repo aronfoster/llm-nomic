@@ -288,7 +288,9 @@ are reconstructed from the transcript, `game_state.json`, and the
 initial ruleset. The messages sent to each player and the judge were
 not recorded. The engine now appends one sanitized `PROMPT_INPUT`
 record per LLM call to `game_log.jsonl` (no credentials, tokens, auth
-headers, env values, or provider reasoning). See
+headers, env values, or provider reasoning). Repeated message text is
+stored once in that log; later copies cite its sha256, which keeps
+the file under the archive's 32 MiB limit for ordinary games. See
 [docs/EVIDENCE.md](docs/EVIDENCE.md) and
 [LN-19](https://foster.youtrack.cloud/issue/LN-19)
 ([PR #159](https://github.com/aronfoster/llm-nomic/pull/159)).

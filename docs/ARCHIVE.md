@@ -73,7 +73,7 @@ Only these game files are read:
 | `rules.jsonl` | Authoritative rules |
 | `rules.md` | Rendered rules, checked against `rules.jsonl` when present |
 | `game_transcript.md` | Human-readable history |
-| `game_log.jsonl` | Structured engine log. A game run with file logging also appends one `PROMPT_INPUT` record per LLM call: the messages sent, with secret canaries replaced by `[redacted]`. Logs from earlier engines have no such lines |
+| `game_log.jsonl` | Structured engine log. A game run with file logging also appends one `PROMPT_INPUT` record per LLM call: the messages sent, with secret canaries replaced by `[redacted]`. Repeated redacted message text is stored once per process; a later copy cites `content_sha256`. Logs from earlier engines have no such lines |
 | `token_usage.jsonl` | Per-call usage |
 | `memories/<Name>_MEMORY.md` | Game-local memory. `<Name>` is the participant name, including Unicode, apostrophes, and slashes. The path must stay under `memories/`, end in `_MEMORY.md`, and must not be absolute or contain `..`, a backslash, or a colon. Export refuses a memory file that cannot be stored that way instead of leaving it out |
 | `snapshots/<path>` | Game-local snapshot files. Each path segment is a letter or digit followed by letters, digits, `.`, `_`, or `-`, at most four segments deep |

@@ -312,6 +312,16 @@ def test_multi_turn_files_reconstruct_rules_scores_and_proposer(
     log_text = (game_dir / "game_log.jsonl").read_text(encoding="utf-8")
     assert CANARY not in log_text
     assert "Authorization:" not in log_text
+    prompt_bytes = sum(
+        len(line.encode("utf-8"))
+        for line in log_text.splitlines()
+        if "PROMPT_INPUT" in line
+    )
+    # This 2-turn game writes about 99 KiB of PROMPT_INPUT lines
+    # (about 4.5 KiB per call) and the ruleset marker 6 times.
+    # Logging every message in full was about 306 KiB and 22 copies.
+    assert prompt_bytes < 120_000
+    assert log_text.count("=== ALL CURRENT RULES ===") <= 8
 
     archive = export_game(game_dir, tmp_path / "evidence.lnomic.zip")
     manifest = verify_archive(archive)
@@ -416,6 +426,72 @@ def test_redact_two_private_key_blocks_keeps_the_text_between() -> None:
     redacted = redact_secret_canaries(f"{PEM_BLOCK}middle\n{PEM_BLOCK}")
     assert redacted == "[redacted]\nmiddle\n[redacted]\n"
     assert PEM_BODY not in redacted
+
+
+def test_prompt_input_stores_repeated_text_once_per_game_log(
+    tmp_path: Path,
+) -> None:
+    shared = "=== ALL CURRENT RULES ===\n" + ("rule\n" * 40)
+    for name in ("game-a", "game-b"):
+        game_dir = tmp_path / name
+        game_dir.mkdir()
+        with _file_log(game_dir):
+            for attempt, note in ((1, "one"), (2, "two")):
+                log_prompt_input(
+                    participant="Ada",
+                    call_type="propose",
+                    move_number=1,
+                    attempt=attempt,
+                    messages=[
+                        ChatMessage(role="system", content=shared),
+                        ChatMessage(role="user", content=note),
+                    ],
+                )
+        raw = (game_dir / "game_log.jsonl").read_text(encoding="utf-8")
+        assert raw.count("=== ALL CURRENT RULES ===") == 1
+        assert "one" in raw
+        assert "two" in raw
+        records = iter_prompt_inputs(raw)
+        assert records[0].messages[0].content == shared
+        assert records[1].messages[0].content == shared
+        assert (
+            records[0].messages[0].content_sha256
+            == records[1].messages[0].content_sha256
+        )
+        assert records[1].messages[1].content == "two"
+
+
+def test_prompt_repeat_without_stored_text_is_rejected() -> None:
+    digest = "ab" * 32
+    line = (
+        "PROMPT_INPUT "
+        '{"kind":"prompt_input","participant":"Ada",'
+        '"call_type":"propose","move_number":1,"attempt":1,'
+        '"messages":[{"role":"user","content_sha256":"' + digest + '"}]}'
+    )
+    with pytest.raises(ValueError) as caught:
+        iter_prompt_inputs(line)
+    message = str(caught.value)
+    assert "not stored" in message
+    assert digest not in message
+
+
+def test_setup_logging_enables_prompt_input_capture(tmp_path: Path) -> None:
+    game_dir = tmp_path / "level-game"
+    game_dir.mkdir()
+    prompt_logger = logging.getLogger("src.nomic_engine.llm.prompt_input_log")
+    with _file_log(game_dir):
+        assert prompt_logger.isEnabledFor(logging.INFO)
+        log_prompt_input(
+            participant="Ada",
+            call_type="propose",
+            move_number=1,
+            attempt=1,
+            messages=[ChatMessage(role="user", content="visible-to-the-log")],
+        )
+    log_text = (game_dir / "game_log.jsonl").read_text(encoding="utf-8")
+    assert "PROMPT_INPUT" in log_text
+    assert "visible-to-the-log" in log_text
 
 
 def test_retry_records_each_attempt(tmp_path: Path) -> None:

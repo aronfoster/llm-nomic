@@ -109,11 +109,27 @@ is `PROMPT_INPUT ` plus one JSON object:
   "move_number": 1,
   "attempt": 1,
   "messages": [
-    {"role": "system", "content": "..."},
-    {"role": "user", "content": "..."}
+    {
+      "role": "system",
+      "content": "...",
+      "content_sha256": "<64 lowercase hex digits>"
+    },
+    {
+      "role": "user",
+      "content_sha256": "<64 lowercase hex digits>"
+    }
   ]
 }
 ```
+
+`content_sha256` is the SHA-256 of the redacted text. `content` is
+present the first time that text is written to this `game_log.jsonl`
+in the current process. A later message with the same text omits
+`content` and keeps the hash. Fill it from the earlier message in
+this file with that hash. `iter_prompt_inputs` does that, and every
+record it returns has `content` set. A repeat with no earlier copy
+is a broken log. A new process writes the text again the next time
+it appears, so a resumed game stays readable on its own.
 
 `participant` is the player name, or `Judge`. `call_type` is one of
 `propose`, `discuss`, `revise`, `vote`, `judge_veto`, `judge_score`,
@@ -127,9 +143,10 @@ The player system message includes `=== GAME STATE ===` (move, scores,
 turn order) and `=== ALL CURRENT RULES ===`. The judge system message
 includes the rules, the proposal (with `**Proposer:**`), discussions,
 votes, and `=== SCORES ===`. Those blocks are the public facts the
-call received. Read them from the record. Do not reconstruct them from
-the final transcript and then treat that reconstruction as what was
-sent.
+call received. Read them from the record, filling an omitted
+`content` from the earlier message with the same `content_sha256`.
+Do not reconstruct them from the final transcript and then treat
+that reconstruction as what was sent.
 
 **Sanitization.** The logged copy replaces secret canaries with
 `[redacted]`. Bearer tokens, `sk-` / `sk-ant-` / `sk-proj-` keys,
@@ -146,8 +163,20 @@ only when it was already part of the sent history. A match that
 survives redaction still fails `export` and `verify`, because those
 commands scan `game_log.jsonl`.
 
+**Size.** `export` and `verify` refuse one file over 32 MiB, and a
+refusal leaves no archive. Logging every message in full on every
+call repeats the ruleset and the standing instructions often enough
+that a long game can hit that limit after the game is over. The log
+stores each distinct redacted message once per process and cites the
+hash after that. What still grows is text that actually changed.
+Unique prompt text that itself exceeds 32 MiB still cannot be
+archived.
+
 **Older games.** A log with no `PROMPT_INPUT` line has no effective
-input. Absence is missing evidence, not an empty prompt.
+input. Absence is missing evidence, not an empty prompt. A
+`PROMPT_INPUT` line from a build that stored `content` on every
+message and no `content_sha256` does not match this record. Those
+lines were never in a released archive.
 
 **Deferred.** Human turns have no model call; the console text a human
 saw is still only in the process output. Capturing it is a separate
