@@ -256,13 +256,49 @@ class TestPromptBuilder(unittest.TestCase):
         self.assertIn("score_adjustments", message.content)
         self.assertIn("OUTPUT REQUIREMENTS", message.content)
         self.assertIn("PASSED", message.content)
-        self.assertIn("current rules", message.content)
+        text = " ".join(message.content.split())
+        self.assertIn(
+            "The rules block shows the rules before this vote.",
+            text,
+        )
+        self.assertIn(
+            "If the proposal passed and you did not veto it, the "
+            "current rules decide whether it is already in effect "
+            "for this scoring step.",
+            text,
+        )
         self.assertNotIn("SCORING SCOPE", message.content)
         self.assertNotIn("future turns only", message.content)
         failed = self.builder.build_judge_score_prompt(proposal_passed=False)
+        failed_text = " ".join(failed.content.split())
         self.assertIn("FAILED", failed.content)
+        self.assertIn(
+            "The rules block shows the rules before this vote.",
+            failed_text,
+        )
         self.assertNotIn("SCORING SCOPE", failed.content)
         self.assertNotIn("future turns only", failed.content)
+
+    def test_maintain_state_prompt_states_rules_block_is_pre_vote(self):
+        """State maintenance reads the same pre-vote rules block."""
+
+        message = self.builder.build_judge_maintain_state_prompt(
+            proposal=self.proposal,
+            original_rule_text="Players gain 1 point.",
+            new_rule_text="Players gain 2 points.",
+            game_state=self.game_state,
+        )
+
+        text = " ".join(message.content.split())
+        self.assertIn(
+            "The rules block shows the rules before this vote.",
+            text,
+        )
+        self.assertIn("This proposal passed and was not vetoed.", text)
+        self.assertIn(
+            "whether the adopted text is already in effect",
+            text,
+        )
 
     def test_format_discussions_empty(self):
         """Test that _format_discussions handles empty discussion lists."""

@@ -86,9 +86,11 @@ JUDGE_SCORE_TEMPLATE = """Assign score changes for this move.
 The proposal **{proposal_outcome}** the vote.
 
 Base your decision strictly on the current rules and the provided turn
-context (proposal, votes, and discussions). The current rules decide
-when an adopted change takes effect. If no points should change,
-return an empty list for score_adjustments.
+context (proposal, votes, and discussions). The rules block shows the
+rules before this vote. If the proposal passed and you did not veto
+it, the current rules decide whether it is already in effect for this
+scoring step. If no points should change, return an empty list for
+score_adjustments.
 
 Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
 1. "private_thoughts" (concise reasoning for the log)
@@ -106,6 +108,10 @@ Examples:
 
 JUDGE_MAINTAIN_STATE_TEMPLATE = """Review the rule change and determine
 if the game engine configuration needs to be updated.
+
+The rules block shows the rules before this vote. This proposal
+passed and was not vetoed. The current rules decide whether the
+adopted text is already in effect for this step.
 
 === RULE CHANGE SUMMARY ===
 Proposal Type: {proposal_type}

@@ -361,9 +361,11 @@ Our architecture is built on these principles:
   prompts follow the current ruleset. The current game's ruleset is
   the only authority (see [docs/LESSONS.md](docs/LESSONS.md)).
   - Judge scoring prompt: the SCORING SCOPE instruction (commit
-    49069b8) is removed. Under Rules 107 and 205 an adopted change
-    takes effect when the vote completes, and Rule 202 puts the
-    scoring step after the vote (LL-002).
+    49069b8) is removed. The rules block is the pre-vote snapshot.
+    The current rules decide whether an adopted change is already in
+    effect for that scoring step (Rules 107, 202, and 205; LL-002).
+    The state-maintenance prompt states the same fact, because it
+    reads that block.
   - Judge veto prompt: voting flags are not the only mechanics the
     game can support. The judge adopts a rule and adjudicates
     unautomated mechanics, and vetoes only a proposal that cannot be
