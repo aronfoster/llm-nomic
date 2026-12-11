@@ -42,6 +42,7 @@ from src.nomic_engine.llm.prompt_input_log import (
 )
 from src.nomic_engine.llm.retry_helper import llm_retry_loop
 from src.nomic_engine.main import run_game, setup_logging
+from src.nomic_engine.secret_canaries import redact_secret_canaries
 from tests.scripted_client import ScriptedApiClient
 
 SCRIPTED_MODEL = ModelDefinition(
@@ -52,6 +53,14 @@ SCRIPTED_MODEL = ModelDefinition(
 )
 PLAYERS = ("Ada", "Grace")
 CANARY = "sk-ant-api03-CANARYVALUE99"
+PEM_BODY = "MIIEowIBAAKCAQEAnotarealsecretkeybodyXXXX"
+PEM_TAIL = "YWJj"
+PEM_BLOCK = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    f"{PEM_BODY}\n"
+    f"{PEM_TAIL}\n"
+    "-----END RSA PRIVATE KEY-----\n"
+)
 ENV_SECRET = "OPENAI_API_KEY=placed-in-the-prompt"
 BEARER = "Authorization: Bearer tokentokenvalue"
 RULE_202 = "One turn consists of two parts"
@@ -321,7 +330,8 @@ def test_prompt_input_redacts_canaries_and_archive_accepts_the_log(
     _make_game(game_dir)
     original = (
         f"rule text\n{CANARY}\n{ENV_SECRET}\n{BEARER}\n"
-        "-----BEGIN RSA PRIVATE KEY-----\n"
+        f"{PEM_BLOCK}"
+        "after the key\n"
     )
     message = ChatMessage(role="user", content=original)
     with _file_log(game_dir):
@@ -339,6 +349,9 @@ def test_prompt_input_redacts_canaries_and_archive_accepts_the_log(
     assert "placed-in-the-prompt" not in log_text
     assert "Bearer" not in log_text
     assert "PRIVATE KEY" not in log_text
+    assert PEM_BODY not in log_text
+    assert PEM_TAIL not in log_text
+    assert "after the key" in log_text
     assert "[redacted]" in log_text
 
     records = iter_prompt_inputs(log_text)
@@ -356,6 +369,53 @@ def test_prompt_input_redacts_canaries_and_archive_accepts_the_log(
         logged = zipped.read("game/game_log.jsonl")
     assert b"[redacted]" in logged
     assert CANARY.encode() not in logged
+    assert PEM_BODY.encode() not in logged
+    assert PEM_BODY.encode() not in blob
+
+
+def test_redact_removes_entire_private_key_block() -> None:
+    redacted = redact_secret_canaries(f"before\n{PEM_BLOCK}after\n")
+    assert redacted == "before\n[redacted]\nafter\n"
+    assert PEM_BODY not in redacted
+    assert PEM_TAIL not in redacted
+    assert "PRIVATE KEY" not in redacted
+
+
+def test_redact_removes_private_key_body_when_end_line_is_missing() -> None:
+    text = (
+        "before\n"
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        f"{PEM_BODY}\n"
+        f"{PEM_TAIL}\n"
+        "still public\n"
+    )
+    redacted = redact_secret_canaries(text)
+    assert PEM_BODY not in redacted
+    assert PEM_TAIL not in redacted
+    assert "PRIVATE KEY" not in redacted
+    assert redacted == "before\n[redacted]\nstill public\n"
+
+
+def test_redact_removes_encrypted_private_key_block() -> None:
+    text = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-Info: DES-EDE3-CBC,0123456789ABCDEF\n"
+        "\n"
+        f"{PEM_BODY}\n"
+        "-----END RSA PRIVATE KEY-----\n"
+    )
+    redacted = redact_secret_canaries(text)
+    assert redacted == "[redacted]\n"
+    assert PEM_BODY not in redacted
+    assert "0123456789ABCDEF" not in redacted
+    assert "ENCRYPTED" not in redacted
+
+
+def test_redact_two_private_key_blocks_keeps_the_text_between() -> None:
+    redacted = redact_secret_canaries(f"{PEM_BLOCK}middle\n{PEM_BLOCK}")
+    assert redacted == "[redacted]\nmiddle\n[redacted]\n"
+    assert PEM_BODY not in redacted
 
 
 def test_retry_records_each_attempt(tmp_path: Path) -> None:

@@ -131,11 +131,16 @@ call received. Read them from the record. Do not reconstruct them from
 the final transcript and then treat that reconstruction as what was
 sent.
 
-**Sanitization.** The logged copy replaces the archive secret canaries
-(private keys, bearer tokens, `sk-` / `sk-ant-` / `sk-proj-` keys,
+**Sanitization.** The logged copy replaces secret canaries with
+`[redacted]`. Bearer tokens, `sk-` / `sk-ant-` / `sk-proj-` keys,
 GitHub and Slack tokens, AWS access-key ids, and provider
-`KEY=value` assignments) with `[redacted]`. The messages actually
-sent are not modified. The record has no auth headers, no environment
+`KEY=value` assignments are replaced where they match. A private-key
+PEM is removed as a whole block: the BEGIN line, the encoded body,
+and the END line. The archive scanner matches those delimiter lines
+only, so replacing the BEGIN line alone would leave a usable key and
+`export` would then accept the file. A BEGIN line with no END line
+still drops the following PEM body lines. The messages actually sent
+are not modified. The record has no auth headers, no environment
 values, and no provider reasoning tokens. Assistant text is included
 only when it was already part of the sent history. A match that
 survives redaction still fails `export` and `verify`, because those

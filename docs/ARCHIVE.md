@@ -87,13 +87,14 @@ config directories, auth headers, and notes dropped beside the game.
 Symlinks are refused rather than followed, including when an allowlisted
 name points outside the game directory.
 
-Included text is scanned for secret canaries (private keys, bearer
-tokens, `sk-` / `sk-ant-` / `sk-proj-` keys, GitHub and Slack tokens,
-AWS access-key ids, and `KEY=value` assignments for provider
-credentials). An `sk-` key must begin at a token boundary, so a word
-such as `task-specific` is not a key. A match refuses the export or
-verify. The error names the pattern and the archive path, not the
-matched text.
+Included text is scanned for secret canaries (private-key `BEGIN` and
+`END` lines, bearer tokens, `sk-` / `sk-ant-` / `sk-proj-` keys,
+GitHub and Slack tokens, AWS access-key ids, and `KEY=value`
+assignments for provider credentials). An `sk-` key must begin at a
+token boundary, so a word such as `task-specific` is not a key. A
+match refuses the export or verify. The error names the pattern and
+the archive path, not the matched text. Prompt logs redact a whole
+private-key block before that scan; see [EVIDENCE.md](EVIDENCE.md).
 
 ## manifest.json
 
