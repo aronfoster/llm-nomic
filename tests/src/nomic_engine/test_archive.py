@@ -319,6 +319,23 @@ def test_ordinary_words_are_not_openai_key_canaries(tmp_path: Path) -> None:
     assert manifest.checkpoint.kind == "resumable"
 
 
+def test_private_key_end_marker_refuses_export(tmp_path: Path) -> None:
+    game_dir = tmp_path / "pem-end"
+    _make_game(game_dir)
+    body = "MIIEowIBAAKCAQEAnotarealsecretkeybodyXXXX"
+    (game_dir / "game_transcript.md").write_text(
+        f"-----END RSA PRIVATE KEY-----\n{body}\n",
+        encoding="utf-8",
+    )
+    archive = tmp_path / "should-not-exist.lnomic.zip"
+    with pytest.raises(ArchiveError) as caught:
+        export_game(game_dir, archive)
+    message = str(caught.value)
+    assert "private-key" in message
+    assert body not in message
+    assert not archive.exists()
+
+
 def test_env_assignment_canary_refuses_export(tmp_path: Path) -> None:
     game_dir = tmp_path / "env-canary"
     _make_game(game_dir)

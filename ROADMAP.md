@@ -283,6 +283,22 @@ If necessary add minimal structured events/snapshots and sanitized
 prompt-input records; test them offline. No hidden chain-of-thought
 capture is required.
 
+**P3a status:** Rules, end-of-turn scores, turn order, and the proposer
+are reconstructed from the transcript, `game_state.json`, and the
+initial ruleset. The messages sent to each player and the judge were
+not recorded. The engine now appends one sanitized `PROMPT_INPUT`
+record per LLM call to `game_log.jsonl` (no credentials, tokens, auth
+headers, env values, or provider reasoning). Repeated message text is
+stored once in that log; later copies cite its sha256, which keeps
+the file under the archive's 32 MiB limit for ordinary games. See
+[docs/EVIDENCE.md](docs/EVIDENCE.md) and
+[LN-19](https://foster.youtrack.cloud/issue/LN-19)
+([PR #159](https://github.com/aronfoster/llm-nomic/pull/159)).
+Deferred: per-turn rules/score snapshot files (replay already yields
+them), human-console capture, and writing the pre-change rule text
+into the transcript's Original Text line. Prompt wording changes stay
+with LN-18.
+
 **P3b — Review workflow:** establish a repeatable Markdown review
 template/checklist with the four categories and a sample reviewed
 synthetic archive. Store reviews separately alongside the game in Drive

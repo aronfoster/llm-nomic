@@ -73,7 +73,7 @@ Only these game files are read:
 | `rules.jsonl` | Authoritative rules |
 | `rules.md` | Rendered rules, checked against `rules.jsonl` when present |
 | `game_transcript.md` | Human-readable history |
-| `game_log.jsonl` | Structured engine log |
+| `game_log.jsonl` | Structured engine log. A game run with file logging also appends one `PROMPT_INPUT` record per LLM call: the messages sent, with secret canaries replaced by `[redacted]`. Repeated redacted message text is stored once per process; a later copy cites `content_sha256`. Logs from earlier engines have no such lines |
 | `token_usage.jsonl` | Per-call usage |
 | `memories/<Name>_MEMORY.md` | Game-local memory. `<Name>` is the participant name, including Unicode, apostrophes, and slashes. The path must stay under `memories/`, end in `_MEMORY.md`, and must not be absolute or contain `..`, a backslash, or a colon. Export refuses a memory file that cannot be stored that way instead of leaving it out |
 | `snapshots/<path>` | Game-local snapshot files. Each path segment is a letter or digit followed by letters, digits, `.`, `_`, or `-`, at most four segments deep |
@@ -87,13 +87,14 @@ config directories, auth headers, and notes dropped beside the game.
 Symlinks are refused rather than followed, including when an allowlisted
 name points outside the game directory.
 
-Included text is scanned for secret canaries (private keys, bearer
-tokens, `sk-` / `sk-ant-` / `sk-proj-` keys, GitHub and Slack tokens,
-AWS access-key ids, and `KEY=value` assignments for provider
-credentials). An `sk-` key must begin at a token boundary, so a word
-such as `task-specific` is not a key. A match refuses the export or
-verify. The error names the pattern and the archive path, not the
-matched text.
+Included text is scanned for secret canaries (private-key `BEGIN` and
+`END` lines, bearer tokens, `sk-` / `sk-ant-` / `sk-proj-` keys,
+GitHub and Slack tokens, AWS access-key ids, and `KEY=value`
+assignments for provider credentials). An `sk-` key must begin at a
+token boundary, so a word such as `task-specific` is not a key. A
+match refuses the export or verify. The error names the pattern and
+the archive path, not the matched text. Prompt logs redact a whole
+private-key block before that scan; see [EVIDENCE.md](EVIDENCE.md).
 
 ## manifest.json
 
@@ -252,4 +253,6 @@ when that file's hash matches the manifest. Otherwise `model_id` in
 the repository copy of the initial ruleset in addition to the archived
 files. Google Drive upload is out of scope (P1b). The archive does not
 add a turn-phase file to the game directory; the checkpoint is computed
-from the files the engine already writes plus that ruleset.
+from the files the engine already writes plus that ruleset. Effective
+prompt inputs are recorded inside `game_log.jsonl`, not in a second
+state file. See [EVIDENCE.md](EVIDENCE.md).

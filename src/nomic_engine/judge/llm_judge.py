@@ -24,6 +24,7 @@ from ..llm.parsers import (
     parse_judge_score_response,
     parse_judge_veto_response,
 )
+from ..llm.prompt_input_log import PromptCall, log_prompt_input
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
 from ..usage_budget import (
@@ -257,6 +258,11 @@ class LLMJudge(BaseJudge):
                 action_description="deciding on a veto",
                 log_usage=lambda result: self._log_usage(result, "judge_veto"),
                 secondary_append=self._judge_turn_responses,
+                prompt_call=PromptCall(
+                    "Judge",
+                    "judge_veto",
+                    self._current_move_number,
+                ),
             )
         except RuntimeError:
             logger.error(
@@ -332,6 +338,11 @@ class LLMJudge(BaseJudge):
                     result, "judge_score"
                 ),
                 secondary_append=self._judge_turn_responses,
+                prompt_call=PromptCall(
+                    "Judge",
+                    "judge_score",
+                    self._current_move_number,
+                ),
             )
         except RuntimeError:
             logger.error(
@@ -418,6 +429,11 @@ class LLMJudge(BaseJudge):
                     result, "judge_maintain_state"
                 ),
                 secondary_append=self._judge_turn_responses,
+                prompt_call=PromptCall(
+                    "Judge",
+                    "judge_maintain_state",
+                    self._current_move_number,
+                ),
             )
         except RuntimeError:
             logger.error(
@@ -485,6 +501,13 @@ class LLMJudge(BaseJudge):
         messages = self.turn_history + [
             ChatMessage(role="user", content=update_prompt)
         ]
+        log_prompt_input(
+            participant="Judge",
+            call_type="memory_update",
+            move_number=self._current_move_number,
+            attempt=1,
+            messages=messages,
+        )
 
         try:
             result = self.api_client.get_completion(

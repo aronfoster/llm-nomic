@@ -32,6 +32,7 @@ from ..llm import (
     prompts,
 )
 from ..llm.parsers import ProposalResponse, RevisionResponse, VoteResponse
+from ..llm.prompt_input_log import PromptCall, log_prompt_input
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
 from ..usage_budget import (
@@ -229,6 +230,11 @@ class LLMPlayer(BasePlayer):
                 log_usage=lambda result: self._log_usage(result, "propose"),
                 post_parse_validator=post_parse_validator,
                 legality_retry_template=prompts.PROPOSE_LEGALITY_RETRY_TEMPLATE,
+                prompt_call=PromptCall(
+                    self.player_name,
+                    "propose",
+                    self._current_move_number,
+                ),
             )
         except RuntimeError:
             # All retries exhausted - raise RuntimeError (better to crash than
@@ -324,6 +330,11 @@ class LLMPlayer(BasePlayer):
                 actor_label=self.player_label,
                 action_description="thinking...",
                 log_usage=lambda result: self._log_usage(result, "discuss"),
+                prompt_call=PromptCall(
+                    self.player_name,
+                    "discuss",
+                    self._current_move_number,
+                ),
             )
         except RuntimeError:
             # All retries exhausted - return empty Discussion (abstain)
@@ -411,7 +422,14 @@ class LLMPlayer(BasePlayer):
                 action_description="thinking...",
                 log_usage=lambda result: self._log_usage(result, "vote"),
                 post_parse_validator=abstain_validator,
-                legality_retry_template=prompts.VOTE_ABSTAIN_FORBIDDEN_RETRY_TEMPLATE,
+                legality_retry_template=(
+                    prompts.VOTE_ABSTAIN_FORBIDDEN_RETRY_TEMPLATE
+                ),
+                prompt_call=PromptCall(
+                    self.player_name,
+                    "vote",
+                    self._current_move_number,
+                ),
             )
         except RuntimeError:
             # All retries exhausted
@@ -544,6 +562,11 @@ class LLMPlayer(BasePlayer):
                 log_usage=lambda result: self._log_usage(result, "revise"),
                 post_parse_validator=post_parse_validator,
                 legality_retry_template=prompts.REVISE_LEGALITY_RETRY_TEMPLATE,
+                prompt_call=PromptCall(
+                    self.player_name,
+                    "revise",
+                    self._current_move_number,
+                ),
             )
         except RuntimeError:
             # All retries exhausted - return original proposal (KEEP) as
@@ -627,6 +650,13 @@ class LLMPlayer(BasePlayer):
             update_prompt = prompts.MEMORY_UPDATE_PROMPT
         self.turn_history.append(
             ChatMessage(role="user", content=update_prompt)
+        )
+        log_prompt_input(
+            participant=self.player_name,
+            call_type="memory_update",
+            move_number=self._current_move_number,
+            attempt=1,
+            messages=self.turn_history,
         )
 
         try:

@@ -13,6 +13,7 @@ from ..usage_budget import (
     log_refused_attempts,
     observed_finish_reason,
 )
+from .prompt_input_log import PromptCall, log_prompt_input
 
 if TYPE_CHECKING:
     from .api_clients import ApiClientProtocol
@@ -35,6 +36,7 @@ def llm_retry_loop(
     secondary_append: list[ChatMessage] | None = None,
     post_parse_validator: Callable[[T], None] | None = None,
     legality_retry_template: str | None = None,
+    prompt_call: PromptCall | None = None,
 ) -> T:
     """Run a retry loop for an LLM action.
 
@@ -76,6 +78,9 @@ def llm_retry_loop(
             ``post_parse_validator`` raises ValueError. Must contain a
             ``{validation_error}`` placeholder. Falls back to
             ``retry_template`` when not provided.
+        prompt_call: When set, each attempt appends a sanitized
+            prompt-input record for these messages before the API call.
+            ``None`` skips that record.
 
     Returns:
         The value returned by ``parse_fn`` on the first successful attempt
@@ -93,6 +98,14 @@ def llm_retry_loop(
     for attempt in range(max_retries):
         print(f"\n{actor_label} is {action_description}...")
 
+        if prompt_call is not None:
+            log_prompt_input(
+                participant=prompt_call.participant,
+                call_type=prompt_call.call_type,
+                move_number=prompt_call.move_number,
+                attempt=attempt + 1,
+                messages=history,
+            )
         try:
             result = api_client.get_completion(history)
         except UsageBudgetExceeded as exc:

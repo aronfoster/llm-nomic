@@ -53,7 +53,12 @@ ruleset.
    in that checkout describe what the engine intended to send. They are
    not a copy of the messages this game sent. Cite them only as engine
    context, never as the effective input, unless the archive itself
-   contains that input.
+   contains that input. Games run with the P3a recorder store that
+   input in `game/game_log.jsonl` as `PROMPT_INPUT` lines. How to read
+   them, and how to reconstruct rules, scores, and the proposer from
+   the files that already existed, is in
+   [docs/EVIDENCE.md](EVIDENCE.md). An archive with no `PROMPT_INPUT`
+   line does not contain the effective input.
 
 5. Reconstruct the rules in force at each step from
    `game/game_transcript.md`. The ruleset in force in that game decides
@@ -68,8 +73,13 @@ ruleset.
    The final `rules_in_force` list and the final `game/rules.jsonl` are
    the end state. Quote rule text from `game/rules.jsonl` only when
    that text is the text that was in force at the step you are judging.
-   If a rule was amended or repealed later, use the transcript's record
-   of the earlier text.
+   If a rule was amended or repealed later, replay the transcript onto
+   the initial ruleset as described in
+   [docs/EVIDENCE.md](EVIDENCE.md). An adopted amend, repeal, or
+   transmute does not leave the replaced rule's previous text in an
+   Original Text line: that line is written after the old rule has
+   already been removed. The previous text is the initial ruleset, or
+   the New Text of the earlier turn that added it.
 
 6. Walk the four categories in the template for each turn. Phases in
    the engine log are proposal (`Step 1`), discussion (`Step 2`),
@@ -124,7 +134,8 @@ automation, and incorrect persisted state.
 
 **Participant information.** Did a player or the judge lack public
 information a human in that role would have had? Inspect the effective
-input when the archive contains it. Do not treat the final transcript
+input when the archive contains it. `PROMPT_INPUT` records in
+`game/game_log.jsonl` are that input. Do not treat the final transcript
 as that input, and do not require a participant to see information they
 should not see.
 
