@@ -198,6 +198,39 @@ class TestPromptBuilder(unittest.TestCase):
         self.assertIn("=== SCORES ===", content)
         self.assertIn("Alice: YES", content)
         self.assertIn("Charlie: NO", content)
+        self.assertIn("**Proposer:** Bob", content)
+        self.assertNotIn("(YOU)", content)
+
+    def test_judge_context_omits_you_while_player_vote_keeps_it(self):
+        """The judge context never labels the proposer (YOU).
+
+        A player context still does, when that player is the proposer.
+        """
+        judge_context = self.builder.build_judge_context_block(
+            rules=self.rules,
+            game_state=self.game_state,
+            proposal=self.proposal,
+            votes=self.votes,
+            discussions=self.discussions,
+        )
+        self.assertNotIn("(YOU)", judge_context)
+        self.assertIn("**Proposer:** Bob", judge_context)
+
+        proposer_vote = self.builder.build_vote_instruction(
+            proposal=self.proposal,
+            discussions=self.discussions,
+            rules=self.rules,
+            player_name="Bob",
+        )
+        other_vote = self.builder.build_vote_instruction(
+            proposal=self.proposal,
+            discussions=self.discussions,
+            rules=self.rules,
+            player_name="Alice",
+        )
+        self.assertIn("Bob (YOU)", proposer_vote.content)
+        self.assertNotIn("(YOU)", other_vote.content)
+        self.assertIn("**Proposer:** Bob", other_vote.content)
 
     def test_build_judge_veto_prompt_enforces_json(self):
         """Veto prompt should include format enforcement instructions."""
@@ -207,6 +240,11 @@ class TestPromptBuilder(unittest.TestCase):
         self.assertEqual(message.role, "user")
         self.assertIn("Review the proposal outcome", message.content)
         self.assertIn("OUTPUT REQUIREMENTS", message.content)
+        text = " ".join(message.content.split())
+        self.assertIn("adopt the rule and adjudicate it", text)
+        self.assertIn("cannot be adjudicated at all", text)
+        self.assertIn("not every mechanic the game can support", text)
+        self.assertNotIn("Supported Engine Capabilities", message.content)
 
     def test_build_judge_score_prompt_enforces_json(self):
         """Score prompt should include examples and JSON enforcement."""
@@ -218,6 +256,49 @@ class TestPromptBuilder(unittest.TestCase):
         self.assertIn("score_adjustments", message.content)
         self.assertIn("OUTPUT REQUIREMENTS", message.content)
         self.assertIn("PASSED", message.content)
+        text = " ".join(message.content.split())
+        self.assertIn(
+            "The rules block shows the rules before this vote.",
+            text,
+        )
+        self.assertIn(
+            "If the proposal passed and you did not veto it, the "
+            "current rules decide whether it is already in effect "
+            "for this scoring step.",
+            text,
+        )
+        self.assertNotIn("SCORING SCOPE", message.content)
+        self.assertNotIn("future turns only", message.content)
+        failed = self.builder.build_judge_score_prompt(proposal_passed=False)
+        failed_text = " ".join(failed.content.split())
+        self.assertIn("FAILED", failed.content)
+        self.assertIn(
+            "The rules block shows the rules before this vote.",
+            failed_text,
+        )
+        self.assertNotIn("SCORING SCOPE", failed.content)
+        self.assertNotIn("future turns only", failed.content)
+
+    def test_maintain_state_prompt_states_rules_block_is_pre_vote(self):
+        """State maintenance reads the same pre-vote rules block."""
+
+        message = self.builder.build_judge_maintain_state_prompt(
+            proposal=self.proposal,
+            original_rule_text="Players gain 1 point.",
+            new_rule_text="Players gain 2 points.",
+            game_state=self.game_state,
+        )
+
+        text = " ".join(message.content.split())
+        self.assertIn(
+            "The rules block shows the rules before this vote.",
+            text,
+        )
+        self.assertIn("This proposal passed and was not vetoed.", text)
+        self.assertIn(
+            "whether the adopted text is already in effect",
+            text,
+        )
 
     def test_format_discussions_empty(self):
         """Test that _format_discussions handles empty discussion lists."""
