@@ -21,6 +21,8 @@ This project runs full games of Nomic with any mix of human and LLM players. The
 
 - **[GAME_REVIEW.md](docs/GAME_REVIEW.md)** — Offline checklist for reviewing an archive without running it or calling a model.
 
+- **[EVIDENCE.md](docs/EVIDENCE.md)** — Where rules, scores, turn order, and the messages sent to each participant live in a game directory.
+
 - [Peter Suber’s original 1982 rules](http://legacy.earlham.edu/~peters/writing/nomic.htm) (external reference)
 
 ## Prerequisites

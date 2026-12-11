@@ -55,6 +55,7 @@ from .data_models import (
     ProposalType,
     Rule,
 )
+from .secret_canaries import SECRET_CANARIES
 from .utils.parsers import parse_rules_md
 
 FORMAT_VERSION: Literal[1] = 1
@@ -105,44 +106,6 @@ _LOG_MARKERS: tuple[tuple[LogStatus, str], ...] = (
     ("interrupted", "Game paused by soft interrupt."),
     ("failed", "Error during game execution"),
     ("failed", "Error during turn execution"),
-)
-
-_CANARIES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "private-key",
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    ),
-    (
-        "authorization-bearer",
-        re.compile(r"(?i)authorization:\s*bearer\s+\S+"),
-    ),
-    (
-        "openai-key",
-        re.compile(
-            r"(?<![A-Za-z0-9])" r"sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{8,}"
-        ),
-    ),
-    (
-        "github-token",
-        re.compile(r"(?:ghp_|github_pat_)[A-Za-z0-9_]{8,}"),
-    ),
-    (
-        "slack-token",
-        re.compile(r"xox[baprs]-[A-Za-z0-9\-]{8,}"),
-    ),
-    (
-        "aws-access-key",
-        re.compile(r"AKIA[0-9A-Z]{12,}"),
-    ),
-    (
-        "env-assignment",
-        re.compile(
-            r"(?im)^[ \t]*(?:export[ \t]+)?"
-            r"(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY|"
-            r"XAI_API_KEY|AWS_SECRET_ACCESS_KEY|ANTHROPIC_AUTH_TOKEN|"
-            r"CODEX_API_KEY|LLM_NOMIC_SECRET)\s*=\s*\S+"
-        ),
-    ),
 )
 
 
@@ -437,7 +400,7 @@ def _read_no_follow(path: Path, label: str) -> bytes:
 
 def _scan_text(label: str, data: bytes) -> None:
     text = data.decode("utf-8", errors="replace")
-    for name, pattern in _CANARIES:
+    for name, pattern in SECRET_CANARIES:
         if pattern.search(text):
             raise ArchiveError(f"secret canary matched in {label} ({name})")
 

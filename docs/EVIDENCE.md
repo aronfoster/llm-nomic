@@ -1,0 +1,152 @@
+# Evidence for a correctness review (LN-19)
+
+A reviewer of one game must be able to reconstruct, at each relevant
+turn and phase, the rules in force, every player's score, the turn
+order and current proposer, and the public information each participant
+was actually given. This note says where that evidence lives in the
+game directory and in an LN-15 archive. The review procedure is
+[GAME_REVIEW.md](GAME_REVIEW.md). The archive format is
+[ARCHIVE.md](ARCHIVE.md).
+
+`rules.jsonl`, `rules.md`, and `game_state.json` are the latest saved
+state. They are overwritten on each save. Per-turn facts come from
+replaying `game_transcript.md` and, for LLM calls made after this
+change, from `PROMPT_INPUT` lines in `game_log.jsonl`. There is no
+second state store. The `snapshots/` directory is allowlisted, and the
+engine does not write it.
+
+## Rules in force
+
+**Where.** End state: `game/rules.jsonl` (authoritative) and
+`game/rules.md` (a render of that file). Initial text: the ruleset
+named by `manifest.json` `ruleset.sha256`, which `verify` reads from
+`docs/rulesets/Nomic_Initial_Ruleset_v1.md` in the matching checkout.
+Per turn: `game/game_transcript.md`.
+
+**Replay.** Start from that initial ruleset, including the rule 208
+target-score substitution game creation applies when `target_score` is
+not 100. Walk `## MOVE #N` sections in order. A proposal with
+`**Vote Result:** PASSED` and `**Judge Approval:** YES` is adopted.
+Use the revised submission when the transcript has one. Apply `ADD`,
+`AMEND`, `REPEAL`, and `TRANSMUTE` the way the engine does: amend and
+transmute repeal the target and add the proposal id; repeal removes
+the target and does not add the proposal id. Failed votes, vetoes,
+withdrawals, and illegal proposals change nothing.
+
+Under the initial set, rules 107 and 205 put that change at the
+completion of the vote, and rule 202 scores after the vote. Phases
+before the vote (proposal, discussion, revision, voting) still use the
+rules from the previous completed move. The scoring step can use the
+rule just adopted. If 107, 202, or 205 have themselves been changed,
+follow the text then in force.
+
+**Gap.** The files do not store a per-turn rules snapshot. Replay is
+the record. One transcript field is easy to misread: for an adopted
+amend, repeal, or transmute, `**Original Text (Rule …):**` is looked
+up after the old rule has been removed, so the line is absent. The
+previous text is the initial ruleset, or the `**New Text:**` of the
+earlier turn that added it. A separate snapshot file is deferred. A
+transcript fix that writes the pre-change text is deferred with it;
+replay already recovers the text.
+
+## Scores
+
+**Where.** End of each completed move: `### Scores` in that move's
+transcript section, written after the adjustments are applied. Deltas:
+`### Judge Score Response` in the same section, and `Applied score
+adjustment:` lines in `game_log.jsonl`. Latest save: `scores` in
+`game_state.json`.
+
+**Replay.** The `### Scores` list is every player's total after that
+move's resolution. Scores change only in resolution, so proposal,
+discussion, revision, and voting use the previous move's totals.
+Before the first move, subtract that move's adjustments from its
+`### Scores`. Creation starts every player at 0, and the subtraction
+checks that without trusting the overwritten `game_state.json`.
+
+**Gap.** None that blocks a review. A per-turn score file would copy
+the transcript. It is deferred.
+
+## Turn order and proposer
+
+**Where.** `turn_order` and `current_player_name` in
+`game_state.json`. The player list in `config.yml` is the order game
+creation wrote into `turn_order`. Each completed move names its
+proposer on `**Proposer:**`. The label is the player name, then
+personality and model in parentheses. The name is the first token.
+
+**Replay.** The engine sets `turn_order` at creation and does not
+change it. Judge state updates can change flags and `target_score`.
+They do not change `turn_order`. The proposer of move N is that
+move's transcript line. After a non-victory save, `current_player_name`
+is the next proposer and `move_number` is the next move, because the
+turn advances before the save. On victory the turn does not advance,
+so `current_player_name` is still the player who just moved.
+
+**Gap.** None. The order is one stable list plus one proposer per
+move, not a history that has to be inferred from a changing list.
+
+## What each participant was given
+
+**Where this was missing.** `token_usage.jsonl` records the move,
+participant, call type, and token counts. It does not record the
+messages. `game_log.jsonl` recorded the model's raw reply
+(`Raw LLM response from …`) and not the request. `memories/` is what
+the model wrote afterward. Prompt files in the checkout are templates,
+not the text sent in that game. The sample archive in
+`tests/fixtures/game_review/` and the game behind
+[LESSONS.md](LESSONS.md) have no copy of the sent messages.
+
+**Where it lives now.** Each LLM call appends one INFO line to
+`game_log.jsonl`. The line is a logging JSON object whose `message`
+is `PROMPT_INPUT ` plus one JSON object:
+
+```json
+{
+  "kind": "prompt_input",
+  "participant": "Ada",
+  "call_type": "propose",
+  "move_number": 1,
+  "attempt": 1,
+  "messages": [
+    {"role": "system", "content": "..."},
+    {"role": "user", "content": "..."}
+  ]
+}
+```
+
+`participant` is the player name, or `Judge`. `call_type` is one of
+`propose`, `discuss`, `revise`, `vote`, `judge_veto`, `judge_score`,
+`judge_maintain_state`, `memory_update`. `attempt` starts at 1. A
+retry records the history sent on that attempt, including an earlier
+assistant reply when the engine appended one. `memory_update` is sent
+after the turn advances; its `move_number` is the move that just
+finished, because that is the conversation being sent.
+
+The player system message includes `=== GAME STATE ===` (move, scores,
+turn order) and `=== ALL CURRENT RULES ===`. The judge system message
+includes the rules, the proposal (with `**Proposer:**`), discussions,
+votes, and `=== SCORES ===`. Those blocks are the public facts the
+call received. Read them from the record. Do not reconstruct them from
+the final transcript and then treat that reconstruction as what was
+sent.
+
+**Sanitization.** The logged copy replaces the archive secret canaries
+(private keys, bearer tokens, `sk-` / `sk-ant-` / `sk-proj-` keys,
+GitHub and Slack tokens, AWS access-key ids, and provider
+`KEY=value` assignments) with `[redacted]`. The messages actually
+sent are not modified. The record has no auth headers, no environment
+values, and no provider reasoning tokens. Assistant text is included
+only when it was already part of the sent history. A match that
+survives redaction still fails `export` and `verify`, because those
+commands scan `game_log.jsonl`.
+
+**Older games.** A log with no `PROMPT_INPUT` line has no effective
+input. Absence is missing evidence, not an empty prompt.
+
+**Deferred.** Human turns have no model call; the console text a human
+saw is still only in the process output. Capturing it is a separate
+change, and the sample games under review are LLM participants.
+Changing what the judge or a player is shown, including the judge
+proposal label and the scoring-scope wording, stays with LN-18. This
+packet records the input the engine already builds.
