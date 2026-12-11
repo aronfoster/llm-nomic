@@ -46,52 +46,139 @@ desktop.
 Keep existing LN tickets and reconcile their scope and dependencies
 rather than opening duplicates.
 
-**P0a — First ChatGPT Business game on the Grok Bot VM.**
-The Sign in with ChatGPT open-source application route is implemented
-in three PRs awaiting independent review and integration:
+**P0a — First ChatGPT Business game on the Grok Bot VM, via Codex CLI.**
+Sign in with ChatGPT (`dynamic_agent_client`) is implemented and
+merged ([#149](https://github.com/aronfoster/llm-nomic/pull/149),
+[#150](https://github.com/aronfoster/llm-nomic/pull/150),
+[#151](https://github.com/aronfoster/llm-nomic/pull/151)). Keep that
+code. The live route is blocked for Aron's ChatGPT Business org:
+OpenAI returns `3p_delegated_access_policy_denied` even when the admin
+settings allow third-party plan use. Do not keep retrying that route
+for the first game.
 
-1. [#149](https://github.com/aronfoster/llm-nomic/pull/149): OAuth2
-   sign-in core; establish the credential lifecycle and redaction.
-2. [#150](https://github.com/aronfoster/llm-nomic/pull/150): ChatGPT-plan
-   Responses client; establish completion, error, usage and timeout
-   contracts against the accepted authentication core.
-3. [#151](https://github.com/aronfoster/llm-nomic/pull/151):
-   live_run openai-chatgpt-plan and docs/LIVE_RUN.md; establish the
-   integrated bounded game path. Review and merge in this order,
-   carrying upstream fixes forward. All three are High-tier changes
-   under LN-A-1; no self-merge. Do not make integration depend on the
-   Grok CLI workstream.
+The Codex CLI adapter is implemented and disabled by default
+([#154](https://github.com/aronfoster/llm-nomic/pull/154)). The first
+bounded game goes through OpenAI's official Codex CLI (`codex exec`)
+on the Codex login that already works on this plan. llm-nomic invokes
+that CLI as a subprocess. It does not borrow Codex's client id or
+tokens, and it does not read or copy Codex auth files.
+`create_api_client` refuses `openai_codex_cli` until
+`python -m src.nomic_engine.live_run openai-codex-cli` registers it,
+and the new-game picker does not offer `codex-cli`. The child
+environment is an allowlist. It does not inherit the caller's
+environment. `PATH` is `/usr/bin:/bin` plus the executable's directory
+and, when that file is a wrapper whose target lives elsewhere, the
+real interpreter's directory.
 
-The integrated branch includes both dependency heads and exercises a
-two-turn game with fake OAuth and Responses servers. The first real
-workspace sign-in and game on the Grok Bot VM are still pending.
+**Offline validation is done.** A fake executable records argv, cwd,
+env, and stdin. Tests do not start the real `codex` binary and do not
+make a network call. They cover a fresh process per call, the isolation
+flags (shell, unified exec, and Code Mode features set false), feature
+overrides limited to names from `codex features list` (a list that
+cannot be read refuses the run; the CLI 0.163.0 floor does not send
+`code_mode_mcp_result_dedup`), a
+config-warning `error` item that does not hide a later command item, a
+byte cap whose retained prefix cannot prove isolation stopping the game
+instead of retrying, no parent API keys, missing usage as unavailable,
+retry versus terminal auth, a tool item plus a 5xx stopping the game, a
+tool item that stays terminal when a byte cap cuts a later line inside
+a multi-byte character, an npm-style `#!/usr/bin/env node` wrapper whose
+`node` is found on the allowlisted child PATH, a relative Codex
+executable (or one found through a relative PATH entry) made absolute
+before the game directory is created, and a refusal before any process
+starts when a managed or requirements policy file is present or cannot
+be statted. A top-level `managed-config-<namespace>.json` is included:
+the home directory is listed by name, the file is not opened, and an
+existing directory that cannot be listed refuses the start. A missing
+home has no cache file. A per-call timeout
+whose retained stdout is not the whole stream stops the game instead of
+retrying. Exit 0 with an agent message and no `turn.completed` is a
+protocol error. A deadline that elapses during the feature probe does
+not count as a started `codex exec`. The cache refusal names the file
+and points at docs/LIVE_RUN.md.
+Preserve existing API-key modes without silent
+paid fallback. Exact-head CI and independent review still gate the merge.
 
-Before live execution, require offline fake-provider full-game and
-dry-run evidence, bounded retries and timeouts, isolated credentials,
-distinct game directories, logging, usage accounting, and clean refusal
-on auth/quota/network failures. Preserve existing API-key modes without
-silent paid fallback. Verify exact-head CI and independent review.
+The offline checks do not prove the real CLI's effective tool mode.
+`features.unified_exec=false` is ignored unless a managed requirement
+pins it false. A model catalog `tool_mode` of Code Mode only still
+registers `exec` and `wait`. A ChatGPT Business cloud requirements
+fetch happens inside `codex exec`, after the preflight, when no cache
+file is already on disk. The read-only sandbox still permits reads of
+`CODEX_HOME`. Rejecting the JSONL event afterward does not undo that
+read. macOS MDM preferences are not a file this check can see. An
+offline `codex features list` cannot prove that no command-capable
+tool will be exposed. Hiding the credential directory from tool
+subprocesses is filesystem isolation and is not in this repository.
+The options that do not copy auth are a separate OS user for the tool
+sandbox, a container whose mount namespace does not expose
+`CODEX_HOME` to tool processes, or a bind mount the sandbox cannot
+read. That choice is still Aron's, before the first live game.
 
-After merge, start ``login`` on the Grok Bot VM so that VM's browser
-opens the consent page. The SIWC loopback is
-``http://127.0.0.1:1455/auth/callback`` on the VM. Aron approves the
-sign-in in that browser (the coordinator hands him the box desktop for
-this step). The credential file stays on the VM
-(``~/.config/llm-nomic/``). Then run the documented dry-run and first
-bounded game on that same VM, following docs/LIVE_RUN.md. The target is
-the enabled ChatGPT Business plan without an API key. Confirm workspace
-credit settings and available included usage before starting. For a headless
-VM, forward port 1455 over SSH and open the printed URL in a browser
-that can reach the forwarded loopback. Record actual billing mode,
-model, completed turns, stop reason and sanitized usage in LN-3/LN-1.
-A dry-run or models-list response is not acceptance. The first live
-game does not depend on a ChatGPT Dot, Drive integration, or a sign-in
-on a personal desktop.
+**Live acceptance is outstanding.** It is Aron's manual steps on the
+Grok Bot VM, not a personal desktop and not a CI job. Before the first
+live game, decide whether that VM isolates `CODEX_HOME` so a tool
+subprocess cannot read it. The adapter will also refuse to start when
+a cloud requirements cache or other pinning policy file is already in
+the dedicated home. Codex 0.163.0 writes
+`cloud-config-bundle-cache.json` on a Business, Enterprise, or
+Education cloud-config fetch, and `--ephemeral` does not select the
+without-cache loader. If that file (or `cloud-requirements-cache.json`,
+or `managed-config-*`) appears after login and one real `codex exec`,
+stop. Do not delete it and do not copy auth into a temporary
+`CODEX_HOME`. Filesystem isolation of `CODEX_HOME` from tool
+subprocesses is the follow-up decision, and it is not implemented
+here. The commands are in docs/LIVE_RUN.md:
+
+1. Sign in on that VM. llm-nomic does not run this command and does not
+   read the auth file:
+
+   ```sh
+   mkdir -p "$HOME/.config/llm-nomic/codex-home"
+   CODEX_HOME="$HOME/.config/llm-nomic/codex-home" codex login
+   ```
+
+   Choose the ChatGPT account. Do not pass an API key. Do not point
+   `CODEX_HOME` at `~/.codex`.
+
+2. One real `codex exec` (a plan call, not llm-nomic `--dry-run`), then
+   list that `CODEX_HOME`. If `cloud-requirements-cache.json`,
+   `cloud-config-bundle-cache.json`, or `managed-config-*` is present,
+   stop. The live game waits on the filesystem-isolation decision
+   above. The command is in docs/LIVE_RUN.md, "Cloud cache check before
+   the live game".
+
+3. Dry run. It prints the plan, does not start `codex`, and creates no
+   game directory:
+
+   ```sh
+   python -m src.nomic_engine.live_run openai-codex-cli \
+     --codex-home "$HOME/.config/llm-nomic/codex-home" --dry-run
+   ```
+
+4. Capped bounded game on that same VM, only if step 2 did not find a
+   cloud cache:
+
+   ```sh
+   python -m src.nomic_engine.live_run openai-codex-cli \
+     --codex-home "$HOME/.config/llm-nomic/codex-home"
+   ```
+
+Record the model, completed turns, stop reason, and sanitized usage in
+LN-3/LN-1. A dry run is not acceptance. The game does not depend on a
+ChatGPT Dot, Drive, or a sign-in on a personal desktop.
+
+The Sign in with ChatGPT loopback
+(`http://127.0.0.1:1455/auth/callback`) is the other route. It stays
+implemented and blocked for this org. It is not the Codex login step,
+and forwarding port 1455 does not sign Codex in.
 
 **P0b — CLI context-isolation contract and offline harness.**
 Independent offline planning and fixture work can proceed without
-resuming the held Grok PRs. Before any live CLI trial, establish a
-shared adapter contract against the engine's API input path:
+resuming the held Grok PRs. The Codex adapter in P0a is the first
+implementation of this contract: offline tests pass, and a live
+`codex` binary has not been shown to honor every flag. Further CLI
+providers use the same contract against the engine's API input path:
 
 - One fresh stateless invocation per call: no session continuation,
   CLI memory, or resume. Engine-owned game memory remains authoritative.
@@ -116,25 +203,29 @@ from unverified provider-side behavior. If context isolation cannot be
 established, refuse live trial and retain only an eligible API path or
 omit that provider.
 
-**P0c — Grok CLI trial after P0a and P0b.** The existing LN-4/LN-14
+**P0c — Grok CLI trial remains on hold.** The existing LN-4/LN-14
 work and [#145](https://github.com/aronfoster/llm-nomic/pull/145) /
-[#147](https://github.com/aronfoster/llm-nomic/pull/147) are on hold,
-not abandoned. Leave the PRs open and untouched until the first OpenAI
-game succeeds. Then reconcile the adapter and bounded runner against
+[#147](https://github.com/aronfoster/llm-nomic/pull/147) stay open and
+untouched. They are not the path for the first game, and they are not
+the next packet. Codex CLI is the first-game path. Revisit Grok only
+after a bounded Codex game succeeds, then reconcile the adapter against
 P0b, including existing LN-10/11 and review findings. Do not assume
-earlier offline tests prove the real CLI contract. Require independent
-review, supported subscription eligibility and owner-authorized live
-trial by Aron. No silent paid fallback or credential extraction.
+earlier offline tests prove the real CLI contract. No silent paid
+fallback or credential extraction.
 
-**P0d — Additional CLI providers, conditional on a successful Grok
-trial.** Investigate Claude Code and Google's Antigravity CLI in
-separate small packets using the same contract, only through supported
-and eligible invocation/authentication mechanisms. Prove isolation,
-prompt fidelity, output/usage and budget compatibility independently
-for each. No assumption that subscriptions permit automated use; do
-not implement unsupported subscription sign-in or undocumented routes.
-Exclude any provider that cannot meet the contract unless an approved
-API path is available. Separately billed inference requires owner approval.
+**P0d — Claude Code, then Antigravity, offline.** Two small packets,
+in that order, while Grok stays on hold and while the live Codex game
+waits on Aron. Each provider is disabled by default and has to pass
+the same offline isolation proofs as the Codex adapter: a fake
+executable, no live CLI, no network call, fresh process per call,
+isolated HOME and cwd, no tools, MCP, hooks, or web, engine-owned
+prompt, and missing usage treated as unavailable. Only supported and
+eligible invocation and authentication mechanisms. No assumption that
+a subscription permits automated use. No unsupported sign-in and no
+undocumented routes. Exclude a provider that cannot meet the contract
+unless an approved API path is available. Separately billed inference
+requires owner approval. These packets do not wait on the held Grok
+PRs.
 
 **P0e — Later ChatGPT Dot VM and other host acceptance.** Preserve
 [LN-2](https://foster.youtrack.cloud/issue/LN-2) and
@@ -324,9 +415,20 @@ with P1b.
 
 ### Scheduling and completion
 
-P0a is the first delivery priority; P1a, P3 planning/fixtures and
-P0b contract planning are independent offline packets. Hold existing
-Grok CLI implementation until P0a succeeds. P1b access discovery can proceed without
+P0a is the first delivery priority. Offline Codex CLI validation is
+done in [#154](https://github.com/aronfoster/llm-nomic/pull/154) and
+the adapter stays disabled by default. Live acceptance is still Aron's
+`codex login`, one real `codex exec` that lists `CODEX_HOME` for a
+cloud cache, dry run, and capped game on the Grok Bot VM. If that
+cache is present, the game waits on filesystem isolation of
+`CODEX_HOME`. The Sign
+in with ChatGPT route stays in the tree and stays blocked by
+`3p_delegated_access_policy_denied`. P1a, P3 planning/fixtures and the
+rest of the P0b contract are independent offline packets. Grok CLI
+([#145](https://github.com/aronfoster/llm-nomic/pull/145) /
+[#147](https://github.com/aronfoster/llm-nomic/pull/147)) remains on
+hold. The next CLI packets are Claude Code, then Antigravity, each
+with the same offline isolation proofs. P1b access discovery can proceed without
 credentials being copied or new permissions being granted. The first P0a Grok Bot VM acceptance game need not wait for P1a; P2
 sample runs begin as soon as an eligible route and local capture are ready. P3/P4 repeat
 after each run. The PM should keep enough small, non-overlapping tickets
