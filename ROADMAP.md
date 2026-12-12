@@ -299,6 +299,16 @@ them), human-console capture, and writing the pre-change rule text
 into the transcript's Original Text line. Prompt wording changes stay
 with LN-18.
 
+**LN-20:** A swallowed `game_log.jsonl` write was still remembered as
+stored. Later `PROMPT_INPUT` lines cited that sha256 and omitted the
+text, and reading the log then failed every record. Addressed in
+[LN-20](https://foster.youtrack.cloud/issue/LN-20): a citation with
+no stored text is `unresolved_repeat` on that message, and the other
+records are still returned. A hash is not remembered when that log
+file is known not to have grown. Malformed prompt lines still fail
+the read. See
+[docs/EVIDENCE.md](docs/EVIDENCE.md).
+
 **P3b — Review workflow:** establish a repeatable Markdown review
 template/checklist with the four categories and a sample reviewed
 synthetic archive. Store reviews separately alongside the game in Drive

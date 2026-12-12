@@ -8,6 +8,12 @@ Repeated redacted message text is stored once per game log in this
 process. A later copy records ``content_sha256`` and omits ``content``.
 The full text stays reconstructable from the earlier line in that file.
 This keeps a long game's log under the archive's per-file size limit.
+
+A citation whose text is not in the file is an unresolved repeat on
+that message. The other records are still returned. A hash is not
+remembered when the game-log file is known not to have grown:
+``logging`` swallows a failed handler write and ``logger.info``
+still returns.
 """
 
 from __future__ import annotations
@@ -51,6 +57,10 @@ class PromptMessageRecord(BaseModel):
     ``content`` is omitted when this exact redacted text was already
     written to the same ``game_log.jsonl`` in this process.
     ``content_sha256`` is the SHA-256 of the redacted text either way.
+
+    ``unresolved_repeat`` is set by ``iter_prompt_inputs`` when this
+    hash has no stored text earlier in the log being read. It is not
+    written to ``game_log.jsonl``. ``content`` is then left unset.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -58,6 +68,7 @@ class PromptMessageRecord(BaseModel):
     role: str
     content: str | None = None
     content_sha256: str
+    unresolved_repeat: bool = False
 
     @model_validator(mode="after")
     def _hash_matches_stored_content(self) -> "PromptMessageRecord":
@@ -142,11 +153,21 @@ def log_prompt_input(
             attempt=attempt,
             messages=logged,
         )
+        before = _destination_sizes(destinations)
         logger.info(
             "%s",
-            PROMPT_INPUT_PREFIX + record.model_dump_json(exclude_none=True),
+            PROMPT_INPUT_PREFIX
+            + record.model_dump_json(
+                exclude_none=True,
+                exclude={"messages": {"__all__": {"unresolved_repeat"}}},
+            ),
         )
-        _remember_inlined(destinations, inlined)
+        # logger.info returns after Handler.handleError swallows a
+        # failed write. Skip hashes when the file is known not to
+        # have grown.
+        _remember_inlined(
+            _destinations_that_grew(destinations, before), inlined
+        )
     except Exception:
         logger.warning("failed to record prompt input")
 
@@ -158,12 +179,17 @@ def iter_prompt_inputs(log_text: str) -> list[PromptInputRecord]:
     ``PROMPT_INPUT``, or a raw line that is already that prefix plus
     JSON. Other lines are skipped. A message that omitted ``content``
     is filled from the earlier message in this text with the same
-    ``content_sha256``. The returned records all have ``content`` set.
+    ``content_sha256``. A message whose text was stored earlier in
+    this file is returned with ``content`` set and
+    ``unresolved_repeat`` false. A message that cites a hash with no
+    earlier text is returned with ``content`` unset and
+    ``unresolved_repeat`` true. Other messages and records are still
+    returned.
 
     Raises:
-        ValueError: A prompt-input line is not a valid record, or a
-            repeated message has no earlier full text in this log. The
-            error text does not include the line.
+        ValueError: A prompt-input line is not a valid record. The
+            error text does not include the line. A missing referent
+            is not this case.
     """
     found: list[PromptInputRecord] = []
     known: dict[str, str] = {}
@@ -213,6 +239,42 @@ def _needs_full_text(digest: str, destinations: tuple[str, ...]) -> bool:
     )
 
 
+def _destination_sizes(destinations: tuple[str, ...]) -> dict[str, int]:
+    """Byte size of each game log, skipping paths that cannot be read."""
+    sizes: dict[str, int] = {}
+    for path in destinations:
+        try:
+            sizes[path] = Path(path).stat().st_size
+        except OSError:
+            continue
+    return sizes
+
+
+def _destinations_that_grew(
+    destinations: tuple[str, ...], before: dict[str, int]
+) -> tuple[str, ...]:
+    """Paths that grew, plus paths whose size could not be read.
+
+    An unchanged size means the write is known not to have landed.
+    A path that could not be measured is kept, because that failure
+    is not known to be a short write.
+    """
+    grown: list[str] = []
+    for path in destinations:
+        start = before.get(path)
+        if start is None:
+            grown.append(path)
+            continue
+        try:
+            end = Path(path).stat().st_size
+        except OSError:
+            grown.append(path)
+            continue
+        if end > start:
+            grown.append(path)
+    return tuple(grown)
+
+
 def _remember_inlined(
     destinations: tuple[str, ...], digests: list[str]
 ) -> None:
@@ -227,18 +289,20 @@ def _expand_record(
     for message in record.messages:
         if message.content is not None:
             known.setdefault(message.content_sha256, message.content)
-            text = message.content
-        else:
-            try:
-                text = known[message.content_sha256]
-            except KeyError as exc:
-                raise ValueError(
-                    "prompt input repeats a message that was not stored"
-                ) from exc
+            messages.append(
+                message.model_copy(update={"unresolved_repeat": False})
+            )
+            continue
+        stored = known.get(message.content_sha256)
+        if stored is None:
+            messages.append(
+                message.model_copy(update={"unresolved_repeat": True})
+            )
+            continue
         messages.append(
             PromptMessageRecord(
                 role=message.role,
-                content=text,
+                content=stored,
                 content_sha256=message.content_sha256,
             )
         )

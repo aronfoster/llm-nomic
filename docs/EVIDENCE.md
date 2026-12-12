@@ -126,10 +126,30 @@ is `PROMPT_INPUT ` plus one JSON object:
 present the first time that text is written to this `game_log.jsonl`
 in the current process. A later message with the same text omits
 `content` and keeps the hash. Fill it from the earlier message in
-this file with that hash. `iter_prompt_inputs` does that, and every
-record it returns has `content` set. A repeat with no earlier copy
-is a broken log. A new process writes the text again the next time
-it appears, so a resumed game stays readable on its own.
+this file with that hash. `iter_prompt_inputs` does that. When the
+text is there, the message it returns has `content` set and
+`unresolved_repeat` false. When the hash has no stored text earlier
+in the file, that message is an unresolved repeat: `content` is
+null and `unresolved_repeat` is true.
+
+```json
+{
+  "role": "user",
+  "content_sha256": "<64 lowercase hex digits>",
+  "unresolved_repeat": true
+}
+```
+
+The on-disk line has no `unresolved_repeat` field. The reader sets
+it. Other messages in that record, and the other records in the
+file, are still returned. Do not treat an unresolved repeat as an
+empty prompt, and do not invent the missing text. A prompt line that
+is not a valid record still fails the read. The error does not
+include the line. A new process writes the text again the next time
+it appears, so a resumed game stays readable on its own. A hash is
+not treated as stored when this game-log file is known not to have
+grown, so a write the logging module swallowed is not cited by a
+later record.
 
 `participant` is the player name, or `Judge`. `call_type` is one of
 `propose`, `discuss`, `revise`, `vote`, `judge_veto`, `judge_score`,
@@ -145,8 +165,9 @@ includes the rules, the proposal (with `**Proposer:**`), discussions,
 votes, and `=== SCORES ===`. Those blocks are the public facts the
 call received. Read them from the record, filling an omitted
 `content` from the earlier message with the same `content_sha256`.
-Do not reconstruct them from the final transcript and then treat
-that reconstruction as what was sent.
+When that message is an unresolved repeat, the text is not in the
+log. Do not reconstruct a prompt from the final transcript and then
+treat that reconstruction as what was sent.
 
 **Sanitization.** The logged copy replaces secret canaries with
 `[redacted]`. Bearer tokens, `sk-` / `sk-ant-` / `sk-proj-` keys,
