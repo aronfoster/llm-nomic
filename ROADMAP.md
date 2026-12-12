@@ -302,7 +302,8 @@ with LN-18.
 **LN-20:** A swallowed `game_log.jsonl` write was still remembered as
 stored. Later `PROMPT_INPUT` lines cited that sha256 and omitted the
 text, and reading the log then failed every record. Addressed in
-[LN-20](https://foster.youtrack.cloud/issue/LN-20): a citation with
+[LN-20](https://foster.youtrack.cloud/issue/LN-20)
+([PR #160](https://github.com/aronfoster/llm-nomic/pull/160)): a citation with
 no stored text is `unresolved_repeat` on that message, and the other
 records are still returned. A hash is not remembered when that log
 file is known not to have grown. Malformed prompt lines still fail
