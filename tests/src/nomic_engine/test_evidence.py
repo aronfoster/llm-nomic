@@ -7,6 +7,7 @@ log the game process uses.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -452,6 +453,7 @@ def test_prompt_input_stores_repeated_text_once_per_game_log(
         assert "one" in raw
         assert "two" in raw
         records = iter_prompt_inputs(raw)
+        assert records == iter_prompt_inputs(raw)
         assert records[0].messages[0].content == shared
         assert records[1].messages[0].content == shared
         assert (
@@ -459,21 +461,143 @@ def test_prompt_input_stores_repeated_text_once_per_game_log(
             == records[1].messages[0].content_sha256
         )
         assert records[1].messages[1].content == "two"
+        assert "unresolved_repeat" not in raw
+        assert all(
+            message.content is not None and message.unresolved_repeat is False
+            for record in records
+            for message in record.messages
+        )
 
 
-def test_prompt_repeat_without_stored_text_is_rejected() -> None:
-    digest = "ab" * 32
-    line = (
-        "PROMPT_INPUT "
-        '{"kind":"prompt_input","participant":"Ada",'
-        '"call_type":"propose","move_number":1,"attempt":1,'
-        '"messages":[{"role":"user","content_sha256":"' + digest + '"}]}'
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _prompt_line(messages: list[dict[str, str]]) -> str:
+    payload = {
+        "kind": "prompt_input",
+        "participant": "Ada",
+        "call_type": "propose",
+        "move_number": 1,
+        "attempt": 1,
+        "messages": messages,
+    }
+    return "PROMPT_INPUT " + json.dumps(payload)
+
+
+def _with_content(role: str, content: str) -> dict[str, str]:
+    return {
+        "role": role,
+        "content": content,
+        "content_sha256": _sha256(content),
+    }
+
+
+def _hash_only(role: str, digest: str) -> dict[str, str]:
+    return {"role": role, "content_sha256": digest}
+
+
+def test_missing_prompt_referent_marks_that_message_only() -> None:
+    """A cited hash with no stored text does not fail the rest of the log.
+
+    The middle record repeats a message that is in the file and cites
+    one hash that is not. Only the missing citation is unresolved.
+    """
+    missing = "cd" * 32
+    log_text = "\n".join(
+        [
+            _prompt_line([_with_content("system", "rules in force")]),
+            _prompt_line(
+                [
+                    _hash_only("system", _sha256("rules in force")),
+                    _hash_only("user", missing),
+                ]
+            ),
+            _prompt_line([_with_content("user", "still readable")]),
+        ]
     )
-    with pytest.raises(ValueError) as caught:
-        iter_prompt_inputs(line)
+    records = iter_prompt_inputs(log_text)
+    assert [len(record.messages) for record in records] == [1, 2, 1]
+    assert records[0].messages[0].content == "rules in force"
+    assert records[0].messages[0].unresolved_repeat is False
+    resolved = records[1].messages[0]
+    assert resolved.content == "rules in force"
+    assert resolved.unresolved_repeat is False
+    unresolved = records[1].messages[1]
+    assert unresolved.content is None
+    assert unresolved.unresolved_repeat is True
+    assert unresolved.content_sha256 == missing
+    assert unresolved.role == "user"
+    assert records[2].messages[0].content == "still readable"
+    assert records[2].messages[0].unresolved_repeat is False
+
+
+def test_malformed_prompt_input_still_fails_the_read() -> None:
+    valid = _prompt_line([_with_content("user", "kept")])
+    log_text = valid + "\nPROMPT_INPUT {not-json}\n"
+    with pytest.raises(ValueError, match="failed validation") as caught:
+        iter_prompt_inputs(log_text)
     message = str(caught.value)
-    assert "not stored" in message
-    assert digest not in message
+    assert "kept" not in message
+    assert "not-json" not in message
+
+
+def test_swallowed_write_failure_does_not_cite_unstored_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A handler that swallows a failed write must not count as stored.
+
+    Python logging reports that failure with Handler.handleError and
+    then returns. The next record has to inline the text again.
+    """
+    game_dir = tmp_path / "full-disk"
+    game_dir.mkdir()
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    failed = {"once": False}
+
+    with _file_log(game_dir):
+        handler = _game_log_handler()
+        original = handler.emit
+
+        def emit(record: logging.LogRecord) -> None:
+            if not failed["once"]:
+                failed["once"] = True
+                try:
+                    raise OSError("disk full")
+                except OSError:
+                    handler.handleError(record)
+                return
+            original(record)
+
+        monkeypatch.setattr(handler, "emit", emit)
+        for attempt in (1, 2):
+            log_prompt_input(
+                participant="Ada",
+                call_type="propose",
+                move_number=1,
+                attempt=attempt,
+                messages=[
+                    ChatMessage(role="user", content="alpha-rules"),
+                ],
+            )
+
+    raw = (game_dir / "game_log.jsonl").read_text(encoding="utf-8")
+    records = iter_prompt_inputs(raw)
+    assert len(records) == 1
+    message = records[0].messages[0]
+    assert message.content == "alpha-rules"
+    assert message.unresolved_repeat is False
+    assert raw.count("PROMPT_INPUT") == 1
+    assert "alpha-rules" in raw
+
+
+def _game_log_handler() -> logging.FileHandler:
+    for handler in logging.getLogger().handlers:
+        filename = getattr(handler, "baseFilename", None)
+        if isinstance(filename, str) and filename.endswith("game_log.jsonl"):
+            if isinstance(handler, logging.FileHandler):
+                return handler
+    raise AssertionError("game log handler missing")
 
 
 def test_setup_logging_enables_prompt_input_capture(tmp_path: Path) -> None:
