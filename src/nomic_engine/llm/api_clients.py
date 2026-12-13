@@ -990,10 +990,12 @@ def observe_token_usage(
 
     Anthropic's ``input_tokens`` excludes cache writes and cache reads.
     Those stay on the usage record. The count returned here is the
-    official prompt total: uncached input plus both cache fields. If
-    either cache field is missing, the call is unavailable, not a zero
-    cache. OpenAI, xAI, and Google input totals already include cache
-    hits, so their cache fields are not added.
+    official prompt total: uncached input plus both cache fields. A
+    missing or null cache field is zero. The installed SDK types both
+    fields as optional and defaults them to null. A negative or
+    non-integer cache count makes the call unavailable. OpenAI, xAI,
+    and Google input totals already include cache hits, so their cache
+    fields are not added.
     """
     meta = _metadata_for_result(result, provider)
     input_tokens = meta["input_tokens"]

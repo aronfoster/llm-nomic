@@ -203,9 +203,11 @@ What that command bounds, and what it does not:
   summary, and a budget restored from `token_usage.jsonl` add those three.
   The log line keeps the raw split. OpenAI, xAI, and Google already include
   cache hits in the input total they report, so their cache fields are not
-  added again. An Anthropic line whose cache counts are missing or null is
-  unavailable, not a zero cache. A non-Anthropic line that has no cache
-  fields is still counted from its input and output.
+  added again. A missing or null Anthropic cache count is zero when input
+  and output were returned, so an older log line and a response that omits
+  the fields still count and a capped game can resume. A negative or
+  non-integer cache count is unavailable, not zero. A non-Anthropic line
+  that has no cache fields is still counted from its input and output.
 - Call and token totals are restored from `token_usage.jsonl` when a game is
   loaded, so a restart does not forget calls that were logged. A failed
   append can under-count only after a later restart; within the process the

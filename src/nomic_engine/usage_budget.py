@@ -11,7 +11,9 @@ the usage report, and a budget restored from this log add
 ``cache_creation_tokens`` and ``cache_read_tokens`` for that provider.
 The jsonl line keeps those counts separate. OpenAI, xAI, and Google
 input totals already include cache hits, so their cache fields are not
-added again. Missing Anthropic cache metadata is unavailable, not zero.
+added again. A missing or null Anthropic cache count is zero when
+input and output are present. A negative or non-integer cache count
+is unavailable, not zero.
 """
 
 from __future__ import annotations
@@ -37,8 +39,9 @@ _REPORT_NOTE = (
     "Anthropic input totals include cache write and cache read "
     "tokens. OpenAI, xAI, and Google input totals already include "
     "cache hits, so those cache fields are not added again. "
-    "An Anthropic row with missing cache metadata is unavailable, "
-    "not a zero cache."
+    "A missing or null Anthropic cache count is zero when input and "
+    "output are present. A negative or non-integer cache count is "
+    "unavailable, not zero."
 )
 
 
@@ -169,13 +172,27 @@ def _usable_token_count(value: object) -> int | None:
     """Return a non-negative int count, or None when the value is unusable.
 
     Booleans are rejected because ``bool`` is a subclass of ``int``.
-    None, other types, and negatives are unavailable, not zero.
+    Other types and negatives are unavailable, not zero. None is
+    unusable here; cache fields use ``_optional_cache_count`` instead.
     """
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     if value < 0:
         return None
     return value
+
+
+def _optional_cache_count(value: object) -> int | None:
+    """Return an Anthropic cache count, or None when it cannot be used.
+
+    None is the SDK default and the value of a missing jsonl key. That
+    is zero cache, not a reason to stop the game. A non-negative int is
+    used as reported, including an explicit zero. A bool, other type,
+    or negative is unusable.
+    """
+    if value is None:
+        return 0
+    return _usable_token_count(value)
 
 
 def anthropic_prompt_tokens(
@@ -187,11 +204,12 @@ def anthropic_prompt_tokens(
 
     The Messages API total is ``input_tokens`` plus
     ``cache_creation_input_tokens`` plus ``cache_read_input_tokens``.
-    ``input_tokens`` is only the uncached remainder. Both cache counts
-    must be present as non-negative ints, and zero is a real uncached
-    count. A missing, null, or negative cache count makes the total
-    unavailable, not a zero cache. The missing side is not filled in
-    as zero, and a known side is not added by itself. Returns None.
+    ``input_tokens`` is only the uncached remainder. A missing or null
+    cache count is zero, which is what the SDK stores when the API
+    omits the field. An explicit zero is the same total. A negative or
+    non-integer cache count is not coerced: the total is unavailable
+    and this returns None. A known cache integer is always added, even
+    when the other cache field was omitted.
 
     The nested ``cache_creation`` TTL breakdown is already included in
     ``cache_creation_input_tokens`` and is not added again. OpenAI, xAI,
@@ -200,8 +218,8 @@ def anthropic_prompt_tokens(
     ``prompt_token_count``, which includes ``cached_content``).
     """
     base = _usable_token_count(input_tokens)
-    created = _usable_token_count(cache_creation_tokens)
-    read = _usable_token_count(cache_read_tokens)
+    created = _optional_cache_count(cache_creation_tokens)
+    read = _optional_cache_count(cache_read_tokens)
     if base is None or created is None or read is None:
         return None
     return base + created + read
@@ -215,9 +233,11 @@ def _known_tokens(row: dict[str, Any]) -> tuple[bool, int, int]:
     usage as zero, so a missing flag trusts the integers.
 
     Anthropic rows add cache write and cache read tokens to the input
-    count. Those fields are kept raw on the row. If either cache count
-    is missing or null, the row is unavailable rather than counted as a
-    zero cache. Other providers are unchanged: a cache field on an
+    count. Those fields are kept raw on the row. A missing or null
+    cache count is zero, so an older line that never stored cache
+    fields still counts its input and output and a resumed game can
+    continue. A negative or non-integer cache count makes the row
+    unavailable. Other providers are unchanged: a cache field on an
     OpenAI, xAI, or Google row is not added, because that provider's
     input total already includes cache hits. A row with no provider is
     not treated as Anthropic.
@@ -358,8 +378,9 @@ class UsageBudgetGuard:
     Call and token totals are seeded from token_usage.jsonl when a log
     path is supplied, so a restarted process does not forget calls that
     already happened. Anthropic rows add cache write and cache read
-    tokens to that restored input total. A row whose Anthropic cache
-    metadata is missing is unavailable, not zero. ``max_wall_seconds``
+    tokens to that restored input total. A missing or null cache count
+    on those rows is zero, so a log from before cache fields were
+    stored does not block resume. ``max_wall_seconds``
     is measured from construction of this guard (one process), not from
     the first line of the log.
 

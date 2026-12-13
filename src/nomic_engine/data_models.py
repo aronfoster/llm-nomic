@@ -627,16 +627,17 @@ class TokenUsageRecord(BaseModel):
     cache_creation_tokens: Optional[int] = Field(
         description=(
             "Raw cache-creation tokens. Anthropic budget totals add "
-            "this to input_tokens. Null means unavailable, not zero. "
-            "Not added for providers whose input total already includes "
-            "cache hits."
+            "this to input_tokens. Null is zero cache when input and "
+            "output are present. Not added for providers whose input "
+            "total already includes cache hits."
         )
     )
     cache_read_tokens: Optional[int] = Field(
         description=(
             "Raw cache-read tokens. Anthropic budget totals add this "
-            "to input_tokens. Null means unavailable, not zero. For "
-            "xAI this is a subset of input_tokens and is not added again."
+            "to input_tokens. Null is zero cache when input and output "
+            "are present. For xAI this is a subset of input_tokens and "
+            "is not added again."
         )
     )
     reasoning_tokens: Optional[int] = Field(

@@ -430,7 +430,7 @@ This is the long-term backlog and TODO scratchpad.
 
 * **Rate Limiting & Cost Tracking**
   * Per-turn and per-game usage reports, optional call/token/wall bounds, per-call timeouts, and `max_output_tokens` landed with LN-5. Reports are built from `token_usage.jsonl`. Unavailable usage is listed separately from zero. A token cap is not precise: one call can overshoot by up to `max_output_tokens` plus its prompt, and missing usage stops the next call.
-  * LN-8: Anthropic cache write and cache read tokens count in the live guard, in per-turn and per-game reports, and in totals restored from `token_usage.jsonl`. Each log line still stores the raw split. OpenAI, xAI, and Google input totals already include cache hits and are not increased again. An Anthropic line whose cache counts are missing or null is unavailable, not a zero cache.
+  * LN-8: Anthropic cache write and cache read tokens count in the live guard, in per-turn and per-game reports, and in totals restored from `token_usage.jsonl`. Each log line still stores the raw split. OpenAI, xAI, and Google input totals already include cache hits and are not increased again. A missing or null Anthropic cache count is zero when input and output are present, so older logs still resume. A negative or non-integer cache count is unavailable, not zero.
   * Dollar cost per game is still open. It would need a price per million tokens, with optional per-game overrides.
   * Startup API-key checks are outside the game usage budget.
   * See README.md, "Inexpensive test games", for the cheap profile and `python -m src.nomic_engine.main --game_dir <dir> --turns 3`.

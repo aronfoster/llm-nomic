@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import anthropic.types
 import pytest
 import yaml
 from google.genai import types as google_types
@@ -1120,10 +1121,14 @@ def test_anthropic_mixed_and_uncached_usage(tmp_path: Path) -> None:
     assert (available, prompt, output) == (True, 10, 10)
 
 
-def test_anthropic_legacy_cache_metadata_is_unavailable_not_zero(
+def test_absent_anthropic_cache_counts_as_zero_and_resume_continues(
     tmp_path: Path,
 ) -> None:
-    """Missing cache fields are not a zero cache and are not dropped ints."""
+    """Omitted cache fields are zero cache. A capped game can resume.
+
+    Known cache integers are still added. A one-sided cache read with
+    no creation field counts the read and treats creation as zero.
+    """
     log_path = tmp_path / "token_usage.jsonl"
     rows = [
         {
@@ -1137,8 +1142,8 @@ def test_anthropic_legacy_cache_metadata_is_unavailable_not_zero(
             "provider": "anthropic",
             "move_number": 1,
             "usage_available": True,
-            "input_tokens": 10,
-            "output_tokens": 10,
+            "input_tokens": 8,
+            "output_tokens": 2,
             "cache_creation_tokens": None,
             "cache_read_tokens": None,
         },
@@ -1146,43 +1151,9 @@ def test_anthropic_legacy_cache_metadata_is_unavailable_not_zero(
             "provider": "anthropic",
             "move_number": 2,
             "usage_available": True,
-            "input_tokens": 10,
-            "output_tokens": 10,
-            "cache_read_tokens": 100_000,
-        },
-        {
-            "provider": "anthropic",
-            "move_number": 2,
-            "usage_available": True,
-            "input_tokens": 10,
-            "output_tokens": 10,
-            "cache_creation_tokens": True,
-            "cache_read_tokens": 0,
-        },
-        {
-            "provider": "anthropic",
-            "move_number": 2,
-            "usage_available": True,
-            "input_tokens": 10,
-            "output_tokens": 10,
-            "cache_creation_tokens": -1,
-            "cache_read_tokens": 5,
-        },
-        {
-            "provider": "anthropic",
-            "move_number": 3,
-            "usage_available": False,
-            "input_tokens": None,
-            "output_tokens": None,
-            "cache_creation_tokens": 500,
-            "cache_read_tokens": 500,
-        },
-        {
-            "provider": "openai",
-            "move_number": 4,
-            "usage_available": True,
-            "input_tokens": 3,
-            "output_tokens": 4,
+            "input_tokens": 5,
+            "output_tokens": 5,
+            "cache_read_tokens": 1_000,
         },
     ]
     log_path.write_text(
@@ -1190,31 +1161,27 @@ def test_anthropic_legacy_cache_metadata_is_unavailable_not_zero(
         encoding="utf-8",
     )
     _per_turn, game = summarize_token_usage_log(log_path)
-    assert game.calls == 7
-    assert game.calls_with_unavailable_usage == 6
-    assert game.input_tokens == 3
-    assert game.output_tokens == 4
-    assert game.total_tokens == 7
-    assert _per_turn[4].total_tokens == 7
-    assert _per_turn[1].calls_with_unavailable_usage == 2
+    assert game.calls == 3
+    assert game.calls_with_unavailable_usage == 0
+    assert game.input_tokens == 10 + 8 + (5 + 1_000)
+    assert game.output_tokens == 10 + 2 + 5
+    assert game.total_tokens == 1_040
+    assert _per_turn[1].total_tokens == 30
+    assert _per_turn[2].total_tokens == 1_010
 
     guard = UsageBudgetGuard(
-        UsageBudget(max_total_tokens_per_game=50_000),
+        UsageBudget(max_total_tokens_per_game=5_000),
         log_path=log_path,
     )
-    assert guard.known_total_tokens == 7
-    assert guard.unavailable_calls == 6
-    inner = MagicMock()
-    with pytest.raises(UsageBudgetExceeded) as exc_info:
-        BudgetedApiClient(inner, guard, "openai").get_completion(_message())
-    inner.get_completion.assert_not_called()
-    assert "unavailable" in str(exc_info.value)
-    assert "not zero" in str(exc_info.value)
+    assert guard.known_total_tokens == 1_040
+    assert guard.unavailable_calls == 0
+    guard.before_call()
 
     live = _anthropic_completion(10, 10, None, None)
     _live_inner, live_guard = _guarded_call("anthropic", live, cap=50_000)
-    assert live_guard.known_total_tokens == 0
-    assert live_guard.unavailable_calls == 1
+    assert live_guard.known_total_tokens == 20
+    assert live_guard.unavailable_calls == 0
+    live_guard.before_call()
     record = build_token_usage_record(
         result=live,
         model_config=_anthropic_model(),
@@ -1226,7 +1193,101 @@ def test_anthropic_legacy_cache_metadata_is_unavailable_not_zero(
     assert record.input_tokens == 10
     assert record.cache_creation_tokens is None
     assert record.cache_read_tokens is None
-    assert observe_token_usage(live, "anthropic") == (False, None, None)
+    assert observe_token_usage(live, "anthropic") == (True, 10, 10)
+
+
+def test_anthropic_usage_model_defaults_are_zero_cache() -> None:
+    """SDK cache fields default to null and do not stop a capped game."""
+    usage = anthropic.types.Usage(input_tokens=10, output_tokens=4)
+    assert usage.cache_creation_input_tokens is None
+    assert usage.cache_read_input_tokens is None
+    raw = MagicMock()
+    raw.usage = usage
+    raw.stop_reason = "end_turn"
+    result = CompletionResult(text="ok", raw_response=raw, client_latency_ms=1)
+    assert observe_token_usage(result, "anthropic") == (True, 10, 4)
+    _inner, guard = _guarded_call("anthropic", result, cap=50)
+    assert guard.known_total_tokens == 14
+    assert guard.unavailable_calls == 0
+    guard.before_call()
+    record = build_token_usage_record(
+        result=result,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert record.input_tokens == 10
+    assert record.output_tokens == 4
+    assert record.cache_creation_tokens is None
+    assert record.cache_read_tokens is None
+
+
+def test_unusable_anthropic_cache_counts_stay_unavailable(
+    tmp_path: Path,
+) -> None:
+    """Negatives and non-integers are not coerced to zero."""
+    log_path = tmp_path / "token_usage.jsonl"
+    rows = [
+        {
+            "provider": "anthropic",
+            "move_number": 1,
+            "usage_available": True,
+            "input_tokens": 10,
+            "output_tokens": 10,
+            "cache_creation_tokens": True,
+            "cache_read_tokens": 0,
+        },
+        {
+            "provider": "anthropic",
+            "move_number": 1,
+            "usage_available": True,
+            "input_tokens": 10,
+            "output_tokens": 10,
+            "cache_creation_tokens": -1,
+            "cache_read_tokens": 5,
+        },
+        {
+            "provider": "anthropic",
+            "move_number": 2,
+            "usage_available": False,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_creation_tokens": 500,
+            "cache_read_tokens": 500,
+        },
+        {
+            "provider": "openai",
+            "move_number": 3,
+            "usage_available": True,
+            "input_tokens": 3,
+            "output_tokens": 4,
+        },
+    ]
+    log_path.write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    _per_turn, game = summarize_token_usage_log(log_path)
+    assert game.calls == 4
+    assert game.calls_with_unavailable_usage == 3
+    assert game.input_tokens == 3
+    assert game.output_tokens == 4
+    assert game.total_tokens == 7
+    assert _per_turn[3].total_tokens == 7
+
+    guard = UsageBudgetGuard(
+        UsageBudget(max_total_tokens_per_game=50_000),
+        log_path=log_path,
+    )
+    assert guard.known_total_tokens == 7
+    assert guard.unavailable_calls == 3
+    inner = MagicMock()
+    with pytest.raises(UsageBudgetExceeded) as exc_info:
+        BudgetedApiClient(inner, guard, "openai").get_completion(_message())
+    inner.get_completion.assert_not_called()
+    assert "unavailable" in str(exc_info.value)
+    assert "not zero" in str(exc_info.value)
 
 
 def test_openai_xai_and_google_cache_hits_are_not_added_again(
