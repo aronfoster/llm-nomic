@@ -26,6 +26,7 @@ from ..usage_budget import (
     LlmCallOptions,
     UsageBudgetExceeded,
     UsageBudgetGuard,
+    anthropic_prompt_tokens,
     is_truncated_finish_reason,
 )
 from ..utils.token_usage_logger import TokenUsageLogger
@@ -746,6 +747,8 @@ def _extract_anthropic_metadata(
         usage = getattr(raw_response, "usage", None)
         _set_token_pair(result, usage, "input_tokens", "output_tokens")
         if usage is not None:
+            # Kept raw. input_tokens is the uncached remainder.
+            # anthropic_prompt_tokens sums these for the budget.
             result["cache_creation_tokens"] = _optional_token(
                 getattr(usage, "cache_creation_input_tokens", None)
             )
@@ -984,6 +987,13 @@ def observe_token_usage(
 
     A missing count makes the whole call unavailable. The counts are not
     coerced to zero.
+
+    Anthropic's ``input_tokens`` excludes cache writes and cache reads.
+    Those stay on the usage record. The count returned here is the
+    official prompt total: uncached input plus both cache fields. If
+    either cache field is missing, the call is unavailable, not a zero
+    cache. OpenAI, xAI, and Google input totals already include cache
+    hits, so their cache fields are not added.
     """
     meta = _metadata_for_result(result, provider)
     input_tokens = meta["input_tokens"]
@@ -996,6 +1006,15 @@ def observe_token_usage(
         or isinstance(output_tokens, bool)
     ):
         return False, None, None
+    if provider == "anthropic":
+        prompt = anthropic_prompt_tokens(
+            input_tokens,
+            meta["cache_creation_tokens"],
+            meta["cache_read_tokens"],
+        )
+        if prompt is None:
+            return False, None, None
+        input_tokens = prompt
     return True, input_tokens, output_tokens
 
 

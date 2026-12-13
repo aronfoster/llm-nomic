@@ -197,6 +197,15 @@ What that command bounds, and what it does not:
   returns no usable usage metadata, that call is **unavailable, not zero**,
   and the engine refuses the next provider call. It does not assume the
   missing tokens were zero, and it does not switch to another provider.
+- Anthropic prompt caching counts toward that token total. Anthropic's
+  `input_tokens` is only the uncached remainder; `cache_creation_tokens`
+  and `cache_read_tokens` are separate. The live guard, the printed usage
+  summary, and a budget restored from `token_usage.jsonl` add those three.
+  The log line keeps the raw split. OpenAI, xAI, and Google already include
+  cache hits in the input total they report, so their cache fields are not
+  added again. An Anthropic line whose cache counts are missing or null is
+  unavailable, not a zero cache. A non-Anthropic line that has no cache
+  fields is still counted from its input and output.
 - Call and token totals are restored from `token_usage.jsonl` when a game is
   loaded, so a restart does not forget calls that were logged. A failed
   append can under-count only after a later restart; within the process the

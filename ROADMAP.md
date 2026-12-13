@@ -226,8 +226,10 @@ archivable authorized smoke game solely because Drive upload is pending.
   The ChatGPT-plan Responses route cannot send max_output_tokens;
   do not claim a 2048-token output cap for that route. Call, total-token,
   wall-time and per-call-timeout caps still apply. The token cap is
-  approximate and can overshoot by a call (including its input and
-  output); preserve documented restart semantics. No uncapped or separately billed runs without
+  approximate and can overshoot by one call. That call's prompt and
+  output count, and for Anthropic the prompt includes cache write and
+  cache read tokens. A restart restores the same total from
+  `token_usage.jsonl`. No uncapped or separately billed runs without
   authorization.
 - Run one short game per ready host, archive every outcome, and review
   before escalating length. Then run a small set of roughly 5–10-turn
@@ -428,6 +430,7 @@ This is the long-term backlog and TODO scratchpad.
 
 * **Rate Limiting & Cost Tracking**
   * Per-turn and per-game usage reports, optional call/token/wall bounds, per-call timeouts, and `max_output_tokens` landed with LN-5. Reports are built from `token_usage.jsonl`. Unavailable usage is listed separately from zero. A token cap is not precise: one call can overshoot by up to `max_output_tokens` plus its prompt, and missing usage stops the next call.
+  * LN-8: Anthropic cache write and cache read tokens count in the live guard, in per-turn and per-game reports, and in totals restored from `token_usage.jsonl`. Each log line still stores the raw split. OpenAI, xAI, and Google input totals already include cache hits and are not increased again. An Anthropic line whose cache counts are missing or null is unavailable, not a zero cache.
   * Dollar cost per game is still open. It would need a price per million tokens, with optional per-game overrides.
   * Startup API-key checks are outside the game usage budget.
   * See README.md, "Inexpensive test games", for the cheap profile and `python -m src.nomic_engine.main --game_dir <dir> --turns 3`.
