@@ -211,6 +211,13 @@ where necessary for unattended daily runs. No new storage service.
   Record Drive file links/IDs and checksums in the relevant LN issue,
   not credentials. If a host lacks authorized access, record that
   blocker and retain local export capability.
+- Status (2026-12-13): the Grok Bot side passed with the offline sample
+  `p3b-sample` revision `44b06ad1cd720030`, in the private folder
+  `Nomic/llm-nomic archives`. File ids, links, and checksums are in
+  LN-21, and the procedure is in
+  [docs/ARCHIVE.md](docs/ARCHIVE.md#google-drive-handoff-p1b). The
+  cross-host half (a ChatGPT Dot VM downloading and verifying) is
+  blocked until a Dot host exists (P0e).
 
 ### P2 — Inexpensive sample games
 

@@ -245,13 +245,53 @@ Import adds two refusals: the destination game directory already
 exists, or the checkpoint is diagnostic-only and
 `--allow-diagnostic` was not passed.
 
+## Google Drive handoff (P1b)
+
+Drive storage of archives is a manual handoff by the host's agent. The
+archive tool does not talk to Drive. Use the Google Drive connector that
+supports file upload and download. The grok.com search-only Drive
+connection can search, list, and create folders, but it cannot transfer
+files.
+
+Location: the private, owner-controlled folder `Nomic/llm-nomic
+archives` (folder id `1EQjV-j3zEZKOeoy_HjEwk71GgWrrevFt`), inside
+`Nomic`. Do not share it or its files by link, and do not put archives
+in the source repository.
+
+Names carry the identity from `manifest.json`:
+
+- Archive: `<game_id>-<revision>.lnomic.zip`
+- Review: `<game_id>-<revision>-review.md`, stored beside the archive
+  as a separate file. Never add a review to the zip.
+
+Procedure:
+
+1. Export and verify locally, and record the SHA-256 of the zip.
+2. Search the folder for the exact file name. If a file with that name
+   exists, do not upload again; download it and compare SHA-256 instead.
+   Never overwrite an existing revision.
+3. Upload the zip, then the review if there is one.
+4. Download the zip into a fresh directory and compare its SHA-256 with
+   the local zip. Then run `verify`, and `import` into a new destination,
+   on the downloaded copy, from the repository root.
+5. Keep the local archive if the upload or the readback fails.
+6. Record the folder link, file ids and links, and SHA-256 values before
+   and after in the relevant LN issue. Never record credentials.
+
+The Grok Bot side was checked on 2026-12-13 with the offline sample
+`p3b-sample` revision `44b06ad1cd720030`: upload, exact-name retry check
+(one file), byte-identical readback, and `verify` and `import` exit 0.
+See LN-21. The cross-host half, a ChatGPT Dot VM downloading and
+verifying the archive, waits for a Dot host (P0e).
+
 ## Limits
 
 Player provider strings are checked against `config/models.yml` only
 when that file's hash matches the manifest. Otherwise `model_id` in
 `config.yml` is the identity verify enforces. Checkpoint replay reads
 the repository copy of the initial ruleset in addition to the archived
-files. Google Drive upload is out of scope (P1b). The archive does not
+files. Google Drive upload is not part of the archive tool; see
+[Google Drive handoff (P1b)](#google-drive-handoff-p1b). The archive does not
 add a turn-phase file to the game directory; the checkpoint is computed
 from the files the engine already writes plus that ruleset. Effective
 prompt inputs are recorded inside `game_log.jsonl`, not in a second
