@@ -91,6 +91,23 @@ def _optional_token(value: Any) -> Optional[int]:
     return int(value)
 
 
+def _anthropic_cache_field(value: object) -> tuple[int | None, bool]:
+    """Return a stored Anthropic cache count and whether it can be used.
+
+    None is omitted. It is stored as null and the budget counts it as
+    zero. A non-negative int is stored and added. A negative int is
+    stored so a later restore can still reject it. A bool or other type
+    cannot be stored in the int field. Returning null for that value
+    without marking the call unavailable would make resume treat a
+    malformed count as an omitted zero.
+    """
+    if value is None:
+        return None, True
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None, False
+    return value, value >= 0
+
+
 def _set_token_pair(
     result: dict[str, Any],
     usage: Any,
@@ -748,13 +765,28 @@ def _extract_anthropic_metadata(
         _set_token_pair(result, usage, "input_tokens", "output_tokens")
         if usage is not None:
             # Kept raw. input_tokens is the uncached remainder.
-            # anthropic_prompt_tokens sums these for the budget.
-            result["cache_creation_tokens"] = _optional_token(
+            # anthropic_prompt_tokens sums usable counts for the budget.
+            # Invalid values are not passed through _optional_token:
+            # that helper turns them into None, and None is zero cache.
+            created, created_ok = _anthropic_cache_field(
                 getattr(usage, "cache_creation_input_tokens", None)
             )
-            result["cache_read_tokens"] = _optional_token(
+            read, read_ok = _anthropic_cache_field(
                 getattr(usage, "cache_read_input_tokens", None)
             )
+            result["cache_creation_tokens"] = created
+            result["cache_read_tokens"] = read
+            if result["usage_available"] and not (created_ok and read_ok):
+                # Unavailable rows must store null input and output.
+                # Leaving the ints in place would either fail validation
+                # or, if the flag were ignored, undercount the cache.
+                result["usage_available"] = False
+                result["input_tokens"] = None
+                result["output_tokens"] = None
+                logger.warning(
+                    "Anthropic cache token counts were not usable "
+                    "integers; this call is unavailable, not a zero cache."
+                )
         stop_reason = getattr(raw_response, "stop_reason", None)
         if stop_reason is not None:
             result["finish_reason"] = str(stop_reason)
@@ -993,9 +1025,12 @@ def observe_token_usage(
     official prompt total: uncached input plus both cache fields. A
     missing or null cache field is zero. The installed SDK types both
     fields as optional and defaults them to null. A negative or
-    non-integer cache count makes the call unavailable. OpenAI, xAI,
-    and Google input totals already include cache hits, so their cache
-    fields are not added.
+    non-integer cache count makes the call unavailable. A non-integer
+    cannot be stored in the int field, so that call is marked
+    ``usage_available`` false and its input and output counts are
+    stored as null. Resume does not read that null cache field as
+    zero. OpenAI, xAI, and Google input totals already include cache
+    hits, so their cache fields are not added.
     """
     meta = _metadata_for_result(result, provider)
     input_tokens = meta["input_tokens"]

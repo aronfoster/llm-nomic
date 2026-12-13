@@ -443,6 +443,8 @@ def test_partial_output_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     raw = MagicMock()
     raw.usage.input_tokens = 4
     raw.usage.output_tokens = 1024
+    raw.usage.cache_creation_input_tokens = None
+    raw.usage.cache_read_input_tokens = None
     raw.stop_reason = "max_tokens"
     result = CompletionResult(
         text="partial", raw_response=raw, client_latency_ms=1
@@ -975,8 +977,8 @@ def _anthropic_model() -> ModelDefinition:
 def _anthropic_completion(
     input_tokens: int,
     output_tokens: int,
-    cache_creation: int | None,
-    cache_read: int | None,
+    cache_creation: object,
+    cache_read: object,
 ) -> CompletionResult:
     """Anthropic-shaped response. Cache fields stay separate from input."""
     raw = MagicMock()
@@ -1219,8 +1221,76 @@ def test_anthropic_usage_model_defaults_are_zero_cache() -> None:
     )
     assert record.input_tokens == 10
     assert record.output_tokens == 4
+    assert record.usage_available is True
     assert record.cache_creation_tokens is None
     assert record.cache_read_tokens is None
+
+
+def test_invalid_live_anthropic_cache_stays_unavailable_after_restore(
+    tmp_path: Path,
+) -> None:
+    """A malformed live cache count is not logged as an omitted zero."""
+    malformed = _anthropic_completion(10, 10, None, "100000")
+    assert observe_token_usage(malformed, "anthropic") == (False, None, None)
+    _inner, guard = _guarded_call("anthropic", malformed, cap=50)
+    assert guard.known_total_tokens == 0
+    assert guard.unavailable_calls == 1
+    with pytest.raises(UsageBudgetExceeded):
+        guard.before_call()
+
+    record = build_token_usage_record(
+        result=malformed,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert record.usage_available is False
+    assert record.input_tokens is None
+    assert record.output_tokens is None
+    assert record.cache_creation_tokens is None
+    assert record.cache_read_tokens is None
+
+    log_path = tmp_path / "token_usage.jsonl"
+    TokenUsageLogger(log_path).log(record)
+    restored = UsageBudgetGuard(
+        UsageBudget(max_total_tokens_per_game=50),
+        log_path=log_path,
+    )
+    assert restored.known_total_tokens == 0
+    assert restored.unavailable_calls == 1
+    with pytest.raises(UsageBudgetExceeded):
+        restored.before_call()
+
+    boolean = _anthropic_completion(10, 10, True, 0)
+    assert observe_token_usage(boolean, "anthropic") == (False, None, None)
+    boolean_record = build_token_usage_record(
+        result=boolean,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert boolean_record.usage_available is False
+    assert boolean_record.input_tokens is None
+    assert boolean_record.output_tokens is None
+    assert boolean_record.cache_creation_tokens is None
+    assert boolean_record.cache_read_tokens == 0
+
+    negative = _anthropic_completion(10, 10, 0, -1)
+    assert observe_token_usage(negative, "anthropic") == (False, None, None)
+    negative_record = build_token_usage_record(
+        result=negative,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert negative_record.usage_available is False
+    assert negative_record.input_tokens is None
+    assert negative_record.output_tokens is None
+    assert negative_record.cache_creation_tokens == 0
+    assert negative_record.cache_read_tokens == -1
 
 
 def test_unusable_anthropic_cache_counts_stay_unavailable(
