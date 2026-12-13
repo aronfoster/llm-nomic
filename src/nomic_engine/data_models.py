@@ -156,7 +156,9 @@ class UsageBudget(BaseModel):
         description=(
             "Stop before the next call once known input+output tokens "
             "reach this value, or as soon as any call's usage is "
-            "unavailable. None means unlimited. This is not a precise cap."
+            "unavailable. Anthropic cache write and cache read tokens "
+            "are included in the input total. None means unlimited. "
+            "This is not a precise cap."
         ),
     )
     max_wall_seconds: Optional[float] = Field(
@@ -563,6 +565,12 @@ class TokenUsageRecord(BaseModel):
     ``input_tokens`` and ``output_tokens`` are null when the provider did
     not return usable counts. Null is unavailable, not zero.
     ``usage_available`` is the explicit flag for that distinction.
+
+    For Anthropic, ``input_tokens`` is the uncached remainder only.
+    Cache writes and reads stay in ``cache_creation_tokens`` and
+    ``cache_read_tokens``. The usage budget adds those three. OpenAI,
+    xAI, and Google input counts already include cache hits, and their
+    cache fields are not added again.
     """
 
     timestamp: str = Field(
@@ -589,8 +597,9 @@ class TokenUsageRecord(BaseModel):
     )
     input_tokens: Optional[int] = Field(
         description=(
-            "Billed input tokens, or null when usage is unavailable. "
-            "Null is not zero."
+            "Provider input count, or null when usage is unavailable. "
+            "Null is not zero. For Anthropic this is the uncached "
+            "remainder; cache writes and reads stay in the cache fields."
         )
     )
     output_tokens: Optional[int] = Field(
@@ -602,8 +611,9 @@ class TokenUsageRecord(BaseModel):
     usage_available: bool = Field(
         default=True,
         description=(
-            "False when input and output counts were missing. Those "
-            "calls are unknown, not zero."
+            "False when input and output counts were missing, or when "
+            "an Anthropic cache count was present but not a "
+            "non-negative int. Those calls are unknown, not zero."
         ),
     )
     error_kind: Optional[str] = Field(
@@ -617,12 +627,22 @@ class TokenUsageRecord(BaseModel):
     )
     cache_creation_tokens: Optional[int] = Field(
         description=(
-            "Provider-specific cache creation tokens; null when not available."
+            "Raw cache-creation tokens. Anthropic budget totals add "
+            "this to input_tokens. Null is zero cache when usage is "
+            "available. A non-integer cannot be stored here; that call "
+            "is marked unavailable so resume does not treat the null "
+            "as zero. Not added for providers whose input total "
+            "already includes cache hits."
         )
     )
     cache_read_tokens: Optional[int] = Field(
         description=(
-            "Provider-specific cache read tokens; null when not available."
+            "Raw cache-read tokens. Anthropic budget totals add this "
+            "to input_tokens. Null is zero cache when usage is "
+            "available. A non-integer cannot be stored here; that call "
+            "is marked unavailable so resume does not treat the null "
+            "as zero. For xAI this is a subset of input_tokens and is "
+            "not added again."
         )
     )
     reasoning_tokens: Optional[int] = Field(

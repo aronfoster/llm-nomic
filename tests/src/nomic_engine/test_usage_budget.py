@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import anthropic.types
 import pytest
 import yaml
 from google.genai import types as google_types
@@ -38,6 +39,7 @@ from src.nomic_engine.llm.api_clients import (
     GoogleApiClient,
     OpenAICompatibleApiClient,
     build_token_usage_record,
+    observe_token_usage,
 )
 from src.nomic_engine.llm.retry_helper import llm_retry_loop
 from src.nomic_engine.main import instantiate_judge, instantiate_players
@@ -441,6 +443,8 @@ def test_partial_output_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     raw = MagicMock()
     raw.usage.input_tokens = 4
     raw.usage.output_tokens = 1024
+    raw.usage.cache_creation_input_tokens = None
+    raw.usage.cache_read_input_tokens = None
     raw.stop_reason = "max_tokens"
     result = CompletionResult(
         text="partial", raw_response=raw, client_latency_ms=1
@@ -959,3 +963,502 @@ def test_players_and_judge_share_one_guard(
         assert options.per_call_timeout_seconds == 60
         assert options.max_output_tokens == 1024
     assert mock_judge_factory.call_args.kwargs["usage_guard"] is guard
+
+
+def _anthropic_model() -> ModelDefinition:
+    return ModelDefinition(
+        id="claude",
+        provider="anthropic",
+        api_model_id="claude-sonnet-4-5",
+        env_key_name="ANTHROPIC_API_KEY",
+    )
+
+
+def _anthropic_completion(
+    input_tokens: int,
+    output_tokens: int,
+    cache_creation: object,
+    cache_read: object,
+) -> CompletionResult:
+    """Anthropic-shaped response. Cache fields stay separate from input."""
+    raw = MagicMock()
+    raw.usage.input_tokens = input_tokens
+    raw.usage.output_tokens = output_tokens
+    raw.usage.cache_creation_input_tokens = cache_creation
+    raw.usage.cache_read_input_tokens = cache_read
+    raw.stop_reason = "end_turn"
+    return CompletionResult(text="ok", raw_response=raw, client_latency_ms=1)
+
+
+def _guarded_call(
+    provider: str,
+    result: CompletionResult,
+    *,
+    cap: int,
+) -> tuple[MagicMock, UsageBudgetGuard]:
+    inner = MagicMock()
+    inner.get_completion.return_value = result
+    guard = UsageBudgetGuard(UsageBudget(max_total_tokens_per_game=cap))
+    client = BudgetedApiClient(inner, guard, provider)
+    client.get_completion(_message())
+    return inner, guard
+
+
+def _log_anthropic(
+    log_path: Path, result: CompletionResult, move_number: int
+) -> None:
+    TokenUsageLogger(log_path).log(
+        build_token_usage_record(
+            result=result,
+            model_config=_anthropic_model(),
+            call_type="propose",
+            move_number=move_number,
+            player_name="Ada",
+        )
+    )
+
+
+def test_anthropic_cache_write_counts_in_guard_report_and_record(
+    tmp_path: Path,
+) -> None:
+    """A cache write is part of the prompt total. The record stays raw."""
+    result = _anthropic_completion(40, 20, 3600, 0)
+    _inner, guard = _guarded_call("anthropic", result, cap=10_000)
+    assert guard.known_input_tokens == 3640
+    assert guard.known_output_tokens == 20
+    assert guard.known_total_tokens == 3660
+    assert guard.unavailable_calls == 0
+
+    record = build_token_usage_record(
+        result=result,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert record.usage_available is True
+    assert record.input_tokens == 40
+    assert record.output_tokens == 20
+    assert record.cache_creation_tokens == 3600
+    assert record.cache_read_tokens == 0
+
+    log_path = tmp_path / "token_usage.jsonl"
+    _log_anthropic(log_path, result, 1)
+    _per_turn, game = summarize_token_usage_log(log_path)
+    assert game.input_tokens == 3640
+    assert game.output_tokens == 20
+    assert game.total_tokens == 3660
+    assert game.calls_with_unavailable_usage == 0
+    report = format_usage_report(log_path)
+    assert "input_tokens: 3640" in report
+    assert "total_tokens: 3660" in report
+    assert "move 1:" in report
+    assert "input_tokens=3640" in report
+
+
+def test_anthropic_cache_read_stops_the_next_call(tmp_path: Path) -> None:
+    """input=10, cache_read=100000, output=10 is past a 50000 cap.
+
+    The call that crosses the cap is the documented overshoot. The next
+    call is not sent. Counting only input+output (20) would allow it.
+    """
+    result = _anthropic_completion(10, 10, 0, 100_000)
+    inner, guard = _guarded_call("anthropic", result, cap=50_000)
+    assert inner.get_completion.call_count == 1
+    assert guard.known_total_tokens == 100_020
+    assert guard.unavailable_calls == 0
+
+    with pytest.raises(UsageBudgetExceeded) as exc_info:
+        BudgetedApiClient(inner, guard, "anthropic").get_completion(_message())
+    assert inner.get_completion.call_count == 1
+    assert exc_info.value.limit_name == "max_total_tokens_per_game"
+    assert "overshoot" in str(exc_info.value)
+
+    log_path = tmp_path / "token_usage.jsonl"
+    _log_anthropic(log_path, result, 3)
+    restored = UsageBudgetGuard(
+        UsageBudget(max_total_tokens_per_game=50_000),
+        log_path=log_path,
+    )
+    assert restored.known_total_tokens == guard.known_total_tokens
+    assert restored.calls == 1
+    fresh = MagicMock()
+    with pytest.raises(UsageBudgetExceeded):
+        BudgetedApiClient(fresh, restored, "anthropic").get_completion(
+            _message()
+        )
+    fresh.get_completion.assert_not_called()
+
+    report = format_usage_report(log_path)
+    assert "input_tokens: 100010" in report
+    assert "total_tokens: 100020" in report
+    assert "move 3:" in report
+
+
+def test_anthropic_mixed_and_uncached_usage(tmp_path: Path) -> None:
+    """Mixed cache counts sum. Explicit zeros are an uncached prompt."""
+    mixed = _anthropic_completion(15, 5, 100, 200)
+    uncached = _anthropic_completion(10, 10, 0, 0)
+    _mixed_inner, mixed_guard = _guarded_call("anthropic", mixed, cap=10_000)
+    assert mixed_guard.known_total_tokens == 320
+    _uncached_inner, uncached_guard = _guarded_call(
+        "anthropic", uncached, cap=50
+    )
+    assert uncached_guard.known_total_tokens == 20
+    assert uncached_guard.unavailable_calls == 0
+    uncached_guard.before_call()
+
+    log_path = tmp_path / "token_usage.jsonl"
+    _log_anthropic(log_path, mixed, 1)
+    _log_anthropic(log_path, uncached, 2)
+    _per_turn, game = summarize_token_usage_log(log_path)
+    assert game.input_tokens == (15 + 100 + 200) + 10
+    assert game.output_tokens == 15
+    assert game.total_tokens == 340
+    assert game.calls_with_unavailable_usage == 0
+    assert _per_turn[1].total_tokens == 320
+    assert _per_turn[2].total_tokens == 20
+
+    available, prompt, output = observe_token_usage(uncached, "anthropic")
+    assert (available, prompt, output) == (True, 10, 10)
+
+
+def test_absent_anthropic_cache_counts_as_zero_and_resume_continues(
+    tmp_path: Path,
+) -> None:
+    """Omitted cache fields are zero cache. A capped game can resume.
+
+    Known cache integers are still added. A one-sided cache read with
+    no creation field counts the read and treats creation as zero.
+    """
+    log_path = tmp_path / "token_usage.jsonl"
+    rows = [
+        {
+            "provider": "anthropic",
+            "move_number": 1,
+            "usage_available": True,
+            "input_tokens": 10,
+            "output_tokens": 10,
+        },
+        {
+            "provider": "anthropic",
+            "move_number": 1,
+            "usage_available": True,
+            "input_tokens": 8,
+            "output_tokens": 2,
+            "cache_creation_tokens": None,
+            "cache_read_tokens": None,
+        },
+        {
+            "provider": "anthropic",
+            "move_number": 2,
+            "usage_available": True,
+            "input_tokens": 5,
+            "output_tokens": 5,
+            "cache_read_tokens": 1_000,
+        },
+    ]
+    log_path.write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    _per_turn, game = summarize_token_usage_log(log_path)
+    assert game.calls == 3
+    assert game.calls_with_unavailable_usage == 0
+    assert game.input_tokens == 10 + 8 + (5 + 1_000)
+    assert game.output_tokens == 10 + 2 + 5
+    assert game.total_tokens == 1_040
+    assert _per_turn[1].total_tokens == 30
+    assert _per_turn[2].total_tokens == 1_010
+
+    guard = UsageBudgetGuard(
+        UsageBudget(max_total_tokens_per_game=5_000),
+        log_path=log_path,
+    )
+    assert guard.known_total_tokens == 1_040
+    assert guard.unavailable_calls == 0
+    guard.before_call()
+
+    live = _anthropic_completion(10, 10, None, None)
+    _live_inner, live_guard = _guarded_call("anthropic", live, cap=50_000)
+    assert live_guard.known_total_tokens == 20
+    assert live_guard.unavailable_calls == 0
+    live_guard.before_call()
+    record = build_token_usage_record(
+        result=live,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert record.usage_available is True
+    assert record.input_tokens == 10
+    assert record.cache_creation_tokens is None
+    assert record.cache_read_tokens is None
+    assert observe_token_usage(live, "anthropic") == (True, 10, 10)
+
+
+def test_anthropic_usage_model_defaults_are_zero_cache() -> None:
+    """SDK cache fields default to null and do not stop a capped game."""
+    usage = anthropic.types.Usage(input_tokens=10, output_tokens=4)
+    assert usage.cache_creation_input_tokens is None
+    assert usage.cache_read_input_tokens is None
+    raw = MagicMock()
+    raw.usage = usage
+    raw.stop_reason = "end_turn"
+    result = CompletionResult(text="ok", raw_response=raw, client_latency_ms=1)
+    assert observe_token_usage(result, "anthropic") == (True, 10, 4)
+    _inner, guard = _guarded_call("anthropic", result, cap=50)
+    assert guard.known_total_tokens == 14
+    assert guard.unavailable_calls == 0
+    guard.before_call()
+    record = build_token_usage_record(
+        result=result,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert record.input_tokens == 10
+    assert record.output_tokens == 4
+    assert record.usage_available is True
+    assert record.cache_creation_tokens is None
+    assert record.cache_read_tokens is None
+
+
+def test_invalid_live_anthropic_cache_stays_unavailable_after_restore(
+    tmp_path: Path,
+) -> None:
+    """A malformed live cache count is not logged as an omitted zero."""
+    malformed = _anthropic_completion(10, 10, None, "100000")
+    assert observe_token_usage(malformed, "anthropic") == (False, None, None)
+    _inner, guard = _guarded_call("anthropic", malformed, cap=50)
+    assert guard.known_total_tokens == 0
+    assert guard.unavailable_calls == 1
+    with pytest.raises(UsageBudgetExceeded):
+        guard.before_call()
+
+    record = build_token_usage_record(
+        result=malformed,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert record.usage_available is False
+    assert record.input_tokens is None
+    assert record.output_tokens is None
+    assert record.cache_creation_tokens is None
+    assert record.cache_read_tokens is None
+
+    log_path = tmp_path / "token_usage.jsonl"
+    TokenUsageLogger(log_path).log(record)
+    restored = UsageBudgetGuard(
+        UsageBudget(max_total_tokens_per_game=50),
+        log_path=log_path,
+    )
+    assert restored.known_total_tokens == 0
+    assert restored.unavailable_calls == 1
+    with pytest.raises(UsageBudgetExceeded):
+        restored.before_call()
+
+    boolean = _anthropic_completion(10, 10, True, 0)
+    assert observe_token_usage(boolean, "anthropic") == (False, None, None)
+    boolean_record = build_token_usage_record(
+        result=boolean,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert boolean_record.usage_available is False
+    assert boolean_record.input_tokens is None
+    assert boolean_record.output_tokens is None
+    assert boolean_record.cache_creation_tokens is None
+    assert boolean_record.cache_read_tokens == 0
+
+    negative = _anthropic_completion(10, 10, 0, -1)
+    assert observe_token_usage(negative, "anthropic") == (False, None, None)
+    negative_record = build_token_usage_record(
+        result=negative,
+        model_config=_anthropic_model(),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert negative_record.usage_available is False
+    assert negative_record.input_tokens is None
+    assert negative_record.output_tokens is None
+    assert negative_record.cache_creation_tokens == 0
+    assert negative_record.cache_read_tokens == -1
+
+
+def test_unusable_anthropic_cache_counts_stay_unavailable(
+    tmp_path: Path,
+) -> None:
+    """Negatives and non-integers are not coerced to zero."""
+    log_path = tmp_path / "token_usage.jsonl"
+    rows = [
+        {
+            "provider": "anthropic",
+            "move_number": 1,
+            "usage_available": True,
+            "input_tokens": 10,
+            "output_tokens": 10,
+            "cache_creation_tokens": True,
+            "cache_read_tokens": 0,
+        },
+        {
+            "provider": "anthropic",
+            "move_number": 1,
+            "usage_available": True,
+            "input_tokens": 10,
+            "output_tokens": 10,
+            "cache_creation_tokens": -1,
+            "cache_read_tokens": 5,
+        },
+        {
+            "provider": "anthropic",
+            "move_number": 2,
+            "usage_available": False,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_creation_tokens": 500,
+            "cache_read_tokens": 500,
+        },
+        {
+            "provider": "openai",
+            "move_number": 3,
+            "usage_available": True,
+            "input_tokens": 3,
+            "output_tokens": 4,
+        },
+    ]
+    log_path.write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    _per_turn, game = summarize_token_usage_log(log_path)
+    assert game.calls == 4
+    assert game.calls_with_unavailable_usage == 3
+    assert game.input_tokens == 3
+    assert game.output_tokens == 4
+    assert game.total_tokens == 7
+    assert _per_turn[3].total_tokens == 7
+
+    guard = UsageBudgetGuard(
+        UsageBudget(max_total_tokens_per_game=50_000),
+        log_path=log_path,
+    )
+    assert guard.known_total_tokens == 7
+    assert guard.unavailable_calls == 3
+    inner = MagicMock()
+    with pytest.raises(UsageBudgetExceeded) as exc_info:
+        BudgetedApiClient(inner, guard, "openai").get_completion(_message())
+    inner.get_completion.assert_not_called()
+    assert "unavailable" in str(exc_info.value)
+    assert "not zero" in str(exc_info.value)
+
+
+def test_openai_xai_and_google_cache_hits_are_not_added_again(
+    tmp_path: Path,
+) -> None:
+    """Those providers' input totals already include cache hits."""
+    openai_raw = MagicMock()
+    openai_raw.usage.prompt_tokens = 100
+    openai_raw.usage.completion_tokens = 10
+    openai_raw.usage.prompt_tokens_details.cached_tokens = 90_000
+    openai_raw.choices = []
+    openai_result = CompletionResult(
+        text="ok", raw_response=openai_raw, client_latency_ms=1
+    )
+    _openai_inner, openai_guard = _guarded_call(
+        "openai", openai_result, cap=10_000
+    )
+    assert openai_guard.known_total_tokens == 110
+    assert observe_token_usage(openai_result, "openai") == (True, 100, 10)
+
+    xai_raw = MagicMock()
+    xai_raw.usage.prompt_tokens = 100
+    xai_raw.usage.completion_tokens = 10
+    xai_raw.usage.prompt_tokens_details.cached_tokens = 80_000
+    xai_raw.usage.completion_tokens_details.reasoning_tokens = None
+    xai_raw.choices = []
+    xai_result = CompletionResult(
+        text="ok", raw_response=xai_raw, client_latency_ms=1
+    )
+    _xai_inner, xai_guard = _guarded_call("xai", xai_result, cap=10_000)
+    assert xai_guard.known_total_tokens == 110
+    xai_record = build_token_usage_record(
+        result=xai_result,
+        model_config=ModelDefinition(
+            id="grok",
+            provider="xai",
+            api_model_id="grok-4",
+            env_key_name="XAI_API_KEY",
+        ),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert xai_record.input_tokens == 100
+    assert xai_record.cache_read_tokens == 80_000
+    assert xai_record.cache_creation_tokens is None
+
+    google_raw = MagicMock()
+    google_raw.usage_metadata.prompt_token_count = 100
+    google_raw.usage_metadata.candidates_token_count = 10
+    google_raw.usage_metadata.cached_content_token_count = 70_000
+    google_raw.candidates = []
+    google_result = CompletionResult(
+        text="ok", raw_response=google_raw, client_latency_ms=1
+    )
+    _google_inner, google_guard = _guarded_call(
+        "google", google_result, cap=10_000
+    )
+    assert google_guard.known_total_tokens == 110
+    google_record = build_token_usage_record(
+        result=google_result,
+        model_config=ModelDefinition(
+            id="gemini",
+            provider="google",
+            api_model_id="gemini-2.5-flash",
+            env_key_name="GOOGLE_API_KEY",
+        ),
+        call_type="propose",
+        move_number=1,
+        player_name="Ada",
+    )
+    assert google_record.input_tokens == 100
+    assert google_record.output_tokens == 10
+    assert google_record.cache_creation_tokens is None
+    assert google_record.cache_read_tokens is None
+
+    log_path = tmp_path / "token_usage.jsonl"
+    rows = [
+        {
+            "provider": provider,
+            "move_number": 1,
+            "usage_available": True,
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_creation_tokens": None,
+            "cache_read_tokens": 90_000,
+        }
+        for provider in ("openai", "xai", "google")
+    ]
+    log_path.write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    _per_turn, game = summarize_token_usage_log(log_path)
+    assert game.input_tokens == 300
+    assert game.output_tokens == 30
+    assert game.total_tokens == 330
+    assert game.calls_with_unavailable_usage == 0
+    restored = UsageBudgetGuard(
+        UsageBudget(max_total_tokens_per_game=400),
+        log_path=log_path,
+    )
+    assert restored.known_total_tokens == 330
+    restored.before_call()
