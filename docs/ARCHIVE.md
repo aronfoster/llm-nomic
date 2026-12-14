@@ -268,8 +268,14 @@ Procedure:
 
 1. Export and verify locally, and record the SHA-256 of the zip.
 2. Search the folder for the exact file name. If a file with that name
-   exists, do not upload again; download it and compare SHA-256 instead.
-   Never overwrite an existing revision.
+   exists, do not upload again. Download it and run `verify` on the
+   downloaded copy. Treat it as the same revision when `verify` passes
+   and its manifest `revision` and `content_sha256` match the local
+   export. Two exports of one revision have different zip bytes, because
+   the manifest records `exported_at`, so compare zip SHA-256 only when
+   re-checking the exact local file that was uploaded. If `verify` fails
+   or the identity differs, stop and record it on the LN issue. Never
+   overwrite an existing revision.
 3. Upload the zip, then the review if there is one.
 4. Download the zip into a fresh directory and compare its SHA-256 with
    the local zip. Then run `verify`, and `import` into a new destination,
