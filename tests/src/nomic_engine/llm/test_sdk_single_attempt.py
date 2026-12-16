@@ -14,6 +14,7 @@ import pytest
 from src.nomic_engine.data_models import ChatMessage, ModelDefinition
 from src.nomic_engine.llm.api_clients import (
     AnthropicApiClient,
+    ApiClientProtocol,
     BudgetedApiClient,
     GoogleApiClient,
     OpenAICompatibleApiClient,
@@ -102,14 +103,15 @@ def test_guarded_call_makes_one_http_attempt(
     seen: list[httpx.Request] = []
     http_client = httpx.Client(transport=_handler(failure, seen))
     model = _model(provider)
+    inner: ApiClientProtocol
     if provider == "anthropic":
-        inner: object = AnthropicApiClient(model, http_client=http_client)
+        inner = AnthropicApiClient(model, http_client=http_client)
     elif provider == "google":
         inner = GoogleApiClient(model, http_client=http_client)
     else:
         inner = OpenAICompatibleApiClient(model, http_client=http_client)
     guard = UsageBudgetGuard(UsageBudget(max_calls_per_game=1))
-    wrapped = BudgetedApiClient(inner, guard, model.provider)  # type: ignore[arg-type]
+    wrapped = BudgetedApiClient(inner, guard, model.provider)
     try:
         result = wrapped.get_completion(
             [ChatMessage(role="user", content="hi")]

@@ -489,4 +489,8 @@ This is the long-term backlog and TODO scratchpad.
   (`getaddrinfo` / `gethostbyname`), and non-loopback UDP `sendto`.
   A subprocess can still open its own sockets. `main()` loads `.env`
   after arguments are accepted; `--help` does not.~~ *(LN-7)*
+* ~~Unexplained `# type: ignore` comments in the usage-budget tests
+  are gone. The guarded SDK client is typed as `ApiClientProtocol`,
+  typo payloads go through `model_validate`, and the shared-guard
+  test builds a real `GameManager`. Assertions are unchanged.~~ *(LN-9)*
 * Improve code documentation using markdown files for developers (especially Claude Code and Codex) to read
