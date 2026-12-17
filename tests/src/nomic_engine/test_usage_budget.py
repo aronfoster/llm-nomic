@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import anthropic.types
@@ -125,21 +124,25 @@ def test_default_budget_is_unlimited() -> None:
 def test_budget_typo_fails_to_load() -> None:
     """A misspelled budget key is an error, not an unlimited game."""
     with pytest.raises(ValidationError) as direct:
-        UsageBudget(max_call_per_game=5)  # type: ignore[call-arg]
+        UsageBudget.model_validate({"max_call_per_game": 5})
     assert "max_call_per_game" in str(direct.value)
     assert "Extra inputs are not permitted" in str(direct.value)
 
     with pytest.raises(ValidationError) as loaded:
-        GameConfig(
-            players=[PlayerConfig(name="Ada", model_id="human")],
-            budget={"max_tokens_per_game": 100},
+        GameConfig.model_validate(
+            {
+                "players": [{"name": "Ada", "model_id": "human"}],
+                "budget": {"max_tokens_per_game": 100},
+            }
         )
     assert "max_tokens_per_game" in str(loaded.value)
 
     # GameConfig itself still ignores unknown keys.
-    config = GameConfig(
-        players=[PlayerConfig(name="Ada", model_id="human")],
-        not_a_real_field=True,  # type: ignore[call-arg]
+    config = GameConfig.model_validate(
+        {
+            "players": [{"name": "Ada", "model_id": "human"}],
+            "not_a_real_field": True,
+        }
     )
     assert config.budget.max_calls_per_game is None
 
@@ -930,6 +933,7 @@ def test_cheap_example_config_loads() -> None:
 def test_players_and_judge_share_one_guard(
     mock_player_factory: MagicMock,
     mock_judge_factory: MagicMock,
+    tmp_path: Path,
 ) -> None:
     budget = UsageBudget(
         max_calls_per_game=60,
@@ -947,14 +951,13 @@ def test_players_and_judge_share_one_guard(
         judge_model=model,
         budget=budget,
     )
-    manager = SimpleNamespace(
-        game_config=config,
-        memory_manager=None,
-        token_usage_logger=None,
-        usage_guard=guard,
-    )
-    instantiate_players(manager, ModelLibrary(models=[model]))  # type: ignore[arg-type]
-    instantiate_judge(manager)  # type: ignore[arg-type]
+    manager = GameManager(tmp_path)
+    manager.game_config = config
+    manager.memory_manager = None
+    manager.token_usage_logger = None
+    manager.usage_guard = guard
+    instantiate_players(manager, ModelLibrary(models=[model]))
+    instantiate_judge(manager)
 
     assert mock_player_factory.call_count == 2
     for call in mock_player_factory.call_args_list:
