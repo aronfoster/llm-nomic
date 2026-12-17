@@ -42,7 +42,7 @@ from ..usage_budget import (
     log_refused_attempts,
 )
 from ..utils.player_label import assemble_player_label
-from ..validation.validator import apply_modify_revision
+from ..validation.revision import apply_modify_revision
 from .base_player import BasePlayer
 
 if TYPE_CHECKING:

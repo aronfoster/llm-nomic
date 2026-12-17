@@ -9,6 +9,10 @@ Tests cover:
 - Stateful conversation history management
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,6 +29,34 @@ from src.nomic_engine.data_models import (
     RuleStatus,
 )
 from src.nomic_engine.players.llm_player import LLMPlayer
+
+
+def test_llm_player_imports_in_a_fresh_interpreter() -> None:
+    """Importing the player must not require the engine to load first.
+
+    ``apply_modify_revision`` lives in ``validation.revision``, which
+    does not import ``core``. Importing ``validator`` from the player
+    pulls in ``core``, then ``game_loop``, which imports this module
+    while it is still initializing.
+    """
+    repo_root = Path(__file__).resolve().parents[4]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(repo_root), str(repo_root / "src")]
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import src.nomic_engine.players.llm_player",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.fixture

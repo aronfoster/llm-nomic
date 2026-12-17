@@ -31,7 +31,8 @@ from ..players.base_player import BasePlayer
 from ..players.llm_player import LLMPlayer
 from ..usage_budget import UsageBudgetExceeded
 from ..utils.player_label import format_player_label
-from ..validation.validator import apply_modify_revision, validate_proposal
+from ..validation.revision import apply_modify_revision
+from ..validation.validator import validate_proposal
 from .game_manager import GameManager
 
 logger = logging.getLogger(__name__)

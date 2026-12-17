@@ -40,7 +40,7 @@ from src.nomic_engine.game_creator import (
 from src.nomic_engine.llm.parsers import parse_revision_response
 from src.nomic_engine.llm.prompt_builder import PromptBuilder
 from src.nomic_engine.main import run_game
-from src.nomic_engine.validation.validator import apply_modify_revision
+from src.nomic_engine.validation.revision import apply_modify_revision
 from tests.scripted_client import ScriptedApiClient
 
 AMENDMENT = (
