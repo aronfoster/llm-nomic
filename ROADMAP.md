@@ -410,6 +410,15 @@ Our architecture is built on these principles:
     "(YOU)" (LL-003).
   - Evidence: game `live-20261209-144151`, archive revision
     `40e0dd469091f164`. The archive and its scores are unchanged.
+- Addressed. [LN-22](https://foster.youtrack.cloud/issue/LN-22): A
+  revision names its operation. A repeal revised into an amendment is
+  voted on and applied as that amendment (rule 108 numbering). A
+  revision that pairs REPEAL with new text, or AMEND with no resulting
+  text, is retried and otherwise kept as the original proposal. The
+  type is not inferred from the rationale, and the ballot is not
+  reinterpreted after the vote.
+  - Evidence: game `live-20261216-190415`, turn 1, proposal 301,
+    rule 206. The historical archive is unchanged.
 
 ### Low Priority
 

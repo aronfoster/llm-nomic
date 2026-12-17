@@ -42,6 +42,7 @@ from ..usage_budget import (
     log_refused_attempts,
 )
 from ..utils.player_label import assemble_player_label
+from ..validation.validator import apply_modify_revision
 from .base_player import BasePlayer
 
 if TYPE_CHECKING:
@@ -590,16 +591,9 @@ class LLMPlayer(BasePlayer):
             return kept_proposal
 
         # action == "MODIFY"
-        # Create a copy and update with new values if provided
-        new_proposal = proposal.model_copy()
-        new_text = data["new_text"]
-        if new_text:
-            new_proposal.new_text = new_text
-        rationale = data["rationale"]
-        if rationale:
-            new_proposal.rationale = rationale
-        new_proposal.private_thoughts = data["private_thoughts"]
-        return new_proposal
+        # The revision names the operation. Type, target, and text are
+        # checked together before this proposal is returned for a vote.
+        return apply_modify_revision(proposal, data)
 
     def update_memory(
         self,

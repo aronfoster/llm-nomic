@@ -1818,6 +1818,7 @@ class TestLLMPlayerRevise:
             text="""{
             "private_thoughts": "Will address the concerns by modifying",
             "action": "MODIFY",
+            "type": "Add",
             "new_text": "Modified rule text",
             "rationale": "Improved rationale"
         }""",
@@ -1828,6 +1829,7 @@ class TestLLMPlayerRevise:
         mock_parse.return_value = {
             "private_thoughts": "Will address the concerns by modifying",
             "action": "MODIFY",
+            "type": "Add",
             "new_text": "Modified rule text",
             "rationale": "Improved rationale",
         }
@@ -1891,6 +1893,7 @@ class TestLLMPlayerRevise:
         mock_parse.return_value = {
             "private_thoughts": "Only updating the text",
             "action": "MODIFY",
+            "type": "Add",
             "new_text": "Only text updated",
             "rationale": None,
         }
@@ -2174,6 +2177,7 @@ class TestLLMPlayerRevise:
         good_data = {
             "private_thoughts": "t",
             "action": "MODIFY",
+            "type": "Add",
             "new_text": "Fixed rule text",
             "rationale": "better",
         }
@@ -2229,6 +2233,7 @@ class TestLLMPlayerRevise:
         mock_parse.return_value = {
             "private_thoughts": "t",
             "action": "MODIFY",
+            "type": "Add",
             "new_text": "Illegal text",
             "rationale": "r",
         }

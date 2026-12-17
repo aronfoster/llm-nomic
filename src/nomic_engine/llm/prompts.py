@@ -206,12 +206,18 @@ This is your FINAL attempt. Output ONLY a valid JSON object with these
 exact keys in order:
 1. "private_thoughts"
 2. "action" (one of: "KEEP", "MODIFY", "WITHDRAW")
-3. "new_text" (string if modifying rule text, else null)
-4. "rationale" (string if modifying rationale, else null)
+3. "type" (on MODIFY: "ADD", "AMEND", "REPEAL", or "TRANSMUTE"; otherwise null)
+4. "new_text" (string if modifying rule text, else null)
+5. "rationale" (string if modifying rationale, else null)
 
 Remember:
+- MODIFY must name "type". That type is the operation put to a vote.
+- The operation is not inferred from the rationale.
+- REPEAL and TRANSMUTE must set new_text to null. To amend instead,
+  set type to "AMEND" and provide new_text.
+- AMEND and ADD must leave the resulting proposal with rule text.
+- KEEP and WITHDRAW set type, new_text, and rationale to null.
 - If action is "MODIFY", at least one of new_text or rationale must be provided
-- If action is "KEEP" or "WITHDRAW", both new_text and rationale should be null
 
 No other text. Just the JSON object:"""
 
@@ -239,8 +245,13 @@ Please try again. Output ONLY a valid JSON object with these exact keys
 in order:
 1. "private_thoughts"
 2. "action" (one of: "KEEP", "MODIFY", "WITHDRAW")
-3. "new_text" (string if modifying rule text, else null)
-4. "rationale" (string if modifying rationale, else null)
+3. "type" (on MODIFY: "ADD", "AMEND", "REPEAL", or "TRANSMUTE"; otherwise null)
+4. "new_text" (string if modifying rule text, else null)
+5. "rationale" (string if modifying rationale, else null)
+
+The "type" field is the operation. Do not describe a different operation
+only in the rationale. REPEAL with new text, and AMEND or ADD with no
+resulting rule text, are invalid.
 
 No other text. Just the JSON object:"""
 
@@ -466,7 +477,7 @@ INSTRUCTION_REVISE = """=== REVISION DECISION ===
 
 Based on the feedback, you must decide what to do with your proposal:
 - "KEEP": Proceed to vote with the original proposal unchanged
-- "MODIFY": Change the proposal text and/or rationale before voting
+- "MODIFY": Change the operation, rule text, and/or rationale before voting
 - "WITHDRAW": Cancel the proposal entirely (no vote will occur)
 
 You must output EXACTLY one JSON object with these keys IN THIS ORDER:
@@ -474,12 +485,22 @@ You must output EXACTLY one JSON object with these keys IN THIS ORDER:
    the discussions? How do you interpret other players' positions? What is
    your best move here? (This is private)
 2. "action": Exactly one of: "KEEP", "MODIFY", or "WITHDRAW" (uppercase)
-3. "new_text": If action is "MODIFY" and you want to change the rule text,
+3. "type": If action is "MODIFY", exactly one of "ADD", "AMEND", "REPEAL",
+   or "TRANSMUTE" (uppercase). This is the operation that will be voted on.
+   If action is "KEEP" or "WITHDRAW", null.
+4. "new_text": If action is "MODIFY" and you want to change the rule text,
    provide the new text here. Otherwise null.
-4. "rationale": If action is "MODIFY" and you want to change the rationale,
+5. "rationale": If action is "MODIFY" and you want to change the rationale,
    provide the new rationale here. Otherwise null.
 
 The order matters. Think BEFORE you decide.
+
+The "type" field is the operation. Do not describe a different operation only
+in the rationale. A repeal revised into an amendment must set type to "AMEND"
+and provide new_text. "REPEAL" or "TRANSMUTE" with new_text is invalid.
+"AMEND" or "ADD" whose resulting proposal has no rule text is invalid.
+Null new_text on AMEND or ADD keeps the current rule text. The target rule
+stays the proposal's current target.
 
 {json_format_enforcement}
 

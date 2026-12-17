@@ -89,6 +89,7 @@ private_thoughts: The discussion surfaced some real enthusiasm for the wager mec
 ## REVISE_MODIFY_EXAMPLE
 
 private_thoughts: Bob wants the bonus reduced to 2 points because 5 feels swingy to him. He's right that it's swingy — that's the point — but I'd rather have him vote yes on a slightly tamer version than no on the version I actually want. The nemesis declaration stays in the rationale, the rivalry mechanic stays intact. I'm only giving up the number.
+type: AMEND
 new_text: When submitting a proposal, the proposer may name one other player as their Nemesis by including the declaration "My Nemesis is [player name]" in their rationale. If the declared Nemesis votes against the proposal and it passes anyway, the proposing player earns 3 bonus points.
 rationale: Adjusted the bonus to 3 points based on Bob's feedback — keeps the mechanic meaningful without the swing factor.
 

@@ -31,7 +31,7 @@ from ..players.base_player import BasePlayer
 from ..players.llm_player import LLMPlayer
 from ..usage_budget import UsageBudgetExceeded
 from ..utils.player_label import format_player_label
-from ..validation.validator import validate_proposal
+from ..validation.validator import apply_modify_revision, validate_proposal
 from .game_manager import GameManager
 
 logger = logging.getLogger(__name__)
@@ -638,13 +638,10 @@ class GameLoop:
             ) -> None:
                 if data["action"] != "MODIFY":
                     return  # KEEP and WITHDRAW need no legality check
-                revised = original_proposal.model_copy()
-                new_text = data["new_text"]
-                if new_text:
-                    revised.new_text = new_text
-                rationale = data["rationale"]
-                if rationale:
-                    revised.rationale = rationale
+                # Type, target, and text are checked together here,
+                # before any ballot is built. A contradictory revision
+                # retries; it is not cast to another operation.
+                revised = apply_modify_revision(original_proposal, data)
                 is_valid, error_message = validate_proposal(
                     revised, player_name, game_manager
                 )
@@ -1264,6 +1261,9 @@ class GameLoop:
             revised.proposer_name, self.game_manager.game_config
         )
         print(f"\n[revised] {proposer_label} modified the proposal:")
+        print(f"  Type: {revised.type.value}")
+        if revised.target_rule_id:
+            print(f"  Target Rule: {revised.target_rule_id}")
         if revised.new_text:
             print(f"  New Text: {revised.new_text}")
         if revised.rationale:

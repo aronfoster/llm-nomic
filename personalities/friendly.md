@@ -87,6 +87,7 @@ private_thoughts: Both other players responded positively and no one raised subs
 ## REVISE_MODIFY_EXAMPLE
 
 private_thoughts: Alice is fully supportive with unanimous YES, signaling likely yes vote. Bob is opposed due to perceived benefit to Alice's lead but open in principle—his suggestion shows room to negotiate. Modifying to add a trailing player bonus addresses his fairness concern directly, potentially flipping him to yes for unanimity.
+type: AMEND
 rationale: Boosts scoring to speed up the game for all, with an extra 10-point bonus for last-place players to promote fairness and catch-up opportunities, directly addressing position concerns. Rewards persuasion while helping trailers like me—win-win for exciting play!
 
 ## REVISE_WITHDRAW_EXAMPLE

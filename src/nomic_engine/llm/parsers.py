@@ -39,11 +39,27 @@ class ProposalResponse(TypedDict):
     new_text: str | None
 
 
+OperationName = Literal["Add", "Amend", "Repeal", "Transmute"]
+
+_OPERATION_TYPES: dict[str, OperationName] = {
+    "ADD": "Add",
+    "AMEND": "Amend",
+    "REPEAL": "Repeal",
+    "TRANSMUTE": "Transmute",
+}
+
+
 class RevisionResponse(TypedDict):
-    """Return type for parse_revision_response."""
+    """Return type for parse_revision_response.
+
+    ``type`` is the operation a MODIFY revision will put to a vote.
+    It is None for KEEP and WITHDRAW. The engine does not infer an
+    operation from the rationale.
+    """
 
     private_thoughts: str
     action: Literal["KEEP", "MODIFY", "WITHDRAW"]
+    type: OperationName | None
     new_text: str | None
     rationale: str | None
 
@@ -69,6 +85,31 @@ class MaintainStateResponse(TypedDict):
     private_thoughts: str
     flags: dict[str, Any]
     target_score: int | None
+
+
+def _parse_operation_type(raw: object) -> OperationName:
+    """Normalize a proposal operation name.
+
+    Args:
+        raw: The JSON ``type`` value.
+
+    Returns:
+        The ``ProposalType`` value (``Add``, ``Amend``, ``Repeal``,
+        or ``Transmute``).
+
+    Raises:
+        ValueError: ``raw`` is not one of the four operations.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"type must be a string, got {type(raw).__name__}.")
+    normalized = raw.upper()
+    if normalized not in _OPERATION_TYPES:
+        valid = "ADD, AMEND, REPEAL, TRANSMUTE"
+        raise ValueError(
+            f"Invalid type value: '{raw}'. "
+            f"Must be one of: {valid} (case-insensitive)."
+        )
+    return _OPERATION_TYPES[normalized]
 
 
 def _extract_json_string(text: str) -> str:
@@ -320,29 +361,8 @@ def parse_proposal_response(response_text: str) -> ProposalResponse:
         )
 
     # Step 5: Validate type value (case-insensitive)
-    proposal_type = data["type"]
-    if not isinstance(proposal_type, str):
-        raise ValueError(
-            f"type must be a string, got {type(proposal_type).__name__}."
-        )
-
-    # Normalize to capitalized format matching ProposalType enum values
-    proposal_type_upper = proposal_type.upper()
-    # Map from uppercase to ProposalType enum values
-    type_map: dict[str, Literal["Add", "Amend", "Repeal", "Transmute"]] = {
-        "ADD": "Add",
-        "AMEND": "Amend",
-        "REPEAL": "Repeal",
-        "TRANSMUTE": "Transmute",
-    }
-    if proposal_type_upper not in type_map:
-        valid = "ADD, AMEND, REPEAL, TRANSMUTE"
-        raise ValueError(
-            f"Invalid type value: '{proposal_type}'. "
-            f"Must be one of: {valid} (case-insensitive)."
-        )
-
-    type_lit = type_map[proposal_type_upper]
+    type_lit = _parse_operation_type(data["type"])
+    proposal_type_upper = type_lit.upper()
 
     # Step 6: Validate that private_thoughts and rationale are strings
     if not isinstance(data["private_thoughts"], str):
@@ -584,9 +604,14 @@ def parse_revision_response(response_text: str) -> RevisionResponse:
     {
         "private_thoughts": "Strategic analysis...",
         "action": "KEEP" | "MODIFY" | "WITHDRAW",
+        "type": "ADD" | "AMEND" | "REPEAL" | "TRANSMUTE" | null,
         "new_text": "New rule text..." | null,
         "rationale": "New rationale..." | null
     }
+
+    MODIFY must name ``type``. That type is the operation. KEEP and
+    WITHDRAW set ``type`` to null. A REPEAL or TRANSMUTE with new_text
+    is invalid. The rationale is not an operation.
 
     Args:
         response_text: The raw text response from the LLM.
@@ -611,7 +636,7 @@ def parse_revision_response(response_text: str) -> RevisionResponse:
         raise ValueError(
             f"Response is not valid JSON. Error: {e}. "
             f"Expected a JSON object with keys: private_thoughts, action, "
-            f"new_text, rationale."
+            f"type, new_text, rationale."
         )
 
     # Step 3: Validate that it's a dictionary
@@ -627,8 +652,8 @@ def parse_revision_response(response_text: str) -> RevisionResponse:
     if missing_keys:
         raise ValueError(
             f"Missing required key(s): {', '.join(missing_keys)}. "
-            f"Required keys are: private_thoughts, action, new_text, "
-            f"rationale."
+            f"Required keys are: private_thoughts, action, type, "
+            f"new_text, rationale."
         )
 
     # Step 5: Validate action value (case-insensitive)
@@ -667,6 +692,8 @@ def parse_revision_response(response_text: str) -> RevisionResponse:
             f"new_text must be a string or null, "
             f"got {type(new_text).__name__}."
         )
+    if isinstance(new_text, str) and not new_text.strip():
+        raise ValueError("new_text must be a non-empty string or null.")
 
     # Step 8: Validate rationale type (string or null)
     rationale = data.get("rationale")
@@ -676,15 +703,40 @@ def parse_revision_response(response_text: str) -> RevisionResponse:
             f"got {type(rationale).__name__}."
         )
 
-    # Step 9: CRITICAL Game Logic Validation for MODIFY action
+    # Step 9: The operation is explicit. Prose does not choose it.
+    raw_type = data.get("type")
+    operation: OperationName | None
+    if raw_type is None:
+        operation = None
+    else:
+        operation = _parse_operation_type(raw_type)
+
     if action_normalized == "MODIFY":
+        if operation is None:
+            raise ValueError(
+                "MODIFY requires an explicit 'type' "
+                "(ADD, AMEND, REPEAL, or TRANSMUTE). "
+                "The operation is not inferred from the rationale."
+            )
+        if operation in ("Repeal", "Transmute") and new_text is not None:
+            raise ValueError(
+                f"{operation.upper()} revisions must not have 'new_text'. "
+                "Set new_text to null, or set type to AMEND and provide "
+                "the amendment text. The type is not inferred from the "
+                "rationale."
+            )
         # MODIFY: At least one of new_text or rationale must be provided
         if not new_text and not rationale:
             raise ValueError(
                 "MODIFY action requires at least one of 'new_text' or "
-                "'rationale' to be provided. If you want to keep the proposal "
-                "unchanged, use 'KEEP' instead."
+                "'rationale' to be provided. If you want to keep the "
+                "proposal unchanged, use 'KEEP' instead."
             )
+    elif operation is not None:
+        raise ValueError(
+            f"{action_lit} must set 'type' to null. "
+            "Only MODIFY names an operation."
+        )
 
     private_thoughts_r: str = data["private_thoughts"]
     new_text_r: str | None = new_text
@@ -692,6 +744,7 @@ def parse_revision_response(response_text: str) -> RevisionResponse:
     return RevisionResponse(
         private_thoughts=private_thoughts_r,
         action=action_lit,
+        type=operation,
         new_text=new_text_r,
         rationale=rationale_r,
     )
