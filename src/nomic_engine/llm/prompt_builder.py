@@ -463,11 +463,17 @@ class PromptBuilder:
         withdraw_f = parse_section_fields(
             sections.get("REVISE_WITHDRAW_EXAMPLE", "")
         )
+        modify_type = modify_f.get("type", "AMEND").strip().upper()
+        if not modify_type:
+            modify_type = "AMEND"
+        modify_text = modify_f.get("new_text", "").strip()
+        modify_rationale = modify_f.get("rationale", "").strip()
         examples = [
             json.dumps(
                 {
                     "private_thoughts": keep_f.get("private_thoughts", ""),
                     "action": "KEEP",
+                    "type": None,
                     "new_text": None,
                     "rationale": None,
                 },
@@ -477,8 +483,9 @@ class PromptBuilder:
                 {
                     "private_thoughts": modify_f.get("private_thoughts", ""),
                     "action": "MODIFY",
-                    "new_text": modify_f.get("new_text", ""),
-                    "rationale": modify_f.get("rationale", ""),
+                    "type": modify_type,
+                    "new_text": modify_text or None,
+                    "rationale": modify_rationale or None,
                 },
                 indent=2,
             ),
@@ -486,6 +493,7 @@ class PromptBuilder:
                 {
                     "private_thoughts": withdraw_f.get("private_thoughts", ""),
                     "action": "WITHDRAW",
+                    "type": None,
                     "new_text": None,
                     "rationale": None,
                 },

@@ -89,6 +89,7 @@ private_thoughts: The discussion broke exactly as I planned. Bob raised a mild c
 ## REVISE_MODIFY_EXAMPLE
 
 private_thoughts: Bob identified the edge case I was hoping he'd miss. He hasn't figured out the real exploit but if he votes no I lose the turn points entirely. I can make a cosmetic concession that appears to address his concern without touching the part of the rule that actually matters. Give him the words he wants. Keep the mechanism intact.
+type: AMEND
 new_text: At the end of each turn, after all other scoring rules are evaluated, if a player's score is divisible by 7, that player receives 4 additional points. This bonus applies at most once per player per turn.
 rationale: Good catch from Bob — adding the once-per-turn clarification eliminates any ambiguity about stacking. This is a tighter, cleaner rule and I appreciate the careful reading.
 

@@ -83,6 +83,7 @@ private_thoughts: Review the discussion. Did anyone raise a concern that changes
 ## REVISE_MODIFY_EXAMPLE
 
 private_thoughts: Identify which concern from discussion is worth addressing and whether a modification would secure more votes without compromising your intent.
+type: AMEND
 new_text: Players gain 1 point for successful proposals, excluding unanimous votes.
 rationale: Addresses the edge case raised in discussion while preserving the core intent.
 

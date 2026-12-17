@@ -170,7 +170,13 @@ class TestInstructionBlocks:
 
     def test_instruction_revise_contains_json_keys(self):
         """Test INSTRUCTION_REVISE contains required JSON keys."""
-        json_keys = ["private_thoughts", "action", "new_text", "rationale"]
+        json_keys = [
+            "private_thoughts",
+            "action",
+            "type",
+            "new_text",
+            "rationale",
+        ]
         for key in json_keys:
             assert (
                 key in prompts.INSTRUCTION_REVISE
