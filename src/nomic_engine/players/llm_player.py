@@ -539,6 +539,10 @@ class LLMPlayer(BasePlayer):
         Returns:
             The (potentially) revised Proposal object,
             or None if the player chooses to withdraw the proposal.
+            When retries are exhausted, or a MODIFY fails the type,
+            target, and text check after the retry loop, the original
+            proposal is returned (KEEP). The game loop passes a
+            validator so that check normally runs inside the retry loop.
         """
         self._current_move_number = game_state.move_number
 
@@ -593,7 +597,17 @@ class LLMPlayer(BasePlayer):
         # action == "MODIFY"
         # The revision names the operation. Type, target, and text are
         # checked together before this proposal is returned for a vote.
-        return apply_modify_revision(proposal, data)
+        # The game loop's validator runs that check inside the retry
+        # loop. A caller with no validator still gets the KEEP fallback
+        # instead of a ValueError that would stall the turn.
+        try:
+            return apply_modify_revision(proposal, data)
+        except ValueError as exc:
+            logger.error(
+                f"{self.player_name}: Revision failed the type, target, "
+                f"and text check ({exc}). Defaulting to KEEP."
+            )
+            return proposal
 
     def update_memory(
         self,

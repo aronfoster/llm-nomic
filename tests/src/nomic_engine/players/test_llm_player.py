@@ -2255,6 +2255,63 @@ class TestLLMPlayerRevise:
         assert result is proposal
         assert mock_api_instance.get_completion.call_count == max_retries
 
+    @patch("src.nomic_engine.players.llm_player.PromptBuilder")
+    @patch("src.nomic_engine.players.llm_player.create_api_client")
+    @patch("src.nomic_engine.players.llm_player.parse_revision_response")
+    def test_revise_inconsistent_modify_without_validator_keeps_original(
+        self,
+        mock_parse,
+        mock_api_client_class,
+        mock_prompt_builder_class,
+        model_config,
+        game_state,
+        rules,
+    ):
+        """An illegal MODIFY with no validator falls back to KEEP.
+
+        The parser accepts AMEND with null text. The consistency check
+        then rejects it. Without a post_parse_validator that check runs
+        after the retry loop, and revise() returns the original proposal
+        instead of raising.
+        """
+        mock_api_instance = MagicMock()
+        mock_api_client_class.return_value = mock_api_instance
+        mock_prompt_builder_instance = MagicMock()
+        mock_prompt_builder_class.return_value = mock_prompt_builder_instance
+        pb = mock_prompt_builder_instance
+        pb.build_revision_instruction.return_value = ChatMessage(
+            role="user", content="revise instruction"
+        )
+        repeal = Proposal(
+            proposer_name="Alice",
+            move_number=1,
+            type=ProposalType.REPEAL,
+            proposal_id="301",
+            target_rule_id="206",
+            new_text=None,
+            rationale="Repeal rule 206",
+        )
+        mock_parse.return_value = {
+            "private_thoughts": "amend instead",
+            "action": "MODIFY",
+            "type": "Amend",
+            "new_text": None,
+            "rationale": "Let's amend Rule 206 rather than repeal it.",
+        }
+        mock_api_instance.get_completion.return_value = CompletionResult(
+            text="response", raw_response=None, client_latency_ms=0
+        )
+
+        player = LLMPlayer("TestPlayer", model_config)
+        player.turn_history = [ChatMessage(role="system", content="sys")]
+
+        result = player.revise(repeal, [], game_state, rules)
+
+        assert result is repeal
+        assert result.type == ProposalType.REPEAL
+        assert result.new_text is None
+        assert mock_api_instance.get_completion.call_count == 1
+
 
 class TestLLMPlayerStatefulHistory:
     """Tests for stateful conversation history management."""
