@@ -1,4 +1,155 @@
-# Live run on a ChatGPT plan (Sign in with ChatGPT, no API key)
+# Live runs on a ChatGPT plan (no API key)
+
+Two routes exist. **Codex CLI is the one to use for the first bounded
+game.** Sign in with ChatGPT is implemented and stays in the tree, but
+OpenAI denies it for this ChatGPT Business org with
+`3p_delegated_access_policy_denied` even when the admin settings allow
+third-party plan use. Do not use that route for the first game.
+
+Both routes are virtual-first: the Grok Bot VM, not a personal desktop.
+
+## Codex CLI (current route)
+
+llm-nomic runs OpenAI's official `codex exec` once per model call. It
+does not borrow Codex's client id or tokens, and it never reads, copies,
+or logs Codex auth files. You sign in with the Codex CLI itself. The
+adapter only points `CODEX_HOME` at a dedicated directory.
+
+The engine builds the full prompt and passes it on stdin. Each call is a
+new process (`--ephemeral`, no resume) in an empty temp directory, with
+tools, hooks, web search, MCP, and history disabled. Shell, unified
+exec, and Code Mode features (`code_mode`, `code_mode_only`,
+`code_mode_host`, and the other live code-mode keys) are set false on
+the command line, but only when `codex features list` names that key.
+A list that times out, exits nonzero, or cannot be parsed refuses the
+run. It is not replaced with a pinned floor. CLI 0.163.0 does not list
+`code_mode_mcp_result_dedup`,
+`code_mode_host_output_truncation`, `code_mode_all_tools_schema`, or
+`code_mode_schema_composition`. Those keys are not sent unless a later
+CLI lists them. See `src/nomic_engine/llm/codex_cli_adapter.py` for the
+flag list and the doc citations.
+
+The run refuses, before `codex` starts, when a managed or requirements
+policy file is present or cannot be checked. That includes
+`/etc/codex/requirements.toml`, `/etc/codex/managed_config.toml`, and,
+inside the dedicated `CODEX_HOME`, `requirements.toml`,
+`managed_config.toml`, `cloud-requirements-cache.json`, and
+`cloud-config-bundle-cache.json`. Those paths are statted only. They
+are not opened, and `config.toml` is not one of them
+(`--ignore-user-config` skips it). Deleting a cloud cache does not make
+the next `codex exec` safe: a ChatGPT Business login can fetch
+requirements again inside that process and pin features above `-c`.
+
+That check does not make the credential directory unreadable. A model
+catalog that selects Code Mode only, or a cloud requirements fetch
+during `codex exec`, can still register command execution. The read-only
+sandbox allows reads, so a tool subprocess could read `CODEX_HOME`
+before the adapter sees the JSONL event. Rejecting the event does not
+undo that read. Closing it needs filesystem isolation so tool
+subprocesses cannot read the credential directory. That isolation is
+not implemented here. Decide that before the first live game.
+
+### 1. Install Codex and sign in, on the VM
+
+From the repository root, after `pip install -r requirements.txt`:
+
+```sh
+mkdir -p "$HOME/.config/llm-nomic/codex-home"
+CODEX_HOME="$HOME/.config/llm-nomic/codex-home" codex login
+```
+
+Choose the ChatGPT account (the plan that already works in Codex). Do
+not pass an API key. Do not point `CODEX_HOME` at `~/.codex`. llm-nomic
+refuses that directory so a desktop Codex profile is not picked up.
+
+This login is not run by llm-nomic. `openai-codex-cli login` only prints
+these commands.
+
+### 2. Cloud cache check before the live game
+
+`codex exec` on a ChatGPT Business, Enterprise, or Education login can
+write a cloud config cache into `CODEX_HOME` the first time it fetches
+workspace requirements. llm-nomic then refuses every later call.
+`cloud-requirements-cache.json`, `cloud-config-bundle-cache.json`, and
+any top-level `managed-config-<namespace>.json` are on the refuse list.
+The namespaced name is found by listing the directory. If that directory
+cannot be listed, the start refuses. The files are not opened. Deleting
+the file is not a recovery: the next exec can fetch and write it again.
+`--ephemeral` does not stop that write. In
+Codex 0.163.0 (`codex-rs/cloud-config/src/service.rs` and `cache.rs`) the
+disk cache is on by default, and the without-cache constructor is a
+separate API. `--ephemeral` only skips persisting the session rollout.
+It is not that constructor.
+
+`cloud-requirements-cache.json` is not a filename in the 0.163.0 binary
+or in the current Codex default branch. `cloud-config-bundle-cache.json`
+is. `CloudConfigBundleCache::for_source` can also write
+`managed-config-<namespace>.json`. List the directory; do not look for
+only one name.
+
+Do this after `codex login` and before the bounded game. llm-nomic's
+`--dry-run` does not start `codex`, so it cannot create the cache. One
+real `codex exec` is required. That call uses the ChatGPT plan. It is
+not the game.
+
+```sh
+mkdir -p "$HOME/codex-cache-check"
+cd "$HOME/codex-cache-check"
+CODEX_HOME="$HOME/.config/llm-nomic/codex-home" \
+  codex exec --ephemeral --skip-git-repo-check --sandbox read-only \
+  "Reply with the single word ok."
+find "$HOME/.config/llm-nomic/codex-home" -maxdepth 1 -printf '%f\n'
+```
+
+Stop before the live game if that listing contains
+`cloud-requirements-cache.json`, `cloud-config-bundle-cache.json`, or
+`managed-config-`. The design has to change first. Do not delete the
+cache and continue. Do not copy auth files into a temporary
+`CODEX_HOME`. The likely change is filesystem isolation so a tool
+subprocess cannot read `CODEX_HOME`. That isolation is not in this
+repository. It is Aron's decision.
+
+If the listing has neither cache, continue to the dry run and the
+bounded game. A cache that appears later still refuses the next start,
+and the error names the file and points back at this section.
+
+### 3. Dry run, then the bounded game
+
+```sh
+python -m src.nomic_engine.live_run openai-codex-cli \
+  --codex-home "$HOME/.config/llm-nomic/codex-home" \
+  --dry-run
+
+python -m src.nomic_engine.live_run openai-codex-cli \
+  --codex-home "$HOME/.config/llm-nomic/codex-home"
+```
+
+The dry run prints the players, model, caps, `CODEX_HOME`, and the
+isolation flags. It does not create a game directory and it does not
+start `codex`. The live command plays Ada and Grace plus an LLM judge
+on model `codex-cli` (`config/models.yml`, default `api_model_id`
+`gpt-5.2`). Change that id if this Codex login rejects it.
+
+| Cap | Default | Flag |
+| --- | --- | --- |
+| turns | 2 | `--turns` |
+| provider calls (retries count) | 40 | `--max-calls` |
+| total tokens | 200,000 | `--max-tokens` |
+| wall time | 1200 s | `--max-wall-seconds` |
+| per-call timeout | 120 s | `--call-timeout-seconds` |
+
+- A missing or expired Codex login stops the game. Sign in again with
+  the same `CODEX_HOME`. That error is not retried.
+- A rate limit or a 5xx is retryable. If the failed attempt reports no
+  usage and a token cap is set, the next call is still refused: missing
+  usage is unavailable, not zero.
+- `--allow-missing-usage` drops the token cap.
+- The game directory is a new `games/live-<timestamp>/`. Usage is in
+  `token_usage.jsonl`.
+
+To sign out of Codex, run `CODEX_HOME="$HOME/.config/llm-nomic/codex-home" codex logout` yourself. llm-nomic does not store those tokens and does not run logout.
+
+## Sign in with ChatGPT (implemented, blocked for this org)
 
 llm-nomic can play a bounded game on your ChatGPT plan (Plus, Pro,
 Business, Enterprise) through OpenAI's documented

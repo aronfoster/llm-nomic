@@ -104,6 +104,10 @@ def _validate_api_key(
         # No network ping and no key. The live entry point checks the
         # ChatGPT sign-in, and create_api_client refuses without it.
         return None
+    elif provider == "openai_codex_cli":
+        # No key and no network ping. The live entry point is the only
+        # caller that may spawn `codex exec`.
+        return None
     else:
         return f"{entity_label}: Unknown provider '{provider}'."
 

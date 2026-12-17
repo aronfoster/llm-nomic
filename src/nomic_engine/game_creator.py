@@ -163,7 +163,9 @@ def get_target_score(default: int = 100) -> int | None:
 # client needs a signed-in token provider that only ``live_run``
 # registers, so offering it in the New Game picker would build a game
 # that fails at its first call.
-LIVE_RUN_ONLY_PROVIDERS = frozenset({"openai_chatgpt_plan"})
+LIVE_RUN_ONLY_PROVIDERS = frozenset(
+    {"openai_chatgpt_plan", "openai_codex_cli"}
+)
 
 
 def pickable_models(model_library: ModelLibrary) -> list[ModelDefinition]:
