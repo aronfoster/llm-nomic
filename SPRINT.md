@@ -1,251 +1,190 @@
-# Sprint 40 — Full Interactive CLI Console
+# Sprint 41 — P0b CLI context isolation
 
-**Goal(s):**
-- Replace the one-shot invocation model with a single long-running interactive
-  process as the primary way to play
-- The operator launches once, picks or creates a game from a menu, and runs
-  turns interactively until they choose to stop
-- The existing `--game_dir`, `--turns`, and `--until-victory` flags are
-  preserved and continue to work as a non-interactive batch/scripting mode
-- A graceful soft-interrupt lets the operator signal "finish this turn, then
-  pause" without hard-killing the process
+Sprint 40 (full interactive CLI console) is complete. This file is the
+active sprint. Acceptance criteria match
+[ROADMAP.md](./ROADMAP.md) P0b and P0d.
 
----
+**Goals:**
 
-## Background
+- Land the offline CLI context-isolation contract and harness
+  (P0b.1, then P0b.2, then P0b.3).
+- After that contract is merged, add one offline, disabled-by-default
+  adapter each for Claude Code (the Claude CLI) and Google's
+  Antigravity CLI (`agy`, Gemini).
+- No live or paid model call. Any live CLI trial is Aron's decision.
 
-After Sprint 39, the CLI can run multiple turns in a single invocation and
-displays clean, readable game output. The remaining friction is workflow-level:
-the operator still has to know the `--game_dir` path, re-launch the process
-manually, and cannot stop mid-run without killing the process.
+## Current status (2026-12-17)
 
-This sprint delivers the **Full interactive CLI app** described in ROADMAP.md's
-long-term backlog, along with the **Graceful soft-interrupt** item that pairs
-naturally with it.
+- P0a is done. The first native `openai-chatgpt-plan` game ran on the
+  Grok Bot VM on 2026-12-09 (`live-20261209-144151`).
+- The first P2 sample, `live-20261216-190415`, ran 3 turns on
+  2026-12-16 and found LN-22 (`LLMPlayer.revise` kept the original
+  proposal type). Fixed and merged in
+  [#164](https://github.com/aronfoster/llm-nomic/pull/164)
+  (`623ccaea`).
+- Merged: LN-8
+  [#161](https://github.com/aronfoster/llm-nomic/pull/161), LN-9
+  [#163](https://github.com/aronfoster/llm-nomic/pull/163), LN-16
+  [#156](https://github.com/aronfoster/llm-nomic/pull/156), LN-17
+  [#157](https://github.com/aronfoster/llm-nomic/pull/157), LN-18
+  [#158](https://github.com/aronfoster/llm-nomic/pull/158), LN-19
+  [#159](https://github.com/aronfoster/llm-nomic/pull/159), LN-20
+  [#160](https://github.com/aronfoster/llm-nomic/pull/160), LN-21
+  [#162](https://github.com/aronfoster/llm-nomic/pull/162), LN-22
+  [#164](https://github.com/aronfoster/llm-nomic/pull/164).
 
----
+## Not this sprint
 
-## Task Overview
+- The next 8-turn P2 sample, and the P3 review of it, are owned by
+  Aron / the parent chat. Do not start that run from this backlog.
+- On hold, untouched, Aron's decision. Do not rebase, retarget, or
+  push these branches:
+  - Codex CLI [#154](https://github.com/aronfoster/llm-nomic/pull/154)
+    (`ln-codex-cli-provider`)
+  - Grok CLI [#145](https://github.com/aronfoster/llm-nomic/pull/145)
+    (`ln-4-grok-cli-contract`) and
+    [#147](https://github.com/aronfoster/llm-nomic/pull/147)
+    (`ln-13-live-run`)
+- P0b does not depend on those PRs. The adapters below are not gated
+  on a Grok CLI trial.
+
+## Task overview
 
 | # | Task | Depends on |
 |---|------|------------|
-| 1 | Extract game-creation logic into an importable module | — |
-| 2 | Game discovery utility | — |
-| 3 | Top-level interactive console menu | 1, 2 |
-| 4 | Interactive turn loop | 3 |
-| 5 | Graceful soft-interrupt | 4 |
+| 1 | P0b.1 Invocation and prompt-fidelity contract | — |
+| 2 | P0b.2 Context-isolation harness | 1 |
+| 3 | P0b.3 Tools, MCP, hooks, web, and usage lifecycle | 2 |
+| 4 | P0d.1 Claude Code adapter, disabled by default | 3 |
+| 5 | P0d.2 Antigravity CLI (`agy`) adapter, disabled by default | 3 |
+
+Tasks 4 and 5 can proceed in parallel once task 3 is merged.
 
 ---
 
-## DONE ✅ Task 1 — Extract game-creation logic into an importable module
-
-**Priority:** High (unblocks Task 3)
-
-**Description:**
-
-`create_game.py` at the repo root contains the complete game-creation flow
-(prompting for game name, players, judge, target score; writing all game
-files). Currently its logic is only reachable by running the script directly.
-The new interactive console (Task 3) must be able to invoke this flow inline.
-
-This task makes the game-creation functions callable from within the
-`nomic_engine` package without altering the existing script behaviour.
-
-The exact approach — moving functions, adding a package module, re-exporting
-from an existing module — is left to the Developer. What matters is:
-
-- All game-creation functions are importable from within `src/nomic_engine/`
-  using normal relative or absolute package imports.
-- `create_game.py` at the repo root continues to work identically when run
-  directly (`python create_game.py`). Its visible behaviour must not change.
-- No change to the game-creation flow itself (prompts, validation, file
-  output).
-
-**Acceptance Criteria:**
-- [x] Game-creation logic is importable from within the `nomic_engine` package
-- [x] `python create_game.py` produces identical behaviour to before this task
-- [x] No behavioural change to the game-creation flow
-- [x] `make ci` passes
-
----
-
-## DONE ✅ Task 2 — Game discovery utility
-
-**Priority:** High (unblocks Task 3)
-
-**Description:**
-
-A utility function that scans `GAMES_DIR` (`games/`) for valid existing game
-instances and returns a structured list suitable for display in the console
-menu.
-
-A directory is a valid game instance if it contains at minimum `config.yml`
-and `game_state.json`. Directories that are missing required files are silently
-skipped — they must not cause errors or appear in the list.
-
-Each entry in the returned list must expose:
-
-| Field | Source |
-|-------|--------|
-| Display name | Derived from the directory name |
-| Full path | Absolute or repo-relative path to the game directory |
-| Current turn number | `move_number` from `game_state.json` |
-| Current active player name | `current_player_name` from `game_state.json` |
-| Game complete | Whether a winner already exists (victory condition reached) |
-
-If `GAMES_DIR` does not exist or contains no valid game instances, the
-function returns an empty list without raising an error.
-
-**Acceptance Criteria:**
-- [x] Function returns correct metadata for each valid game directory under
-  `GAMES_DIR`
-- [x] Directories missing `config.yml` or `game_state.json` are silently skipped
-- [x] `GAMES_DIR` not existing returns an empty list without error
-- [x] Unit tests cover: empty `GAMES_DIR`, multiple valid games, mixed
-  valid/invalid directories, `GAMES_DIR` absent
-- [x] `make ci` passes
-
----
-
-## DONE ✅ Task 3 — Top-level interactive console menu
-
-**Priority:** High (unblocks Task 4)
-
-**Description:**
-
-When `main.py` is invoked without `--game_dir`, display an interactive console
-menu instead of exiting with an error. The menu is the primary entry point for
-normal use.
-
-**Menu options:**
-
-1. **Continue a game** — Display the list of discovered games (Task 2) with
-   their summary (display name, turn number, current player, complete/in
-   progress). The operator selects a game by number. If no games exist, print a
-   message and return to the menu without error.
-2. **New game** — Run the game-creation flow (Task 1) inline in the same
-   process. After successful creation, offer the operator the option to start
-   playing immediately. If they decline, return to the main menu.
-3. **Quit** — Exit the process cleanly (exit code 0).
-
-After the operator finishes with a game — either the game reaches victory or
-they choose to stop — the top-level menu is displayed again. The process does
-not exit between games.
-
-**Existing flag behaviour (unchanged):**
-
-Providing `--game_dir` on the command line bypasses the menu entirely and goes
-directly into the turn loop for that game (as it did before this sprint). The
-operator is not shown a menu.
-
-**Acceptance Criteria:**
-- [x] Launching `main.py` without `--game_dir` shows the top-level menu
-- [x] "Continue a game" lists discovered games; selecting one enters the turn
-  loop
-- [x] "Continue a game" with no available games prints a message and returns to
-  the menu without error
-- [x] "New game" runs the creation flow inline and offers to play immediately
-- [x] "Quit" exits with code 0
-- [x] After a game ends or the operator quits, the menu is shown again
-- [x] Launching with `--game_dir` bypasses the menu (unchanged behaviour)
-- [x] `make ci` passes
-
----
-
-## DONE ✅ Task 4 — Interactive turn loop
+## Task 1 — P0b.1 Invocation and prompt-fidelity contract
 
 **Priority:** High
 
 **Description:**
 
-Replace the current "run N turns then exit" behaviour with a continuous
-auto-advancing loop. Turns run back-to-back with no input required between
-them, until the game ends or the operator signals a stop via the soft-interrupt
-(Task 5).
+Encode the shared CLI adapter contract with no provider binary. One
+new process per call. No session continuation, CLI memory, or resume.
+Engine-owned game memory stays authoritative. The engine builds the
+full prompt and system instructions. Record argv, cwd, env, and stdin,
+and compare that record to the API-path input for the same call. Only
+documented invocation flags. A fake executable that is never compared
+to the API path does not pass.
 
-**Default interactive behaviour (no batch flags):**
+**Acceptance criteria:**
 
-Turns advance automatically, one after another, with no prompt between them.
-The operator does not need to press anything to continue. The loop ends when:
-
-- The game reaches the victory condition — display the victory summary, then
-  return to the top-level menu (or exit cleanly if launched with `--game_dir`).
-- The operator triggers the soft-interrupt (Task 5) — after the current turn
-  completes fully, return to the top-level menu (or exit cleanly if launched
-  with `--game_dir`).
-- The operator presses Ctrl+C — hard-terminate immediately (unchanged).
-
-**Default behaviour change:**
-
-Previously, omitting all flags ran exactly one turn. After this task, omitting
-all flags enters the continuous auto-advancing loop. This applies whether the
-game was reached via the menu or via `--game_dir`.
-
-**Batch flags (unchanged):**
-
-`--turns N` and `--until-victory` continue to work as before. Their behaviour
-is now identical to the new default loop, except `--turns N` still stops after
-N turns. If used in combination with `--game_dir`, behaviour is identical to
-Sprint 39.
-
-**Already-complete games:**
-
-If the selected game has already reached victory, display the victory summary
-immediately and return to the menu (or exit). No turns are run.
-
-**Acceptance Criteria:**
-- [x] Turns advance automatically with no input required between them
-- [x] Victory ends the loop, shows the summary, and returns to the menu
-- [x] A game already at victory shows the summary without running any turns
-- [x] `--turns N` still stops after N turns
-- [x] `--until-victory` still runs until victory (behaviour now matches the
-  default)
-- [x] Omitting all flags no longer runs exactly one turn; the continuous loop
-  is entered instead
-- [x] Ctrl+C hard-terminates immediately (unchanged)
-- [x] `make ci` passes
+- [ ] Two sequential calls do not share a session id, resume flag, or
+  CLI memory file
+- [ ] The recorded prompt matches the API-path fixture for that call
+- [ ] An invocation that continues a session fails the test
+- [ ] No provider binary is executed
+- [ ] `make ci` passes
 
 ---
 
-## DONE ✅ Task 5 — Graceful soft-interrupt
+## Task 2 — P0b.2 Context-isolation harness
 
-**Priority:** Medium
+**Priority:** High
+
+**Depends on:** Task 1
 
 **Description:**
 
-When a turn is running, the operator should be able to signal "finish this turn
-and then pause" without hard-terminating the process. This lets the current
-turn — including all in-flight LLM API calls — complete normally before the
-loop stops.
+Give each call an isolated working directory and HOME outside the
+repository. Plant canaries (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and
+a rules directory) where a CLI would auto-load them. Notes must
+distinguish the invocation record (engine-side evidence) from
+provider-side behavior the tests do not prove.
 
-**Behaviour:**
+**Acceptance criteria:**
 
-- During turn execution, a background mechanism (implementation detail for the
-  Developer) monitors for a designated keypress (e.g. `p` or `s`).
-- Pressing the key while a turn is running sets an internal "stop after this
-  turn" flag and immediately prints a brief acknowledgement such as
-  `"Stopping after this turn…"`.
-- The current turn runs to full completion: all LLM calls, voting, scoring, and
-  state save proceed normally.
-- After the turn completes, the turn loop exits and the operator is returned
-  to the top-level menu. If the process was launched with `--game_dir`
-  directly (no menu), the process exits cleanly (exit code 0).
-- Pressing the key when no turn is running has no visible effect.
-- **Ctrl+C continues to hard-terminate the process immediately at any point.**
-  This is unchanged from current behaviour.
-
-**Acceptance Criteria:**
-- [x] Pressing the designated key during turn execution sets the stop flag and
-  prints an acknowledgement
-- [x] The running turn always completes fully before the loop exits
-- [x] After the turn completes, the operator is returned to the top-level menu
-  (or the process exits cleanly if launched with `--game_dir`)
-- [x] The soft-interrupt works in both interactive mode and batch mode
-  (`--turns`, `--until-victory`)
-- [x] Pressing the key when no turn is running has no visible effect
-- [x] Ctrl+C still hard-terminates immediately
-- [x] `make ci` passes
+- [ ] Tests fail if cwd is the repository, if HOME is the real home, or
+  if a canary path appears in argv, env, or stdin
+- [ ] Each call gets a fresh directory. Project files are not copied in
+- [ ] The notes distinguish the invocation record from unverified
+  provider-side behavior
+- [ ] `make ci` passes
+- [ ] No live or paid model call
 
 ---
 
-<!-- Add additional Task blocks as needed. -->
+## Task 3 — P0b.3 Tools, MCP, hooks, web, and the usage lifecycle
+
+**Priority:** High
+
+**Depends on:** Task 2
+
+**Description:**
+
+The recorded invocation must disable tools, MCP servers, hooks, and
+web access. No arbitrary commands or host tools are exposed. Wire the
+record to the existing budget guard and to timeout, cancellation,
+output caps, and process cleanup. Missing usage is unavailable, not
+zero, and stops the next call. Provider adapters are not part of this
+task.
+
+**Acceptance criteria:**
+
+- [ ] A fixture that enables a tool, an MCP server, a hook, or web
+  access fails
+- [ ] Missing usage is unavailable, not zero, and stops the next call
+- [ ] Timeout and cancel tests reap the child process group
+- [ ] `make ci` passes
+- [ ] No live or paid model call, and no provider binary
+
+---
+
+## Task 4 — P0d.1 Claude Code adapter, disabled by default
+
+**Priority:** Medium
+
+**Depends on:** Task 3
+
+**Description:**
+
+Offline adapter for the Claude CLI (Claude Code), built against the
+P0b contract. Not on the default game path. Prove, against a fake
+`claude` executable, that the engine controls exactly what each call
+sees: one fresh stateless invocation; no CLI-side memory, sessions,
+project files, or auto-loaded context files (`CLAUDE.md`, `AGENTS.md`,
+rules directories); tools, MCP, hooks, and web disabled; the full
+prompt built by the engine; the invocation record compared with the
+API path; only documented invocation and authentication routes. No
+undocumented sign-in and no silent paid fallback. A live trial is
+Aron's decision and is not part of this task.
+
+**Acceptance criteria:**
+
+- [ ] Fake-CLI tests show a fresh process per call, no session, and no
+  load of `CLAUDE.md`, `AGENTS.md`, or a rules directory
+- [ ] Tools, MCP, hooks, and web are disabled in the recorded invocation
+- [ ] Prompt bytes match the API-path fixture
+- [ ] Missing usage stops the next call
+- [ ] The default game path does not select this provider
+- [ ] `make ci` passes with no live or paid call
+
+---
+
+## Task 5 — P0d.2 Antigravity CLI adapter, disabled by default
+
+**Priority:** Medium
+
+**Depends on:** Task 3
+
+**Description:**
+
+Same packet as Task 4 for Google's Antigravity CLI (`agy`, Gemini).
+Canaries include `GEMINI.md`. Disabled by default. A live trial is
+Aron's decision and is not part of this task.
+
+**Acceptance criteria:**
+
+- [ ] The same offline proof as Task 4, against a fake `agy`, including
+  `GEMINI.md`
+- [ ] The default game path does not select this provider
+- [ ] `make ci` passes with no live or paid call
