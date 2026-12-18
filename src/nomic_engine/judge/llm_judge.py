@@ -109,12 +109,15 @@ class LLMJudge(BaseJudge):
         # Still used by GameLoop._update_all_memories() to pass judge context
         # to LLMPlayer.update_memory() calls.
         self._judge_turn_responses: list[ChatMessage] = []
-        # Stateful conversation history shared across all four per-turn calls:
-        # get_veto → assess_scores → maintain_state → update_memory.
-        # Initialized by get_veto; reset each turn by
-        # GameLoop._reset_judge_turn_state(). The stable system message
-        # (JUDGE_SYSTEM_PROMPT + memory injection) is always the first element,
-        # enabling Anthropic/xAI cache hits from the second call onward.
+        # Stateful conversation history for this turn's judge calls.
+        # A passed proposal runs get_veto, then assess_scores, then
+        # maintain_state when the proposal is adopted. A failed vote
+        # skips get_veto, so assess_scores is the first call. The first
+        # call seeds turn_history with the system message; later calls
+        # only append. GameLoop._reset_judge_turn_state() clears it at
+        # the start of each turn. The system message stays
+        # byte-identical for the rest of the turn so later calls can
+        # reuse a cache prefix.
         self.turn_history: list[ChatMessage] = []
         # Move number updated on each judge action for use in logging
         self._current_move_number: int = 0
@@ -203,26 +206,44 @@ class LLMJudge(BaseJudge):
                 "Judge: failed to build/log token usage record: %s", exc
             )
 
-    def get_veto(
+    def _ensure_turn_history(
         self,
         game_manager: "GameManager",
         proposal: "Proposal",
         votes: list["Vote"],
         discussions: list["Discussion"],
-    ) -> JudgeVetoResponse:
+    ) -> None:
+        """Seed ``turn_history`` when this is the first judge call.
+
+        ``get_veto`` is the first call when the proposal passed. A
+        failed vote skips ``get_veto`` and calls ``assess_scores``
+        first. That call must write the same system message ``get_veto``
+        would have written: operative rules, current scores, the
+        proposal, votes, discussions, and prior judge memory. A
+        non-empty history means that prefix is already present.
+        Rebuilding it would duplicate the system message and the turn
+        context, and would break the cache prefix for later calls.
+
+        Engine flags stay in the veto instruction. They are not part of
+        this shared prefix, so a failed vote does not include them.
+
+        Args:
+            game_manager: Loaded game manager for this turn.
+            proposal: The proposal being judged.
+            votes: Votes cast on the proposal.
+            discussions: Discussion contributions for this turn.
+        """
+        if self.turn_history:
+            return
+
         assert game_manager.game_state is not None
         assert game_manager.rules_manager is not None
-        self._current_move_number = game_manager.game_state.move_number
 
-        # Initialize turn history for this turn.
-        # The system message (judge persona + full turn context + optional
-        # memory) is byte-identical on every subsequent call within the
-        # turn, enabling Anthropic/xAI cache hits from the second call.
         memory_content = (
             self.memory_manager.read("Judge") if self.memory_manager else ""
         )
         logger.debug(
-            "Building judge system message for proposal %s with %d votes"
+            "Seeding judge turn history for proposal %s with %d votes"
             " and %d discussions",
             proposal.proposal_id,
             len(votes),
@@ -236,10 +257,26 @@ class LLMJudge(BaseJudge):
             discussions=discussions,
             memory_content=memory_content,
         )
+        self.turn_history = [system_msg]
+
+    def get_veto(
+        self,
+        game_manager: "GameManager",
+        proposal: "Proposal",
+        votes: list["Vote"],
+        discussions: list["Discussion"],
+    ) -> JudgeVetoResponse:
+        assert game_manager.game_state is not None
+        assert game_manager.rules_manager is not None
+        self._current_move_number = game_manager.game_state.move_number
+
+        # Seed the shared system message, then append only the veto
+        # instruction. A later call in this turn must not seed again.
+        self._ensure_turn_history(game_manager, proposal, votes, discussions)
         veto_prompt = self.prompt_builder.build_judge_veto_prompt(
             game_state=game_manager.game_state,
         )
-        self.turn_history = [system_msg, veto_prompt]
+        self.turn_history.append(veto_prompt)
 
         logger.debug(
             "Requesting veto decision from model %s",
@@ -296,10 +333,11 @@ class LLMJudge(BaseJudge):
     ) -> JudgeScoreResponse:
         """Assess score adjustments using the accumulated turn history.
 
-        The full turn context (rules, proposal, votes, discussions) is already
-        in turn_history from get_veto, so only the score prompt is appended.
-        This avoids re-sending the ruleset and enables cache hits from
-        Anthropic/xAI on the system message prefix.
+        When ``get_veto`` already ran, the system message is
+        ``turn_history[0]`` and only the score prompt is appended. A
+        failed vote skips ``get_veto``, leaving ``turn_history`` empty,
+        so this method seeds that same system message first. It does
+        not seed again when the prefix is already present.
         """
         assert game_manager.game_state is not None
         assert game_manager.rules_manager is not None
@@ -307,9 +345,9 @@ class LLMJudge(BaseJudge):
 
         self._current_move_number = game_manager.game_state.move_number
 
-        # Append only the score prompt to the shared turn history.
-        # The full context (rules, proposal, votes, etc.) is already present
-        # from get_veto's initialization.
+        # Failed votes never call get_veto. Seed the shared prefix
+        # here when it is missing, then append only the score prompt.
+        self._ensure_turn_history(game_manager, proposal, votes, discussions)
         score_prompt = self.prompt_builder.build_judge_score_prompt(
             proposal_passed=proposal_passed
         )
@@ -385,17 +423,19 @@ class LLMJudge(BaseJudge):
         LLM-powered state maintenance that updates GameState when rules change.
 
         Uses the accumulated turn history so the LLM reasons with full context
-        of earlier judge decisions (veto, scores). Only the maintain_state
-        prompt is appended — the ruleset and proposal context are already in
-        turn_history from get_veto. Includes retry logic for invalid
-        responses.
+        of earlier judge decisions (veto and scores). Only the
+        maintain_state prompt is appended. The ruleset and proposal
+        context are already in turn_history from the first judge call
+        this turn. The game loop calls this only after a passed proposal
+        was not vetoed, so get_veto has already seeded that prefix.
+        Includes retry logic for invalid responses.
         """
         assert game_manager.game_state is not None
 
         self._current_move_number = game_manager.game_state.move_number
 
-        # Append only the maintain_state prompt to the shared turn history.
-        # The full context is already present from get_veto's initialization.
+        # Append only the maintain_state prompt. The shared prefix was
+        # seeded by get_veto on this adopted-proposal path.
         maintain_state_prompt = (
             self.prompt_builder.build_judge_maintain_state_prompt(
                 proposal=proposal,
@@ -467,9 +507,12 @@ class LLMJudge(BaseJudge):
 
         Sends turn_history (which already contains the cached system prefix,
         full context, and all judge reasoning) plus the memory update prompt.
-        Since the system message in turn_history is byte-identical to the one
-        used in get_veto, Anthropic returns a cache hit for the system prefix
-        rather than incurring a fresh cache-write charge.
+        The system message is the one seeded by the first judge call this
+        turn (get_veto, or assess_scores when the vote failed), so a later
+        provider call can reuse that prefix. A withdrawn proposal never
+        reaches get_veto or assess_scores. The game loop still calls this
+        method, but ``_judge_turn_responses`` is empty, so it returns
+        before sending a prompt or writing memory.
 
         This method is a no-op when ``memory_manager`` is ``None``.
         """
@@ -496,8 +539,8 @@ class LLMJudge(BaseJudge):
 
         # Use accumulated turn history (system + full context + all judge
         # reasoning) plus the memory update prompt. The system message is
-        # already cached from get_veto, so this call gets a cache hit rather
-        # than paying to write a new ephemeral cache block.
+        # the prefix seeded earlier this turn, so this call can reuse it
+        # rather than paying to write a new cache block.
         messages = self.turn_history + [
             ChatMessage(role="user", content=update_prompt)
         ]

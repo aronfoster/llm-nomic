@@ -570,6 +570,17 @@ Our architecture is built on these principles:
   reinterpreted after the vote.
   - Evidence: game `live-20261216-190415`, turn 1, proposal 301,
     rule 206. The historical archive is unchanged.
+- Addressed. [LN-23](https://foster.youtrack.cloud/issue/LN-23): A
+  failed vote skips `get_veto`, and `LLMJudge.turn_history` was seeded
+  only there. `assess_scores` and the following `update_memory` then
+  ran without the system message, the ruleset, the turn, or prior
+  judge memory, and the memory update overwrote `Judge_MEMORY.md`.
+  The first judge call of a turn now seeds that prefix, and a call
+  that already has it does not seed again. A withdrawal never reaches
+  scoring; the judge memory update on that path returns before any
+  model call. Passed-but-vetoed scoring and Rule 117 stay with LN-18.
+  - Evidence: game `live-20261217-135744`. The archive and its scores
+    are unchanged.
 
 ### Low Priority
 
