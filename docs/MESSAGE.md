@@ -204,6 +204,11 @@ update_memory sends:
   _turn_history + [{role: "user", content: MEMORY_UPDATE_PROMPT}]
 ```
 
+A failed vote skips `get_veto`. `assess_scores` seeds the same system
+message, and history starts at the score prompt. `maintain_state` does
+not run. `update_memory` sends that shorter history plus the memory
+prompt. The attribute on `LLMJudge` is `turn_history`.
+
 ### Wire format per call
 
 | Call | System (cached) | Messages |
@@ -213,13 +218,16 @@ update_memory sends:
 | `maintain_state` | ← byte-identical, cache hit | `[…, score_assistant, maintain_instruction]` |
 | `update_memory` | ← byte-identical, cache hit | `[…, maintain_assistant, memory_instruction]` |
 
+The table is the passed-proposal path. On a failed vote there is no
+veto row, and `assess_scores` writes the system message.
+
 ### Why the system message is byte-identical on every call
 
-`get_veto` calls `_build_judge_system_message(rules, game_state, proposal,
-votes, discussions, memory_content)` once and stores the result as
-`_turn_history[0]`. Every subsequent call within the same turn sends exactly
-this same `ChatMessage` object. Anthropic therefore returns
-`cache_read_input_tokens > 0` on calls 2, 3, and 4 without a new cache-write.
+The first judge call of the turn calls `_build_judge_system_message(rules,
+game_state, proposal, votes, discussions, memory_content)` once and stores
+the result as `turn_history[0]`. That call is `get_veto` when the proposal
+passed, and `assess_scores` when the vote failed. Every subsequent call
+within the same turn sends exactly this same `ChatMessage` object.
 
 ### Context in the system message (amendment)
 
@@ -231,27 +239,35 @@ to form the system message. The old `build_judge_context_message()` (which
 returned a `ChatMessage` for a separate user message) is removed, along with
 the unused `build_judge_score_context_message()`.
 
-### assess_scores: no re-send of ruleset
+### assess_scores: no second copy of the ruleset
 
-No context-building call is made by `assess_scores`. The full ruleset,
-proposal, votes, and discussion context are already present in
-`_turn_history[0]` (the system message) from `get_veto`. Only
-`build_judge_score_prompt` (the scoring instruction) is appended. This
-removes a duplicate context block from every scoring API call.
+When `get_veto` already ran, `assess_scores` does not build context
+again. The ruleset, proposal, votes, discussions, scores, and prior
+judge memory are already in `turn_history[0]`. Only
+`build_judge_score_prompt` is appended.
+
+A failed vote skips `get_veto`. `assess_scores` then seeds that same
+system message itself, and does not seed again if `turn_history` is
+already non-empty. Engine flags stay in the veto instruction, which a
+failed vote does not send.
 
 ### update_memory: cache hit, no cache-write charge
 
 `update_memory` appends only the memory prompt and sends
-`_turn_history + [memory_prompt]`. The system message at `_turn_history[0]`
-is byte-identical to what was cached by `get_veto`. Anthropic returns a
-cache hit — no cache-write charge on the memory step.
+`turn_history + [memory_prompt]`. The system message at `turn_history[0]`
+is the prefix seeded by the first judge call this turn (`get_veto`, or
+`assess_scores` when the vote failed). A withdrawn proposal never
+reaches those calls. `update_memory` still runs when the turn ends, and
+returns before any provider call because the judge recorded no
+responses, so `Judge_MEMORY.md` is not rewritten.
 
 ### Turn reset
 
 `GameLoop._reset_judge_turn_state()` clears both `_judge_turn_responses` and
-`_turn_history` at the start of each turn. `get_veto` (always the first judge
-call per turn) then re-initialises `_turn_history` fresh with the current
-turn's system message (which includes the full context for that turn).
+`turn_history` at the start of each turn. The first judge call of the
+turn seeds `turn_history` with the current system message. That call is
+`get_veto` when the proposal passed, and `assess_scores` when the vote
+failed.
 
 ### `_judge_turn_responses` still populated
 
@@ -264,7 +280,7 @@ the judge's reasoning when writing their own memories.
 
 | File | Role |
 |------|------|
-| `src/nomic_engine/judge/llm_judge.py` | `_turn_history` accumulator; `get_veto` builds system message with full context and initialises `[system, veto_prompt]`; `assess_scores` and `maintain_state` append prompts and responses; `update_memory` sends it |
+| `src/nomic_engine/judge/llm_judge.py` | `turn_history` accumulator; the first judge call of the turn (`get_veto`, or `assess_scores` after a failed vote) seeds `[system]`; later calls append their prompt and response; `update_memory` sends that history |
 | `src/nomic_engine/llm/prompt_builder.py` | `build_judge_context_block()` — returns context as a plain string for embedding in the system message |
 | `src/nomic_engine/core/game_loop.py` | `_reset_judge_turn_state()` — clears both `_judge_turn_responses` and `_turn_history` |
 | `tests/src/nomic_engine/judge/test_llm_judge.py` | Unit tests for `_turn_history` initialisation, accumulation, retry growth, and message structure |
