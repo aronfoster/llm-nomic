@@ -13,6 +13,38 @@ virtual machine, later on a ChatGPT Dot VM (P0e), save them to Google
 Drive, review correctness, and fix demonstrated engine and prompt
 defects. No new competitive features are needed for this loop.
 
+### Status (2026-12-17)
+
+- **P0a done.** The first native `openai-chatgpt-plan` game ran on the
+  Grok Bot VM on 2026-12-09: `live-20261209-144151`.
+- **P2.** The first sample, `live-20261216-190415`, ran 3 turns on
+  2026-12-16 and found LN-22. Fixed and merged in
+  [#164](https://github.com/aronfoster/llm-nomic/pull/164)
+  (`623ccaea`).
+- **Next gameplay, not bot work.** An 8-turn P2 sample, owned by
+  Aron / the parent chat, then a P3 review of that archive.
+- **Next bot work.** P0b.1–P0b.3 (offline CLI context-isolation
+  contract and harness), then offline, disabled-by-default adapters
+  for Claude Code and Antigravity CLI (`agy`). A live CLI trial is
+  Aron's decision.
+- **On hold, untouched (Aron's decision).** Codex CLI
+  [#154](https://github.com/aronfoster/llm-nomic/pull/154)
+  (`ln-codex-cli-provider`) and Grok CLI
+  [#145](https://github.com/aronfoster/llm-nomic/pull/145)
+  (`ln-4-grok-cli-contract`) /
+  [#147](https://github.com/aronfoster/llm-nomic/pull/147)
+  (`ln-13-live-run`).
+- **Merged.** LN-8
+  [#161](https://github.com/aronfoster/llm-nomic/pull/161),
+  LN-9 [#163](https://github.com/aronfoster/llm-nomic/pull/163),
+  LN-16 [#156](https://github.com/aronfoster/llm-nomic/pull/156),
+  LN-17 [#157](https://github.com/aronfoster/llm-nomic/pull/157),
+  LN-18 [#158](https://github.com/aronfoster/llm-nomic/pull/158),
+  LN-19 [#159](https://github.com/aronfoster/llm-nomic/pull/159),
+  LN-20 [#160](https://github.com/aronfoster/llm-nomic/pull/160),
+  LN-21 [#162](https://github.com/aronfoster/llm-nomic/pull/162),
+  LN-22 [#164](https://github.com/aronfoster/llm-nomic/pull/164).
+
 ### How the daily team should use this roadmap
 
 - Chief of Staff coordinates and maintains the existing YouTrack queue;
@@ -37,61 +69,45 @@ defects. No new competitive features are needed for this loop.
 ### P0 — Subscription-backed execution, OpenAI first (existing LN-1)
 
 Container setup, bounded API game support (LN-5), and offline test
-isolation (LN-7) are implemented. Live subscription acceptance is
-not established. Follow the owner decisions recorded in the
+isolation (LN-7) are implemented. P0a is done: the first native
+`openai-chatgpt-plan` game ran on the Grok Bot VM on 2026-12-09.
+CLI subscription trials are not established. The owner decisions in
+the
 [updated PR #152 review](https://github.com/aronfoster/llm-nomic/pull/152#issuecomment-7203821808)
-and the later virtual-first correction: the first live sign-in and
-game run on a VM, starting with the Grok Bot box, not on a personal
+and the later virtual-first correction still apply: live sign-in and
+games run on a VM, starting with the Grok Bot box, not on a personal
 desktop.
 Keep existing LN tickets and reconcile their scope and dependencies
 rather than opening duplicates.
 
-**P0a — First ChatGPT Business game on the Grok Bot VM.**
-The Sign in with ChatGPT open-source application route is implemented
-in three PRs awaiting independent review and integration:
-
-1. [#149](https://github.com/aronfoster/llm-nomic/pull/149): OAuth2
-   sign-in core; establish the credential lifecycle and redaction.
-2. [#150](https://github.com/aronfoster/llm-nomic/pull/150): ChatGPT-plan
-   Responses client; establish completion, error, usage and timeout
-   contracts against the accepted authentication core.
-3. [#151](https://github.com/aronfoster/llm-nomic/pull/151):
-   live_run openai-chatgpt-plan and docs/LIVE_RUN.md; establish the
-   integrated bounded game path. Review and merge in this order,
-   carrying upstream fixes forward. All three are High-tier changes
-   under LN-A-1; no self-merge. Do not make integration depend on the
-   Grok CLI workstream.
-
-The integrated branch includes both dependency heads and exercises a
-two-turn game with fake OAuth and Responses servers. The first real
-workspace sign-in and game on the Grok Bot VM are still pending.
-
-Before live execution, require offline fake-provider full-game and
-dry-run evidence, bounded retries and timeouts, isolated credentials,
-distinct game directories, logging, usage accounting, and clean refusal
-on auth/quota/network failures. Preserve existing API-key modes without
-silent paid fallback. Verify exact-head CI and independent review.
-
-After merge, start ``login`` on the Grok Bot VM so that VM's browser
-opens the consent page. The SIWC loopback is
-``http://127.0.0.1:1455/auth/callback`` on the VM. Aron approves the
-sign-in in that browser (the coordinator hands him the box desktop for
-this step). The credential file stays on the VM
-(``~/.config/llm-nomic/``). Then run the documented dry-run and first
-bounded game on that same VM, following docs/LIVE_RUN.md. The target is
-the enabled ChatGPT Business plan without an API key. Confirm workspace
-credit settings and available included usage before starting. For a headless
-VM, forward port 1455 over SSH and open the printed URL in a browser
-that can reach the forwarded loopback. Record actual billing mode,
-model, completed turns, stop reason and sanitized usage in LN-3/LN-1.
-A dry-run or models-list response is not acceptance. The first live
-game does not depend on a ChatGPT Dot, Drive integration, or a sign-in
-on a personal desktop.
+**P0a — DONE. First `openai-chatgpt-plan` game on the Grok Bot VM.**
+Merged as
+[#149](https://github.com/aronfoster/llm-nomic/pull/149),
+[#150](https://github.com/aronfoster/llm-nomic/pull/150), and
+[#151](https://github.com/aronfoster/llm-nomic/pull/151).
+On 2026-12-09 the first native `openai-chatgpt-plan` game ran on the
+Grok Bot VM: `live-20261209-144151` (archive revision
+`40e0dd469091f164`, engine commit `a99dfe39`). It completed turn 2
+and stopped on the 2-turn cap. Ada, Grace, and an LLM judge used
+`chatgpt-plan` (`gpt-6.2-sol`, provider `openai_chatgpt_plan`). The
+review is Appendix A of [docs/LESSONS.md](docs/LESSONS.md). The
+archive stays outside the repository. The procedure for a later run
+is [docs/LIVE_RUN.md](docs/LIVE_RUN.md). This game did not depend on
+a ChatGPT Dot, Drive, or a sign-in on a personal desktop. Later hosts
+are P0e.
 
 **P0b — CLI context-isolation contract and offline harness.**
-Independent offline planning and fixture work can proceed without
-resuming the held Grok PRs. Before any live CLI trial, establish a
-shared adapter contract against the engine's API input path:
+Next eligible bot work. Independent of the held Grok CLI PRs
+([#145](https://github.com/aronfoster/llm-nomic/pull/145),
+[#147](https://github.com/aronfoster/llm-nomic/pull/147)) and the held
+Codex CLI PR
+([#154](https://github.com/aronfoster/llm-nomic/pull/154)). Do not
+rebase, retarget, or otherwise touch those branches. No live CLI
+trial in these packets. Any live trial is Aron's decision. If a
+provider cannot meet the contract offline, do not add a live path
+for it.
+
+Shared contract, against the engine's API input path:
 
 - One fresh stateless invocation per call: no session continuation,
   CLI memory, or resume. Engine-owned game memory remains authoritative.
@@ -101,47 +117,130 @@ shared adapter contract against the engine's API input path:
   commands or host tools exposed to players or judges.
 - The engine supplies the full prompt and system instructions. The
   CLI must not inject undisclosed agent context or change the intended
-  participant information. Compare effective input against API-path
-  fixtures; a fake executable alone cannot establish real CLI behavior.
+  participant information. Compare what the CLI receives with the API
+  path. A fake executable that is never compared to that path does not
+  pass.
 - Usage must meet the budget guard's contract; missing usage is
   unavailable, not zero, and stops further calls. Preserve call,
   timeout, cancellation, output and process-cleanup safeguards.
+- Only documented invocation and authentication routes.
 - Share the adapter contract and lifecycle; provider-specific differences
   should be limited to flags and output parsing wherever practical.
 
-Acceptance: offline tests with synthetic context/memory/tool canaries,
-success/failure and repeated calls demonstrate the engine-side contract;
-document evidence from supported CLI configuration and distinguish it
-from unverified provider-side behavior. If context isolation cannot be
-established, refuse live trial and retain only an eligible API path or
-omit that provider.
+Document which evidence is engine-side (the invocation record) and
+which provider-side behavior the tests do not prove. If context
+isolation cannot be established, refuse a live trial and retain only
+an eligible API path, or omit that provider.
 
-**P0c — Grok CLI trial after P0a and P0b.** The existing LN-4/LN-14
-work and [#145](https://github.com/aronfoster/llm-nomic/pull/145) /
-[#147](https://github.com/aronfoster/llm-nomic/pull/147) are on hold,
-not abandoned. Leave the PRs open and untouched until the first OpenAI
-game succeeds. Then reconcile the adapter and bounded runner against
-P0b, including existing LN-10/11 and review findings. Do not assume
-earlier offline tests prove the real CLI contract. Require independent
-review, supported subscription eligibility and owner-authorized live
-trial by Aron. No silent paid fallback or credential extraction.
+Three small PRs, in order. Each needs offline tests and `make ci`.
+No provider binary and no live or paid model call.
 
-**P0d — Additional CLI providers, conditional on a successful Grok
-trial.** Investigate Claude Code and Google's Antigravity CLI in
-separate small packets using the same contract, only through supported
-and eligible invocation/authentication mechanisms. Prove isolation,
-prompt fidelity, output/usage and budget compatibility independently
-for each. No assumption that subscriptions permit automated use; do
-not implement unsupported subscription sign-in or undocumented routes.
-Exclude any provider that cannot meet the contract unless an approved
-API path is available. Separately billed inference requires owner approval.
+**P0b.1 — Invocation and prompt-fidelity contract.**
+Encode the shared contract: one new process per call, no session or
+resume, engine-built prompt, and a record of argv, cwd, env, and
+stdin. Compare that record to the API-path input for the same call.
+
+Acceptance:
+
+- Two sequential calls do not share a session id, resume flag, or
+  CLI memory file.
+- The recorded prompt matches the API-path fixture for that call.
+- An invocation that continues a session fails the test.
+- No provider binary is executed.
+
+**P0b.2 — Context-isolation harness.**
+Depends on P0b.1. Give each call an isolated working directory and
+HOME outside the repository. Plant canaries (`AGENTS.md`, `CLAUDE.md`,
+`GEMINI.md`, and a rules directory) where a CLI would auto-load them.
+
+Acceptance:
+
+- Tests fail if cwd is the repository, if HOME is the real home, or
+  if a canary path appears in argv, env, or stdin.
+- Each call gets a fresh directory. Project files are not copied in.
+- The notes distinguish the invocation record from provider-side
+  behavior the tests do not prove.
+
+**P0b.3 — Tools, MCP, hooks, web, and the usage lifecycle.**
+Depends on P0b.2. The recorded invocation must disable tools, MCP,
+hooks, and web access. Wire that record to the existing budget guard
+and to timeout, cancellation, and process cleanup.
+
+Acceptance:
+
+- A fixture that enables a tool, an MCP server, a hook, or web
+  access fails.
+- Missing usage is unavailable, not zero, and stops the next call.
+- Timeout and cancel tests reap the child process group.
+- No live or paid call. Provider adapters are later packets.
+
+**P0c — Grok CLI, on hold (Aron's decision).**
+[#145](https://github.com/aronfoster/llm-nomic/pull/145) (LN-4,
+branch `ln-4-grok-cli-contract`) and
+[#147](https://github.com/aronfoster/llm-nomic/pull/147) (LN-14,
+branch `ln-13-live-run`) stay open and untouched. P0a no longer
+gates them, and they are not the next bot packet. Do not rebase,
+retarget, or reconcile them, including LN-10/11 and existing review
+findings, unless Aron asks. Earlier offline tests on those branches
+are not evidence that the real CLI meets P0b. A live Grok CLI trial
+remains Aron's decision. No silent paid fallback or credential
+extraction.
+
+**Codex CLI, on hold (Aron's decision).**
+[#154](https://github.com/aronfoster/llm-nomic/pull/154) (branch
+`ln-codex-cli-provider`) stays open and untouched. It is not the
+next adapter packet.
+
+**P0d — Offline CLI adapters after P0b.**
+Not gated on a Grok CLI trial. After P0b.1–P0b.3 are merged, add one
+disabled-by-default adapter per provider, in either order. Each
+adapter must prove offline, against a fake executable, that the
+engine controls exactly what each call sees:
+
+- one fresh stateless invocation per call
+- no CLI-side memory, sessions, project files, or auto-loaded context
+  files (AGENTS.md, CLAUDE.md, GEMINI.md, rules directories)
+- tools, MCP, hooks, and web disabled
+- the full prompt built by the engine
+- what the CLI receives compared with the API path
+- only documented invocation and authentication routes
+
+Neither adapter is on the default game path. There is no silent paid
+fallback and no undocumented sign-in. A live trial of either CLI is
+Aron's decision and is outside these packets. A provider that cannot
+meet the contract is omitted unless an approved API path already
+exists. Separately billed inference requires owner approval.
+
+**P0d.1 — Claude Code (Claude CLI), disabled by default.**
+Offline adapter for the Claude CLI. Canaries include `CLAUDE.md`.
+
+Acceptance:
+
+- Fake-CLI tests show a fresh process per call, no session, and no
+  load of `CLAUDE.md`, `AGENTS.md`, or a rules directory.
+- Tools, MCP, hooks, and web are disabled in the recorded invocation.
+- Prompt bytes match the API-path fixture.
+- Missing usage stops the next call.
+- The default game path does not select this provider.
+- `make ci` passes with no live or paid call.
+
+**P0d.2 — Antigravity CLI (`agy`, Gemini), disabled by default.**
+Same packet for Google's Antigravity CLI. Canaries include
+`GEMINI.md`.
+
+Acceptance:
+
+- The same offline proof as P0d.1, against a fake `agy`, including
+  `GEMINI.md`.
+- Disabled by default. `make ci` passes with no live or paid call.
 
 **P0e — Later ChatGPT Dot VM and other host acceptance.** Preserve
 [LN-2](https://foster.youtrack.cloud/issue/LN-2) and
 [LN-6](https://foster.youtrack.cloud/issue/LN-6) as the readiness and
-later host-matrix goals. After P0a succeeds on the Grok Bot VM, pursue
-the same supported subscription-backed path on at least one ChatGPT
-Dot VM, independently of the CLI trial where possible. Verify actual
+later host-matrix goals. P0a has succeeded on the Grok Bot VM. This
+later packet pursues the same supported subscription-backed path on
+at least one ChatGPT Dot VM, independently of the CLI work where
+possible. Verify actual
 supported host/provider combinations, restart behavior, tool isolation,
 usage and session persistence; record unsupported combinations without
 quietly weakening the matrix. Prefer a fresh supported ``login`` on
@@ -158,9 +257,10 @@ required host) using an eligible subscription, with sanitized evidence
 and restart behavior. Do not conflate this later milestone with the
 first Grok Bot VM game.
 
-### P1 — Portable game records (start offline in parallel with P0)
+### P1 — Portable game records
 
-**P1a — Archive contract and local export/import.** PM can schedule now.
+**P1a — Archive contract and local export/import.** Merged; see status
+below.
 Reuse the existing game instance directory as the authoritative data;
 do not create a second game-state database.
 
@@ -190,7 +290,7 @@ do not create a second game-state database.
   the archive without executing its contents or invoking a model.
   Document the format and reproducible commands.
 
-**P1a status:** implemented for review in
+**P1a status:** merged in
 [LN-15](https://foster.youtrack.cloud/issue/LN-15)
 ([PR #155](https://github.com/aronfoster/llm-nomic/pull/155)).
 `python -m src.nomic_engine.archive` exports, verifies, and imports a
@@ -215,8 +315,11 @@ where necessary for unattended daily runs. No new storage service.
   `p3b-sample` revision `44b06ad1cd720030`, in the private folder
   `Nomic/llm-nomic archives`. File ids, links, and checksums are in
   LN-21, and the procedure is in
-  [docs/ARCHIVE.md](docs/ARCHIVE.md#google-drive-handoff-p1b). The
-  cross-host half (a ChatGPT Dot VM downloading and verifying) is
+  [docs/ARCHIVE.md](docs/ARCHIVE.md#google-drive-handoff-p1b).
+  That write-up is merged in
+  [LN-21](https://foster.youtrack.cloud/issue/LN-21)
+  ([PR #162](https://github.com/aronfoster/llm-nomic/pull/162)).
+  The cross-host half (a ChatGPT Dot VM downloading and verifying) is
   blocked until a Dot host exists (P0e).
 
 ### P2 — Inexpensive sample games
@@ -250,10 +353,25 @@ archivable authorized smoke game solely because Drive upload is pending.
   repetitive live runs when a reproducible defect blocks meaningful play;
   route it to the fix queue instead.
 
+**P2 status:** the first sample, `live-20261216-190415`, ran 3 turns
+on 2026-12-16 and found
+[LN-22](https://foster.youtrack.cloud/issue/LN-22). `LLMPlayer.revise`
+kept the original proposal type, so a repeal revised into an amendment
+deleted the rule and never enacted the new one (turn 1, proposal 301,
+rule 206 removed, rule 301 not enacted). Fixed and merged in
+[PR #164](https://github.com/aronfoster/llm-nomic/pull/164)
+(merge commit `623ccaea`). The historical archive was not rewritten.
+
+Next sample: an 8-turn P2 game, owned by Aron / the parent chat, not
+by this backlog. After that archive exists, P3 review of it is the
+next correctness pass. Do not start that run as bot work.
+
 ### P3 — Correctness review of every sample game
 
-PM may develop the review checklist and synthetic review fixtures in
-parallel with P0/P1. Actual game review depends on recorded evidence.
+The review checklist (LN-16) and prompt-input evidence (LN-19, LN-20)
+are merged. The next review is of the 8-turn P2 sample after Aron /
+the parent chat runs it. That review is not bot work until the archive
+exists. Actual game review depends on recorded evidence.
 Review against the rules and information in force at the specific turn,
 not the final ruleset. Focus on four categories:
 
@@ -300,17 +418,19 @@ record per LLM call to `game_log.jsonl` (no credentials, tokens, auth
 headers, env values, or provider reasoning). Repeated message text is
 stored once in that log; later copies cite its sha256, which keeps
 the file under the archive's 32 MiB limit for ordinary games. See
-[docs/EVIDENCE.md](docs/EVIDENCE.md) and
+[docs/EVIDENCE.md](docs/EVIDENCE.md). Merged in
 [LN-19](https://foster.youtrack.cloud/issue/LN-19)
 ([PR #159](https://github.com/aronfoster/llm-nomic/pull/159)).
 Deferred: per-turn rules/score snapshot files (replay already yields
 them), human-console capture, and writing the pre-change rule text
-into the transcript's Original Text line. Prompt wording changes stay
-with LN-18.
+into the transcript's Original Text line. Prompt wording changes are
+merged with LN-18
+([PR #158](https://github.com/aronfoster/llm-nomic/pull/158)).
 
 **LN-20:** A swallowed `game_log.jsonl` write was still remembered as
 stored. Later `PROMPT_INPUT` lines cited that sha256 and omitted the
-text, and reading the log then failed every record. Addressed in
+text, and reading the log then failed every record. Addressed and
+merged in
 [LN-20](https://foster.youtrack.cloud/issue/LN-20)
 ([PR #160](https://github.com/aronfoster/llm-nomic/pull/160)): a citation with
 no stored text is `unresolved_repeat` on that message, and the other
@@ -325,8 +445,8 @@ synthetic archive. Store reviews separately alongside the game in Drive
 and reference actionable findings in LN. Independent review is useful
 for disputed rulings; avoid duplicate tickets.
 
-**P3b status:** the offline review checklist and a sample reviewed
-synthetic archive are implemented for review in
+**P3b status:** merged. The offline review checklist and a sample
+reviewed synthetic archive landed in
 [LN-16](https://foster.youtrack.cloud/issue/LN-16)
 ([PR #156](https://github.com/aronfoster/llm-nomic/pull/156)).
 The procedure is in [docs/GAME_REVIEW.md](docs/GAME_REVIEW.md).
@@ -339,8 +459,15 @@ with P1b.
   incorrect rulings, corrupted state or scores, missing executable rule
   behavior and missing participant context over speculative features.
   Group duplicate manifestations by root cause, while retaining game
-  evidence. Existing LN-8/9/13 and other open work remain in the queue
-  with their existing dependencies and containment.
+  evidence. LN-8
+  ([#161](https://github.com/aronfoster/llm-nomic/pull/161)) and LN-9
+  ([#163](https://github.com/aronfoster/llm-nomic/pull/163)) are merged.
+  LN-22
+  ([#164](https://github.com/aronfoster/llm-nomic/pull/164)) is merged.
+  LN-13 stays with the held Grok CLI PRs
+  ([#145](https://github.com/aronfoster/llm-nomic/pull/145) /
+  [#147](https://github.com/aronfoster/llm-nomic/pull/147)), Aron's
+  decision, and is not next bot work.
 - For each fix, reproduce the smallest relevant game state and recorded
   model output offline; add regression tests that fail before the fix
   and pass afterward. Separate deterministic engine/scoring tests from
@@ -360,24 +487,41 @@ with P1b.
 
 ### Scheduling and completion
 
-P0a is the first delivery priority; P1a, P3 planning/fixtures and
-P0b contract planning are independent offline packets. Hold existing
-Grok CLI implementation until P0a succeeds. P1b access discovery can proceed without
-credentials being copied or new permissions being granted. The first P0a Grok Bot VM acceptance game need not wait for P1a; P2
-sample runs begin as soon as an eligible route and local capture are ready. P3/P4 repeat
-after each run. The PM should keep enough small, non-overlapping tickets
-ready for daily work and use actual gameplay evidence to select further
-engine improvements. Defer speculative UI, dynamic game structure and
-other long-term features unless a review finding justifies them.
+P0a is done (2026-12-09). The next sample is an 8-turn P2 game owned
+by Aron / the parent chat, then a P3 review of that archive. Neither
+is bot work.
+
+Next eligible bot work, in order:
+
+1. P0b.1, then P0b.2, then P0b.3. Offline only, and independent of
+   the held CLI PRs.
+2. P0d.1 (Claude Code) and P0d.2 (Antigravity CLI), after P0b.3 is
+   merged. Offline and disabled by default. Not gated on a Grok CLI
+   trial. Any live trial is Aron's decision.
+
+On hold, untouched, Aron's decision: Codex CLI
+[#154](https://github.com/aronfoster/llm-nomic/pull/154) and Grok CLI
+[#145](https://github.com/aronfoster/llm-nomic/pull/145) /
+[#147](https://github.com/aronfoster/llm-nomic/pull/147).
+
+P1a is merged (LN-15, #155). P1b's Grok Bot upload is recorded
+(LN-21, #162); the Dot half waits on P0e. Do not copy credentials or
+grant new permissions for that half. P3a evidence logging (LN-19,
+#159; LN-20, #160), the lessons register (LN-17, #157), the judge-prompt
+fix (LN-18, #158), and the P3b checklist (LN-16, #156) are merged.
+P3/P4 repeat after each recorded game. Defer speculative UI, dynamic
+game structure, and other long-term features unless a review finding
+justifies them.
 
 ## LN-1 container readiness
 
 Container bootstrap and quality checks: done
 ([Container readiness](docs/CONTAINERS.md)). SOCKS proxy support is included
-without changing the container proxy settings. First Grok Bot VM subscription sign-in, capped live games and later ChatGPT
-Dot host milestone acceptance remain open in
-[LN-1](https://foster.youtrack.cloud/issue/LN-1). This does not replace the
-coordinator/planner roles or close the milestone.
+without changing the container proxy settings. The first Grok Bot VM
+`openai-chatgpt-plan` game ran on 2026-12-09 (P0a). Later ChatGPT Dot
+host acceptance remains open in
+[LN-1](https://foster.youtrack.cloud/issue/LN-1) and P0e. This does not
+replace the coordinator/planner roles or close the milestone.
 
 ## Core Principles
 
@@ -393,7 +537,9 @@ Our architecture is built on these principles:
 
 ### HIGH PRIORITY
 
-- Addressed. [LN-18](https://foster.youtrack.cloud/issue/LN-18): Judge
+- Addressed and merged in
+  [#158](https://github.com/aronfoster/llm-nomic/pull/158).
+  [LN-18](https://foster.youtrack.cloud/issue/LN-18): Judge
   prompts follow the current ruleset. The current game's ruleset is
   the only authority (see [docs/LESSONS.md](docs/LESSONS.md)).
   - Judge scoring prompt: the SCORING SCOPE instruction (commit
@@ -410,8 +556,13 @@ Our architecture is built on these principles:
     "(YOU)" (LL-003).
   - Evidence: game `live-20261209-144151`, archive revision
     `40e0dd469091f164`. The archive and its scores are unchanged.
-- Addressed. [LN-22](https://foster.youtrack.cloud/issue/LN-22): A
-  revision names its operation. A repeal revised into an amendment is
+- Addressed and merged in
+  [#164](https://github.com/aronfoster/llm-nomic/pull/164)
+  (`623ccaea`).
+  [LN-22](https://foster.youtrack.cloud/issue/LN-22): `LLMPlayer.revise`
+  kept the original proposal type, so a repeal revised into an
+  amendment deleted the rule and never enacted the new one. A
+  revision now names its operation. A repeal revised into an amendment is
   voted on and applied as that amendment (rule 108 numbering). A
   revision that pairs REPEAL with new text, or AMEND with no resulting
   text, is retried and otherwise kept as the original proposal. The
@@ -446,7 +597,7 @@ This is the long-term backlog and TODO scratchpad.
 
 * **Rate Limiting & Cost Tracking**
   * Per-turn and per-game usage reports, optional call/token/wall bounds, per-call timeouts, and `max_output_tokens` landed with LN-5. Reports are built from `token_usage.jsonl`. Unavailable usage is listed separately from zero. A token cap is not precise: one call can overshoot by up to `max_output_tokens` plus its prompt, and missing usage stops the next call.
-  * LN-8: Anthropic cache write and cache read tokens count in the live guard, in per-turn and per-game reports, and in totals restored from `token_usage.jsonl`. Each log line still stores the raw split. OpenAI, xAI, and Google input totals already include cache hits and are not increased again. A missing or null Anthropic cache count is zero when input and output are present, so older logs still resume. A negative or non-integer cache count is unavailable, not zero, including on a live response. A non-integer is logged with usage unavailable so resume does not read that null as zero.
+  * Done, merged in [LN-8](https://foster.youtrack.cloud/issue/LN-8) ([#161](https://github.com/aronfoster/llm-nomic/pull/161)): Anthropic cache write and cache read tokens count in the live guard, in per-turn and per-game reports, and in totals restored from `token_usage.jsonl`. Each log line still stores the raw split. OpenAI, xAI, and Google input totals already include cache hits and are not increased again. A missing or null Anthropic cache count is zero when input and output are present, so older logs still resume. A negative or non-integer cache count is unavailable, not zero, including on a live response. A non-integer is logged with usage unavailable so resume does not read that null as zero.
   * Dollar cost per game is still open. It would need a price per million tokens, with optional per-game overrides.
   * Startup API-key checks are outside the game usage budget.
   * See README.md, "Inexpensive test games", for the cheap profile and `python -m src.nomic_engine.main --game_dir <dir> --turns 3`.
@@ -501,5 +652,5 @@ This is the long-term backlog and TODO scratchpad.
 * ~~Unexplained `# type: ignore` comments in the usage-budget tests
   are gone. The guarded SDK client is typed as `ApiClientProtocol`,
   typo payloads go through `model_validate`, and the shared-guard
-  test builds a real `GameManager`. Assertions are unchanged.~~ *(LN-9)*
+  test builds a real `GameManager`. Assertions are unchanged.~~ *(LN-9, [#163](https://github.com/aronfoster/llm-nomic/pull/163))*
 * Improve code documentation using markdown files for developers (especially Claude Code and Codex) to read
