@@ -836,6 +836,9 @@ class TestCallTypesViaLLMJudge:
         mgr = self._make_game_manager()
 
         prompt_builder = MagicMock()
+        # assess_scores seeds turn history when get_veto did not, so the
+        # context block must be a string the system message can store.
+        prompt_builder.build_judge_context_block.return_value = "turn context"
         prompt_builder.build_judge_score_prompt.return_value = MagicMock()
         judge.prompt_builder = prompt_builder  # type: ignore[union-attr]
 

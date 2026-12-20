@@ -7,12 +7,17 @@ import pytest
 from src.nomic_engine.data_models import (
     ChatMessage,
     CompletionResult,
+    Discussion,
     GameState,
+    Proposal,
+    ProposalType,
     Rule,
     RuleStatus,
+    Vote,
 )
 from src.nomic_engine.judge.llm_judge import LLMJudge
 from src.nomic_engine.llm import prompts as llm_prompts
+from src.nomic_engine.llm.prompt_builder import PromptBuilder
 
 
 @pytest.fixture
@@ -280,6 +285,109 @@ def test_turn_history_sent_to_api_in_assess_scores(mock_game_manager):
     for i, msg in enumerate(pre_history):
         assert sent_messages[i] is msg
     assert sent_messages[-1] is score_prompt_msg
+
+
+def test_assess_scores_seeds_empty_turn_history(mock_game_manager):
+    """assess_scores seeds the system message when get_veto did not.
+
+    A failed vote never calls get_veto, so turn_history is empty.
+    The score call must still carry operative rules, the proposal,
+    votes, discussions, current scores, and prior judge memory.
+    """
+    mock_game_manager.game_state.scores["Alice"] = 11
+    memory = Mock()
+    memory.read.return_value = "LN23-PRIOR-JUDGE-MEMORY-SENTINEL"
+    proposal = Proposal(
+        proposer_name="Alice",
+        move_number=1,
+        type=ProposalType.ADD,
+        proposal_id="301",
+        new_text="LN23-PROPOSAL-SENTINEL",
+        rationale="Because the sentinel rule should be visible.",
+    )
+    votes = [
+        Vote(
+            player_name="Alice",
+            vote="NO",
+            reason="LN23-VOTE-SENTINEL",
+        )
+    ]
+    discussions = [
+        Discussion(
+            player_name="Bob",
+            text="LN23-DISCUSSION-SENTINEL",
+        )
+    ]
+    captured: list[list[ChatMessage]] = []
+
+    def capture(messages: list[ChatMessage], **_: object) -> CompletionResult:
+        captured.append(list(messages))
+        return CompletionResult(
+            text='{"private_thoughts":"ok","score_adjustments":[]}',
+            raw_response=None,
+            client_latency_ms=0,
+        )
+
+    api_client = Mock()
+    api_client.get_completion.side_effect = capture
+    judge = LLMJudge(
+        Mock(),
+        prompt_builder=PromptBuilder(),
+        api_client=api_client,
+        memory_manager=memory,
+    )
+
+    judge.assess_scores(
+        mock_game_manager,
+        [],
+        proposal,
+        votes,
+        discussions,
+        proposal_passed=False,
+    )
+
+    assert len(captured) == 1
+    sent = captured[0]
+    assert [message.role for message in sent] == ["system", "user"]
+    system = sent[0].content
+    assert system.startswith(llm_prompts.JUDGE_SYSTEM_PROMPT)
+    assert "Follow the rules." in system
+    assert "LN23-PROPOSAL-SENTINEL" in system
+    assert "LN23-VOTE-SENTINEL" in system
+    assert "LN23-DISCUSSION-SENTINEL" in system
+    assert "- Alice: 11" in system
+    assert "LN23-PRIOR-JUDGE-MEMORY-SENTINEL" in system
+    assert "**FAILED**" in sent[1].content
+    assert sum(message.role == "system" for message in sent) == 1
+    assert judge.turn_history[0] is sent[0]
+    memory.read.assert_called_once_with("Judge")
+
+
+def test_assess_scores_does_not_reseed_existing_history(mock_game_manager):
+    """A prefix written by get_veto is left in place."""
+    prompt_builder = Mock()
+    score_prompt_msg = ChatMessage(role="user", content="score")
+    prompt_builder.build_judge_score_prompt.return_value = score_prompt_msg
+    api_client = Mock()
+    api_client.get_completion.return_value = CompletionResult(
+        text='{"private_thoughts":"ok","score_adjustments":[]}',
+        raw_response=None,
+        client_latency_ms=0,
+    )
+    judge = _make_judge_with_history(
+        prompt_builder=prompt_builder, api_client=api_client
+    )
+    seeded_system = judge.turn_history[0]
+    history_len_before = len(judge.turn_history)
+
+    judge.assess_scores(
+        mock_game_manager, [], Mock(), [], [], proposal_passed=True
+    )
+
+    assert judge.turn_history[0] is seeded_system
+    assert sum(message.role == "system" for message in judge.turn_history) == 1
+    assert len(judge.turn_history) == history_len_before + 2
+    prompt_builder.build_judge_context_block.assert_not_called()
 
 
 # =====================================================================
