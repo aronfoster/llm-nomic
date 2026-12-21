@@ -1,0 +1,524 @@
+"""Shared offline CLI invocation and prompt-fidelity contract.
+
+P0b.1: each model call is one fresh process. The engine builds the
+full prompt and system instructions, matching the API-path input for
+the same call. The invocation record captures argv, cwd, env, and
+stdin. Session continuation, resume, and CLI-side memory are rejected.
+
+This module does not isolate cwd or HOME (P0b.2), disable tools
+(P0b.3), or talk to a provider binary.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..data_models import ChatMessage
+
+# Flags the shared P0b.1 harness may pass. Later adapters add their
+# own documented flags through ``documented_flags``.
+SHARED_DOCUMENTED_FLAGS: frozenset[str] = frozenset({"--system-instructions"})
+
+# Session, resume, and CLI-memory switches. Presence of any of these
+# fails the contract even when the value is unique to one call.
+FORBIDDEN_FLAGS: frozenset[str] = frozenset(
+    {
+        "--resume",
+        "--continue",
+        "--session",
+        "--session-id",
+        "--session_id",
+        "--thread-id",
+        "--thread_id",
+        "--conversation-id",
+        "--conversation_id",
+        "--chat-id",
+        "--chat_id",
+        "--memory",
+        "--memory-file",
+        "--memory_file",
+        "--resume-session",
+        "--continue-session",
+        "-r",
+    }
+)
+
+FORBIDDEN_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"resume", "continue", "session"}
+)
+
+FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "SESSION_ID",
+        "CLI_SESSION_ID",
+        "RESUME_SESSION_ID",
+        "CONVERSATION_ID",
+        "THREAD_ID",
+        "CHAT_ID",
+        "CLI_MEMORY_FILE",
+        "MEMORY_FILE",
+        "CLI_SESSION_FILE",
+    }
+)
+
+# Engine-side bookkeeping for the offline harness. These are not
+# provider session identifiers.
+RECORD_PATH_ENV = "LLM_NOMIC_CLI_RECORD_PATH"
+INVOCATION_ID_ENV = "LLM_NOMIC_CLI_INVOCATION_ID"
+
+_SESSION_VALUE_RE = re.compile(
+    r"(?:session|thread|conversation|chat)[_-]?id",
+    re.IGNORECASE,
+)
+_MEMORY_FILE_RE = re.compile(
+    r"(?:cli[_-]?memory|memory[_-]?file|session[_-]?file)",
+    re.IGNORECASE,
+)
+
+
+class CliContractError(ValueError):
+    """Raised when an invocation violates the shared CLI contract."""
+
+
+class ApiPathInput(BaseModel):
+    """Engine input for one API-path call, including provider splits.
+
+    ``messages`` is the list ``get_completion`` receives. OpenAI-
+    compatible clients dump that list as-is. Anthropic and Google
+    join system-role contents with ``\\n\\n`` and send the remaining
+    messages separately. The CLI contract uses those same splits.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    messages: tuple[ChatMessage, ...]
+    openai_messages: tuple[dict[str, str], ...]
+    system_instructions: str | None
+    prompt_messages: tuple[ChatMessage, ...]
+
+
+class CliInvocationRecord(BaseModel):
+    """Observed argv, cwd, env, and stdin for one CLI process.
+
+    ``pid`` and ``invocation_id`` identify a fresh process. They are
+    engine-side evidence. They do not prove provider-side session
+    behavior of a real CLI.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    argv: list[str]
+    cwd: str
+    env: dict[str, str]
+    stdin: str
+    pid: int = Field(..., ge=1)
+    invocation_id: str
+    started_at: str
+
+
+def api_path_input_from_messages(
+    messages: Sequence[ChatMessage],
+) -> ApiPathInput:
+    """Build the API-path fixture from the engine message list.
+
+    System instructions use the same ``\\n\\n`` join as the Anthropic
+    and Google clients. Prompt messages are the non-system turns, in
+    order, which is the conversation the CLI must receive in full
+    because it has no session of its own.
+    """
+    frozen = tuple(messages)
+    openai_messages = tuple(msg.model_dump() for msg in frozen)
+    system_parts = [msg.content for msg in frozen if msg.role == "system"]
+    system_instructions = "\n\n".join(system_parts) if system_parts else None
+    prompt_messages = tuple(msg for msg in frozen if msg.role != "system")
+    return ApiPathInput(
+        messages=frozen,
+        openai_messages=openai_messages,
+        system_instructions=system_instructions,
+        prompt_messages=prompt_messages,
+    )
+
+
+def plan_shared_invocation(
+    api_input: ApiPathInput,
+    *,
+    executable_argv: Sequence[str],
+) -> tuple[list[str], str]:
+    """Return documented argv and stdin for one shared-harness call.
+
+    System instructions travel as ``--system-instructions``. The
+    prompt messages travel on stdin as a JSON array of role/content
+    objects, matching the non-system API-path messages.
+    """
+    if not executable_argv:
+        raise CliContractError("executable argv must not be empty")
+    system_value = api_input.system_instructions or ""
+    argv = [
+        *executable_argv,
+        "--system-instructions",
+        system_value,
+    ]
+    stdin = json.dumps(
+        [msg.model_dump() for msg in api_input.prompt_messages],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return argv, stdin
+
+
+def extract_cli_prompt_and_system(
+    record: CliInvocationRecord,
+) -> tuple[str, tuple[ChatMessage, ...]]:
+    """Return system instructions and prompt messages from a record."""
+    system = _system_instructions_from_argv(record.argv)
+    prompt_messages = _prompt_messages_from_stdin(record.stdin)
+    return system, prompt_messages
+
+
+def assert_prompt_fidelity(
+    record: CliInvocationRecord,
+    api_input: ApiPathInput,
+) -> None:
+    """Reject a record whose prompt or system text differs from the API
+    path.
+    """
+    system, prompt_messages = extract_cli_prompt_and_system(record)
+    expected_system = api_input.system_instructions or ""
+    if system != expected_system:
+        raise CliContractError(
+            "CLI system instructions do not match the API-path input"
+        )
+    expected_prompt = tuple(
+        msg.model_dump() for msg in api_input.prompt_messages
+    )
+    observed_prompt = tuple(msg.model_dump() for msg in prompt_messages)
+    if observed_prompt != expected_prompt:
+        raise CliContractError("CLI prompt does not match the API-path input")
+    reconstructed = _reconstruct_messages(system, prompt_messages)
+    expected_messages = tuple(msg.model_dump() for msg in api_input.messages)
+    if reconstructed != expected_messages:
+        raise CliContractError(
+            "CLI invocation does not reconstruct the API-path messages"
+        )
+
+
+def validate_invocation(
+    record: CliInvocationRecord,
+    *,
+    documented_flags: frozenset[str] | None = None,
+) -> None:
+    """Reject session, resume, memory, or undocumented invocation flags."""
+    allowed = (
+        SHARED_DOCUMENTED_FLAGS
+        if documented_flags is None
+        else documented_flags
+    )
+    _reject_forbidden_argv(record.argv, allowed)
+    _reject_forbidden_env(record.env)
+    _reject_forbidden_stdin(record.stdin)
+    if not record.invocation_id.strip():
+        raise CliContractError("invocation_id must be a non-empty string")
+
+
+def validate_fresh_sequence(
+    records: Sequence[CliInvocationRecord],
+    *,
+    documented_flags: frozenset[str] | None = None,
+) -> None:
+    """Reject a sequence that shares a process, session, or memory file."""
+    if len(records) < 2:
+        raise CliContractError(
+            "fresh-sequence check needs at least two invocations"
+        )
+    pids: set[int] = set()
+    invocation_ids: set[str] = set()
+    session_ids: set[str] = set()
+    memory_files: set[str] = set()
+    for record in records:
+        validate_invocation(record, documented_flags=documented_flags)
+        if record.pid in pids:
+            raise CliContractError(
+                "sequential calls reused a process id; each call "
+                "must launch a fresh process"
+            )
+        pids.add(record.pid)
+        if record.invocation_id in invocation_ids:
+            raise CliContractError("sequential calls reused an invocation id")
+        invocation_ids.add(record.invocation_id)
+        for session_id in _session_ids_in_record(record):
+            if session_id in session_ids:
+                raise CliContractError("sequential calls shared a session id")
+            session_ids.add(session_id)
+        for memory_file in _memory_files_in_record(record):
+            if memory_file in memory_files:
+                raise CliContractError(
+                    "sequential calls shared a CLI memory file"
+                )
+            memory_files.add(memory_file)
+
+
+def _system_instructions_from_argv(argv: Sequence[str]) -> str:
+    """Read ``--system-instructions`` from argv."""
+    index = 0
+    found: str | None = None
+    while index < len(argv):
+        token = argv[index]
+        flag, attached = _split_flag(token)
+        if flag == "--system-instructions":
+            if attached is not None:
+                value = attached
+                index += 1
+            else:
+                if index + 1 >= len(argv):
+                    raise CliContractError(
+                        "--system-instructions is missing its value"
+                    )
+                value = argv[index + 1]
+                index += 2
+            if found is not None:
+                raise CliContractError(
+                    "--system-instructions was passed more than once"
+                )
+            found = value
+            continue
+        index += 1
+    if found is None:
+        raise CliContractError(
+            "invocation is missing documented --system-instructions"
+        )
+    return found
+
+
+def _prompt_messages_from_stdin(stdin: str) -> tuple[ChatMessage, ...]:
+    """Parse stdin as the JSON prompt-message list."""
+    try:
+        payload = json.loads(stdin)
+    except json.JSONDecodeError as exc:
+        raise CliContractError(
+            "CLI stdin is not the JSON prompt-message list"
+        ) from exc
+    if not isinstance(payload, list):
+        raise CliContractError(
+            "CLI stdin must be a JSON array of prompt messages"
+        )
+    messages: list[ChatMessage] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            raise CliContractError("CLI stdin prompt messages must be objects")
+        try:
+            messages.append(ChatMessage.model_validate(item))
+        except Exception as exc:
+            raise CliContractError(
+                "CLI stdin prompt message is not a ChatMessage"
+            ) from exc
+        if messages[-1].role == "system":
+            raise CliContractError(
+                "system instructions must not be repeated on stdin"
+            )
+    return tuple(messages)
+
+
+def _reconstruct_messages(
+    system: str,
+    prompt_messages: Sequence[ChatMessage],
+) -> tuple[dict[str, str], ...]:
+    """Rebuild the API-path message list from CLI system and prompt."""
+    reconstructed: list[dict[str, str]] = []
+    if system:
+        reconstructed.append({"role": "system", "content": system})
+    reconstructed.extend(msg.model_dump() for msg in prompt_messages)
+    return tuple(reconstructed)
+
+
+def _reject_forbidden_argv(
+    argv: Sequence[str],
+    documented_flags: frozenset[str],
+) -> None:
+    """Reject resume/session/memory flags and undocumented switches."""
+    if not argv:
+        raise CliContractError("argv must not be empty")
+    index = 1
+    # argv[0] is the executable. A script path may follow as a
+    # positional argument before the first flag.
+    while index < len(argv) and not argv[index].startswith("-"):
+        subcommand = argv[index].lower()
+        if subcommand in FORBIDDEN_SUBCOMMANDS:
+            raise CliContractError(
+                f"invocation continues a session via {argv[index]!r}"
+            )
+        index += 1
+    while index < len(argv):
+        token = argv[index]
+        if not token.startswith("-"):
+            raise CliContractError(
+                f"undocumented positional argument {token!r}"
+            )
+        flag, attached = _split_flag(token)
+        lowered = flag.lower()
+        if lowered in FORBIDDEN_FLAGS or flag in FORBIDDEN_FLAGS:
+            raise CliContractError(f"invocation passes forbidden flag {flag}")
+        if flag not in documented_flags:
+            raise CliContractError(f"undocumented invocation flag {flag}")
+        if attached is None:
+            if index + 1 >= len(argv):
+                raise CliContractError(f"{flag} is missing its value")
+            index += 2
+        else:
+            index += 1
+
+
+def _reject_forbidden_env(env: Mapping[str, str]) -> None:
+    """Reject session or CLI-memory environment keys."""
+    for key, value in env.items():
+        upper = key.upper()
+        if upper in FORBIDDEN_ENV_KEYS:
+            raise CliContractError(
+                f"invocation passes forbidden environment key {key}"
+            )
+        if _SESSION_VALUE_RE.search(key) and upper not in {
+            INVOCATION_ID_ENV,
+            RECORD_PATH_ENV,
+        }:
+            raise CliContractError(
+                f"invocation passes session environment key {key}"
+            )
+        if _MEMORY_FILE_RE.search(key):
+            raise CliContractError(
+                f"invocation passes CLI memory environment key {key}"
+            )
+
+
+def _reject_forbidden_stdin(stdin: str) -> None:
+    """Reject session or memory fields smuggled through stdin JSON."""
+    try:
+        payload: Any = json.loads(stdin)
+    except json.JSONDecodeError:
+        return
+    _reject_forbidden_payload(payload)
+
+
+def _reject_forbidden_payload(payload: Any) -> None:
+    """Walk JSON stdin for session or memory keys."""
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if not isinstance(key, str):
+                continue
+            lowered = key.lower()
+            if lowered in {
+                "session_id",
+                "sessionid",
+                "resume",
+                "thread_id",
+                "conversation_id",
+                "chat_id",
+                "memory_file",
+                "cli_memory",
+            }:
+                raise CliContractError(f"stdin passes forbidden field {key}")
+            _reject_forbidden_payload(value)
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            _reject_forbidden_payload(item)
+
+
+def _session_ids_in_record(record: CliInvocationRecord) -> set[str]:
+    """Collect session identifiers present on one invocation."""
+    found: set[str] = set()
+    argv = record.argv
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        flag, attached = _split_flag(token)
+        if flag.lower() in {
+            "--session",
+            "--session-id",
+            "--session_id",
+            "--thread-id",
+            "--thread_id",
+            "--conversation-id",
+            "--conversation_id",
+            "--chat-id",
+            "--chat_id",
+            "--resume",
+        }:
+            if attached is not None:
+                found.add(attached)
+            elif index + 1 < len(argv):
+                found.add(argv[index + 1])
+                index += 1
+        index += 1
+    for key, value in record.env.items():
+        if key.upper() in FORBIDDEN_ENV_KEYS and value:
+            found.add(value)
+        elif _SESSION_VALUE_RE.search(key) and value:
+            found.add(value)
+    try:
+        payload = json.loads(record.stdin)
+    except json.JSONDecodeError:
+        payload = None
+    found.update(_session_ids_in_payload(payload))
+    return found
+
+
+def _memory_files_in_record(record: CliInvocationRecord) -> set[str]:
+    """Collect CLI memory file paths present on one invocation."""
+    found: set[str] = set()
+    argv = record.argv
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        flag, attached = _split_flag(token)
+        if flag.lower() in {
+            "--memory",
+            "--memory-file",
+            "--memory_file",
+        }:
+            if attached is not None:
+                found.add(attached)
+            elif index + 1 < len(argv):
+                found.add(argv[index + 1])
+                index += 1
+        index += 1
+    for key, value in record.env.items():
+        if (
+            key.upper() in {"CLI_MEMORY_FILE", "MEMORY_FILE"}
+            or _MEMORY_FILE_RE.search(key)
+        ) and value:
+            found.add(value)
+    return found
+
+
+def _session_ids_in_payload(payload: Any) -> set[str]:
+    """Collect session id values from parsed stdin JSON."""
+    found: set[str] = set()
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if isinstance(key, str) and key.lower() in {
+                "session_id",
+                "sessionid",
+                "thread_id",
+                "conversation_id",
+                "chat_id",
+            }:
+                if isinstance(value, str) and value:
+                    found.add(value)
+            found.update(_session_ids_in_payload(value))
+        return found
+    if isinstance(payload, list):
+        for item in payload:
+            found.update(_session_ids_in_payload(item))
+    return found
+
+
+def _split_flag(token: str) -> tuple[str, str | None]:
+    """Split ``--flag=value`` into the flag and optional attached value."""
+    if token.startswith("--") and "=" in token:
+        flag, value = token.split("=", 1)
+        return flag, value
+    return token, None

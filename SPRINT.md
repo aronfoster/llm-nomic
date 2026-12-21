@@ -62,7 +62,7 @@ Tasks 4 and 5 can proceed in parallel once task 3 is merged.
 
 ---
 
-## Task 1 — P0b.1 Invocation and prompt-fidelity contract
+## DONE ✅ Task 1 — P0b.1 Invocation and prompt-fidelity contract
 
 **Priority:** High
 
@@ -78,12 +78,12 @@ to the API path does not pass.
 
 **Acceptance criteria:**
 
-- [ ] Two sequential calls do not share a session id, resume flag, or
+- [x] Two sequential calls do not share a session id, resume flag, or
   CLI memory file
-- [ ] The recorded prompt matches the API-path fixture for that call
-- [ ] An invocation that continues a session fails the test
-- [ ] No provider binary is executed
-- [ ] `make ci` passes
+- [x] The recorded prompt matches the API-path fixture for that call
+- [x] An invocation that continues a session fails the test
+- [x] No provider binary is executed
+- [x] `make ci` passes
 
 ---
 
