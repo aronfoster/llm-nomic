@@ -480,6 +480,58 @@ def test_reused_pid_fails_fresh_sequence() -> None:
         validate_fresh_sequence([first, second])
 
 
+def test_relative_cwd_records_in_the_working_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cwd = Path("cli-cwd")
+    cwd.mkdir()
+    runner = OfflineCliRunner(fake_cli_argv(_FAKE_CLI), cwd=cwd)
+    messages = [
+        ChatMessage(role="system", content="You are helpful."),
+        ChatMessage(role="user", content="Hello!"),
+    ]
+    record = runner.invoke(messages)
+    assert Path(record.cwd).is_absolute()
+    assert Path(record.cwd) == cwd.resolve()
+    records = list(cwd.resolve().glob("cli-record-*.json"))
+    assert len(records) == 1
+    nested = cwd.resolve() / "cli-cwd"
+    assert not nested.exists()
+
+
+def test_joined_and_empty_system_messages_pass_fidelity() -> None:
+    joined = [
+        ChatMessage(role="system", content="one"),
+        ChatMessage(role="system", content="two"),
+        ChatMessage(role="user", content="Hello!"),
+    ]
+    joined_input = api_path_input_from_messages(joined)
+    argv, stdin = plan_shared_invocation(
+        joined_input, executable_argv=["python", "fake_cli_contract.py"]
+    )
+    assert_prompt_fidelity(
+        _record(argv=argv, stdin=stdin),
+        joined_input,
+    )
+    assert joined_input.system_instructions == "one\n\ntwo"
+
+    empty = [
+        ChatMessage(role="system", content=""),
+        ChatMessage(role="user", content="Hello!"),
+    ]
+    empty_input = api_path_input_from_messages(empty)
+    argv, stdin = plan_shared_invocation(
+        empty_input, executable_argv=["python", "fake_cli_contract.py"]
+    )
+    assert_prompt_fidelity(
+        _record(argv=argv, stdin=stdin),
+        empty_input,
+    )
+    assert empty_input.system_instructions == ""
+
+
 def test_prompt_mismatch_fails_fidelity() -> None:
     messages = [
         ChatMessage(role="system", content="You are helpful."),

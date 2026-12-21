@@ -199,8 +199,12 @@ def assert_prompt_fidelity(
     observed_prompt = tuple(msg.model_dump() for msg in prompt_messages)
     if observed_prompt != expected_prompt:
         raise CliContractError("CLI prompt does not match the API-path input")
-    reconstructed = _reconstruct_messages(system, prompt_messages)
-    expected_messages = tuple(msg.model_dump() for msg in api_input.messages)
+    reconstructed = _reconstruct_messages(
+        system,
+        prompt_messages,
+        include_system=_has_system_message(api_input.messages),
+    )
+    expected_messages = _normalized_api_messages(api_input)
     if reconstructed != expected_messages:
         raise CliContractError(
             "CLI invocation does not reconstruct the API-path messages"
@@ -323,13 +327,42 @@ def _prompt_messages_from_stdin(stdin: str) -> tuple[ChatMessage, ...]:
     return tuple(messages)
 
 
+def _has_system_message(messages: Sequence[ChatMessage]) -> bool:
+    """True when the API-path input included any system-role message."""
+    return any(msg.role == "system" for msg in messages)
+
+
+def _normalized_api_messages(
+    api_input: ApiPathInput,
+) -> tuple[dict[str, str], ...]:
+    """Return the joined-system form used by Anthropic, Google, and CLI.
+
+    OpenAI-compatible clients keep separate system messages. The CLI
+    contract joins those contents with ``\\n\\n``, matching Anthropic
+    ``system`` and Google ``system_instruction``. An empty system
+    message is preserved as an empty system string.
+    """
+    reconstructed: list[dict[str, str]] = []
+    if _has_system_message(api_input.messages):
+        reconstructed.append(
+            {
+                "role": "system",
+                "content": api_input.system_instructions or "",
+            }
+        )
+    reconstructed.extend(msg.model_dump() for msg in api_input.prompt_messages)
+    return tuple(reconstructed)
+
+
 def _reconstruct_messages(
     system: str,
     prompt_messages: Sequence[ChatMessage],
+    *,
+    include_system: bool,
 ) -> tuple[dict[str, str], ...]:
-    """Rebuild the API-path message list from CLI system and prompt."""
+    """Rebuild the normalized API-path messages from CLI system and prompt."""
     reconstructed: list[dict[str, str]] = []
-    if system:
+    if include_system:
         reconstructed.append({"role": "system", "content": system})
     reconstructed.extend(msg.model_dump() for msg in prompt_messages)
     return tuple(reconstructed)

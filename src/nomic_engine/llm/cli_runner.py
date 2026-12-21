@@ -70,8 +70,12 @@ class OfflineCliRunner:
         if not executable_argv:
             raise CliContractError("executable argv must not be empty")
         _refuse_provider_binary(executable_argv[0])
-        self._executable_argv = tuple(executable_argv)
-        self._cwd = str(cwd)
+        self._executable_argv = tuple(
+            _absolute_if_exists(token) for token in executable_argv
+        )
+        # Resolve before the child chdirs, so a relative cwd cannot
+        # nest the record path under itself.
+        self._cwd = str(Path(cwd).resolve())
         self._extra_env = dict(extra_env or {})
         self._timeout_seconds = timeout_seconds
 
@@ -135,6 +139,14 @@ class OfflineCliRunner:
         validate_invocation(record)
         assert_prompt_fidelity(record, api_input)
         return record
+
+
+def _absolute_if_exists(token: str) -> str:
+    """Return an absolute path when ``token`` names an existing file."""
+    path = Path(token)
+    if path.exists():
+        return str(path.resolve())
+    return token
 
 
 def _refuse_provider_binary(executable: str) -> None:
