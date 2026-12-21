@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -34,6 +35,7 @@ from .cli_contract import (
 _PROVIDER_BINARY_NAMES: frozenset[str] = frozenset(
     {
         "claude",
+        "claude-code",
         "agy",
         "gemini",
         "grok",
@@ -69,10 +71,11 @@ class OfflineCliRunner:
     ) -> None:
         if not executable_argv:
             raise CliContractError("executable argv must not be empty")
-        _refuse_provider_binary(executable_argv[0])
+        _refuse_provider_argv(executable_argv)
         self._executable_argv = tuple(
             _absolute_if_exists(token) for token in executable_argv
         )
+        _refuse_provider_argv(self._executable_argv)
         # Resolve before the child chdirs, so a relative cwd cannot
         # nest the record path under itself.
         self._cwd = str(Path(cwd).resolve())
@@ -126,19 +129,22 @@ class OfflineCliRunner:
                 "offline CLI stub exited "
                 f"{process.returncode}: {stderr.strip()}"
             )
-        record = _load_child_record(
-            record_path,
-            fallback_pid=process.pid,
-            invocation_id=invocation_id,
-            started_at=started_at,
-        )
-        if record.pid != process.pid:
-            raise CliContractError(
-                "recorded pid does not match the launched process"
+        try:
+            record = _load_child_record(
+                record_path,
+                fallback_pid=process.pid,
+                invocation_id=invocation_id,
+                started_at=started_at,
             )
-        validate_invocation(record)
-        assert_prompt_fidelity(record, api_input)
-        return record
+            if record.pid != process.pid:
+                raise CliContractError(
+                    "recorded pid does not match the launched process"
+                )
+            validate_invocation(record)
+            assert_prompt_fidelity(record, api_input)
+            return record
+        finally:
+            record_path.unlink(missing_ok=True)
 
 
 def _absolute_if_exists(token: str) -> str:
@@ -149,11 +155,39 @@ def _absolute_if_exists(token: str) -> str:
     return token
 
 
+def _refuse_provider_argv(executable_argv: Sequence[str]) -> None:
+    """Refuse a provider CLI named by any argv token or resolved path."""
+    for token in executable_argv:
+        _refuse_provider_binary(token)
+        path = Path(token)
+        if path.exists() or path.is_symlink():
+            _refuse_provider_binary(str(path.resolve()))
+            if path.is_symlink():
+                _refuse_provider_binary(os.readlink(path))
+            continue
+        if os.sep not in token and (
+            os.altsep is None or os.altsep not in token
+        ):
+            found = shutil.which(token)
+            if found is not None:
+                _refuse_provider_binary(found)
+                _refuse_provider_binary(str(Path(found).resolve()))
+
+
 def _refuse_provider_binary(executable: str) -> None:
     """Refuse to spawn a known provider CLI name."""
-    name = Path(executable).name.lower()
-    stem = Path(name).stem.lower()
-    if name in _PROVIDER_BINARY_NAMES or stem in _PROVIDER_BINARY_NAMES:
+    path = Path(executable)
+    candidates = {
+        executable.lower(),
+        path.name.lower(),
+        path.stem.lower(),
+    }
+    for part in path.parts:
+        candidates.add(part.lower())
+        candidates.add(Path(part).stem.lower())
+    matched = candidates & _PROVIDER_BINARY_NAMES
+    if matched:
+        name = sorted(matched)[0]
         raise CliContractError(f"refusing to execute provider binary {name}")
 
 

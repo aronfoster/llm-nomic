@@ -496,7 +496,7 @@ def test_relative_cwd_records_in_the_working_directory(
     assert Path(record.cwd).is_absolute()
     assert Path(record.cwd) == cwd.resolve()
     records = list(cwd.resolve().glob("cli-record-*.json"))
-    assert len(records) == 1
+    assert records == []
     nested = cwd.resolve() / "cli-cwd"
     assert not nested.exists()
 
@@ -581,6 +581,42 @@ def test_runner_refuses_provider_binary(tmp_path: Path) -> None:
         OfflineCliRunner(["claude"], cwd=tmp_path)
     with pytest.raises(CliContractError, match="provider binary"):
         OfflineCliRunner(["/usr/bin/agy"], cwd=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["env", "claude"],
+        ["/usr/local/bin/python", "/usr/local/bin/claude"],
+        ["npx", "@anthropic-ai/claude-code"],
+    ],
+)
+def test_runner_refuses_wrapped_provider_argv(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    with pytest.raises(CliContractError, match="provider binary"):
+        OfflineCliRunner(argv, cwd=tmp_path)
+
+
+def test_runner_refuses_symlink_to_provider_binary(tmp_path: Path) -> None:
+    target = tmp_path / "claude"
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    link = tmp_path / "not-a-provider"
+    link.symlink_to(target)
+    with pytest.raises(CliContractError, match="provider binary"):
+        OfflineCliRunner([str(link)], cwd=tmp_path)
+
+
+def test_invoke_removes_the_record_file(tmp_path: Path) -> None:
+    runner = _runner(tmp_path)
+    runner.invoke(
+        [
+            ChatMessage(role="system", content="You are helpful."),
+            ChatMessage(role="user", content="Hello!"),
+        ]
+    )
+    leftovers = list(tmp_path.rglob("cli-record-*.json"))
+    assert leftovers == []
 
 
 def test_documented_flags_are_only_the_shared_set() -> None:
