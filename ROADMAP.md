@@ -23,10 +23,10 @@ defects. No new competitive features are needed for this loop.
   (`623ccaea`).
 - **Next gameplay, not bot work.** An 8-turn P2 sample, owned by
   Aron / the parent chat, then a P3 review of that archive.
-- **Next bot work.** P0b.1–P0b.3 (offline CLI context-isolation
-  contract and harness), then offline, disabled-by-default adapters
-  for Claude Code and Antigravity CLI (`agy`). A live CLI trial is
-  Aron's decision.
+- **Next bot work.** P0b.1 is implemented offline (invocation record
+  and prompt-fidelity against the API path). Next is P0b.2, then
+  P0b.3, then offline, disabled-by-default adapters for Claude Code
+  and Antigravity CLI (`agy`). A live CLI trial is Aron's decision.
 - **On hold, untouched (Aron's decision).** Codex CLI
   [#154](https://github.com/aronfoster/llm-nomic/pull/154)
   (`ln-codex-cli-provider`) and Grok CLI
@@ -139,6 +139,7 @@ No provider binary and no live or paid model call.
 Encode the shared contract: one new process per call, no session or
 resume, engine-built prompt, and a record of argv, cwd, env, and
 stdin. Compare that record to the API-path input for the same call.
+See [docs/CLI_CONTRACT.md](docs/CLI_CONTRACT.md).
 
 Acceptance:
 
@@ -147,6 +148,10 @@ Acceptance:
 - The recorded prompt matches the API-path fixture for that call.
 - An invocation that continues a session fails the test.
 - No provider binary is executed.
+
+Status: implemented offline. The harness records a stub executable
+and compares that record with the OpenAI, Anthropic, and Google
+API-path input for the same engine messages. P0b.2 is next.
 
 **P0b.2 — Context-isolation harness.**
 Depends on P0b.1. Give each call an isolated working directory and
@@ -493,7 +498,7 @@ is bot work.
 
 Next eligible bot work, in order:
 
-1. P0b.1, then P0b.2, then P0b.3. Offline only, and independent of
+1. P0b.2, then P0b.3. P0b.1 is implemented offline. Independent of
    the held CLI PRs.
 2. P0d.1 (Claude Code) and P0d.2 (Antigravity CLI), after P0b.3 is
    merged. Offline and disabled by default. Not gated on a Grok CLI
