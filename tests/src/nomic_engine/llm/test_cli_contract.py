@@ -1,13 +1,16 @@
-"""Offline P0b.1 tests: fresh CLI invocations and API-path fidelity.
+"""Offline P0b tests: fresh CLI invocations, fidelity, and isolation.
 
 The stub executable records what it received. Those records are
 compared with the input the OpenAI, Anthropic, and Google clients
-send for the same engine messages. No provider binary is executed.
+send for the same engine messages. Each call uses an isolated cwd
+and HOME. No provider binary is executed.
 """
 
 from __future__ import annotations
 
 import json
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -39,6 +42,15 @@ from src.nomic_engine.llm.cli_contract import (
     plan_shared_invocation,
     validate_fresh_sequence,
     validate_invocation,
+)
+from src.nomic_engine.llm.cli_isolation import (
+    CANARY_CONTENT_PREFIX,
+    PlantedCanary,
+    assert_isolated_directories_clean,
+    caller_home_directory,
+    create_isolated_invocation,
+    plant_canaries,
+    repository_root,
 )
 from src.nomic_engine.llm.cli_runner import OfflineCliRunner, fake_cli_argv
 from src.nomic_engine.llm.prompt_builder import PromptBuilder
@@ -120,13 +132,67 @@ def _history_messages() -> list[ChatMessage]:
     ]
 
 
-def _runner(tmp_path: Path) -> OfflineCliRunner:
-    cwd = tmp_path / "cli-cwd"
-    cwd.mkdir()
-    return OfflineCliRunner(
-        fake_cli_argv(_FAKE_CLI),
-        cwd=cwd,
+def _runner() -> OfflineCliRunner:
+    return OfflineCliRunner(fake_cli_argv(_FAKE_CLI))
+
+
+@pytest.fixture
+def planted_repo_canaries() -> Iterator[tuple[PlantedCanary, ...]]:
+    """Plant instruction-file canaries in the repository auto-load paths.
+
+    Existing files such as ``AGENTS.md`` are left unchanged. New canary
+    files are removed after the test.
+    """
+    token = uuid.uuid4().hex
+    created: list[Path] = []
+    planted: list[PlantedCanary] = []
+    relatives = (
+        Path("CLAUDE.md"),
+        Path("GEMINI.md"),
+        Path("rules") / "canary.md",
+        Path(".cursor") / "rules" / "ln26-canary.mdc",
     )
+    try:
+        agents = _REPO_ROOT / "AGENTS.md"
+        if agents.is_file():
+            planted.append(
+                PlantedCanary(
+                    path=agents.resolve(),
+                    content=agents.read_text(encoding="utf-8"),
+                )
+            )
+        for relative in relatives:
+            path = _REPO_ROOT / relative
+            if path.exists():
+                planted.append(
+                    PlantedCanary(
+                        path=path.resolve(),
+                        content=path.read_text(encoding="utf-8"),
+                    )
+                )
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = (
+                f"{CANARY_CONTENT_PREFIX}repo:{relative.as_posix()}:{token}\n"
+            )
+            path.write_text(content, encoding="utf-8")
+            created.append(path)
+            planted.append(PlantedCanary(path=path.resolve(), content=content))
+        yield tuple(planted)
+    finally:
+        for path in created:
+            path.unlink(missing_ok=True)
+        rules_dir = _REPO_ROOT / "rules"
+        if rules_dir.is_dir() and not any(rules_dir.iterdir()):
+            rules_dir.rmdir()
+        cursor_rules = _REPO_ROOT / ".cursor" / "rules"
+        cursor_dir = _REPO_ROOT / ".cursor"
+        ln26 = cursor_rules / "ln26-canary.mdc"
+        if ln26 in created and cursor_rules.is_dir():
+            if not any(cursor_rules.iterdir()):
+                cursor_rules.rmdir()
+            if cursor_dir.is_dir() and not any(cursor_dir.iterdir()):
+                cursor_dir.rmdir()
 
 
 def _capture_openai_input(
@@ -281,8 +347,11 @@ def _record(**overrides: Any) -> CliInvocationRecord:
             "--system-instructions",
             "sys",
         ],
-        "cwd": "/tmp/cli-cwd",
-        "env": {"PATH": "/usr/bin"},
+        "cwd": "/tmp/llm-nomic-isolated-cwd",
+        "env": {
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-isolated-home",
+        },
         "stdin": '[{"role":"user","content":"hi"}]',
         "pid": 11,
         "invocation_id": "call-1",
@@ -303,11 +372,10 @@ def test_api_path_fixture_matches_provider_splits() -> None:
 
 
 def test_recorded_prompt_matches_api_path_for_engine_call(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     messages = _propose_messages()
-    record = _runner(tmp_path).invoke(messages)
+    record = _runner().invoke(messages)
     _assert_record_matches_api_path(monkeypatch, record, messages)
     assert record.cwd != str(_REPO_ROOT)
     assert Path(record.argv[0]).name == "fake_cli_contract.py"
@@ -316,11 +384,10 @@ def test_recorded_prompt_matches_api_path_for_engine_call(
 
 
 def test_history_call_sends_full_engine_prompt_not_cli_memory(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     messages = _history_messages()
-    record = _runner(tmp_path).invoke(messages)
+    record = _runner().invoke(messages)
     _assert_record_matches_api_path(monkeypatch, record, messages)
     prompt = json.loads(record.stdin)
     assert [item["role"] for item in prompt] == [
@@ -331,10 +398,9 @@ def test_history_call_sends_full_engine_prompt_not_cli_memory(
 
 
 def test_two_sequential_calls_are_fresh_and_match_api_path(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runner = _runner(tmp_path)
+    runner = _runner()
     first_messages = _propose_messages()
     second_messages = _discuss_messages()
     first = runner.invoke(first_messages)
@@ -358,6 +424,10 @@ def test_two_sequential_calls_are_fresh_and_match_api_path(
     _assert_record_matches_api_path(monkeypatch, second, second_messages)
     assert first.stdin != second.stdin
     assert first.argv != second.argv
+    assert first.cwd != second.cwd
+    assert first.env["HOME"] != second.env["HOME"]
+    assert not Path(first.cwd).exists()
+    assert not Path(second.cwd).exists()
 
 
 def test_session_continuation_invocation_fails_contract() -> None:
@@ -433,12 +503,22 @@ def test_shared_session_id_across_calls_fails_contract() -> None:
     first = _record(
         pid=21,
         invocation_id="call-a",
-        env={"PATH": "/usr/bin", "SESSION_ID": "shared-session"},
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-isolated-home-a",
+            "SESSION_ID": "shared-session",
+        },
+        cwd="/tmp/llm-nomic-isolated-cwd-a",
     )
     second = _record(
         pid=22,
         invocation_id="call-b",
-        env={"PATH": "/usr/bin", "SESSION_ID": "shared-session"},
+        cwd="/tmp/llm-nomic-isolated-cwd-b",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-isolated-home-b",
+            "SESSION_ID": "shared-session",
+        },
     )
     with pytest.raises(CliContractError, match="SESSION_ID"):
         validate_fresh_sequence([first, second])
@@ -474,31 +554,40 @@ def test_shared_cli_memory_file_across_calls_fails_contract() -> None:
 
 
 def test_reused_pid_fails_fresh_sequence() -> None:
-    first = _record(pid=41, invocation_id="call-a")
-    second = _record(pid=41, invocation_id="call-b")
+    first = _record(
+        pid=41,
+        invocation_id="call-a",
+        cwd="/tmp/llm-nomic-isolated-cwd-a",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-isolated-home-a",
+        },
+    )
+    second = _record(
+        pid=41,
+        invocation_id="call-b",
+        cwd="/tmp/llm-nomic-isolated-cwd-b",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-isolated-home-b",
+        },
+    )
     with pytest.raises(CliContractError, match="process id"):
         validate_fresh_sequence([first, second])
 
 
-def test_relative_cwd_records_in_the_working_directory(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    cwd = Path("cli-cwd")
-    cwd.mkdir()
-    runner = OfflineCliRunner(fake_cli_argv(_FAKE_CLI), cwd=cwd)
-    messages = [
-        ChatMessage(role="system", content="You are helpful."),
-        ChatMessage(role="user", content="Hello!"),
-    ]
-    record = runner.invoke(messages)
+def test_invoke_uses_absolute_isolated_cwd() -> None:
+    record = _runner().invoke(
+        [
+            ChatMessage(role="system", content="You are helpful."),
+            ChatMessage(role="user", content="Hello!"),
+        ]
+    )
     assert Path(record.cwd).is_absolute()
-    assert Path(record.cwd) == cwd.resolve()
-    records = list(cwd.resolve().glob("cli-record-*.json"))
+    assert Path(record.cwd) != _REPO_ROOT
+    assert not Path(record.cwd).is_relative_to(_REPO_ROOT)
+    records = list(Path(record.cwd).glob("cli-record-*.json"))
     assert records == []
-    nested = cwd.resolve() / "cli-cwd"
-    assert not nested.exists()
 
 
 def test_joined_and_empty_system_messages_pass_fidelity() -> None:
@@ -576,11 +665,11 @@ def test_system_mismatch_fails_fidelity() -> None:
         assert_prompt_fidelity(mismatched, api_input)
 
 
-def test_runner_refuses_provider_binary(tmp_path: Path) -> None:
+def test_runner_refuses_provider_binary() -> None:
     with pytest.raises(CliContractError, match="provider binary"):
-        OfflineCliRunner(["claude"], cwd=tmp_path)
+        OfflineCliRunner(["claude"])
     with pytest.raises(CliContractError, match="provider binary"):
-        OfflineCliRunner(["/usr/bin/agy"], cwd=tmp_path)
+        OfflineCliRunner(["/usr/bin/agy"])
 
 
 @pytest.mark.parametrize(
@@ -591,11 +680,9 @@ def test_runner_refuses_provider_binary(tmp_path: Path) -> None:
         ["npx", "@anthropic-ai/claude-code"],
     ],
 )
-def test_runner_refuses_wrapped_provider_argv(
-    tmp_path: Path, argv: list[str]
-) -> None:
+def test_runner_refuses_wrapped_provider_argv(argv: list[str]) -> None:
     with pytest.raises(CliContractError, match="provider binary"):
-        OfflineCliRunner(argv, cwd=tmp_path)
+        OfflineCliRunner(argv)
 
 
 def test_runner_refuses_symlink_to_provider_binary(tmp_path: Path) -> None:
@@ -604,18 +691,21 @@ def test_runner_refuses_symlink_to_provider_binary(tmp_path: Path) -> None:
     link = tmp_path / "not-a-provider"
     link.symlink_to(target)
     with pytest.raises(CliContractError, match="provider binary"):
-        OfflineCliRunner([str(link)], cwd=tmp_path)
+        OfflineCliRunner([str(link)])
 
 
-def test_invoke_removes_the_record_file(tmp_path: Path) -> None:
-    runner = _runner(tmp_path)
-    runner.invoke(
+def test_invoke_removes_the_record_file() -> None:
+    runner = _runner()
+    record = runner.invoke(
         [
             ChatMessage(role="system", content="You are helpful."),
             ChatMessage(role="user", content="Hello!"),
         ]
     )
-    leftovers = list(tmp_path.rglob("cli-record-*.json"))
+    assert not Path(record.cwd).exists()
+    home = record.env["HOME"]
+    assert not Path(home).exists()
+    leftovers = list(Path(record.cwd).glob("cli-record-*.json"))
     assert leftovers == []
 
 
@@ -625,3 +715,243 @@ def test_documented_flags_are_only_the_shared_set() -> None:
 
 def test_validate_invocation_accepts_shared_record() -> None:
     validate_invocation(_record())
+
+
+def test_invoke_isolates_cwd_and_home_from_repo_and_caller_home(
+    planted_repo_canaries: tuple[PlantedCanary, ...],
+) -> None:
+    record = _runner().invoke(
+        [
+            ChatMessage(role="system", content="You are helpful."),
+            ChatMessage(role="user", content="Hello!"),
+        ]
+    )
+    validate_invocation(record, canaries=planted_repo_canaries)
+    cwd = Path(record.cwd)
+    home = Path(record.env["HOME"])
+    repo = repository_root()
+    caller_home = caller_home_directory()
+    assert cwd != repo
+    assert not cwd.is_relative_to(repo)
+    assert not cwd.is_relative_to(caller_home)
+    assert home != caller_home
+    assert not home.is_relative_to(caller_home)
+    assert not home.is_relative_to(repo)
+    blob = "\n".join([*record.argv, *record.env.values(), record.stdin])
+    for canary in planted_repo_canaries:
+        assert str(canary.path) not in blob
+        if canary.content.startswith(CANARY_CONTENT_PREFIX):
+            assert canary.content not in blob
+    for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+        assert name not in blob
+    assert not cwd.exists()
+    assert not home.exists()
+
+
+def test_cwd_inside_repository_fails_isolation() -> None:
+    with pytest.raises(CliContractError, match="repository"):
+        validate_invocation(_record(cwd=str(_REPO_ROOT)))
+    with pytest.raises(CliContractError, match="repository"):
+        validate_invocation(_record(cwd=str(_REPO_ROOT / "src")))
+
+
+def test_home_inside_caller_home_or_repository_fails_isolation() -> None:
+    caller_home = str(caller_home_directory())
+    with pytest.raises(CliContractError, match="HOME"):
+        validate_invocation(
+            _record(env={"PATH": "/usr/bin", "HOME": caller_home})
+        )
+    nested_home = str(caller_home_directory() / "nested-cli-home")
+    with pytest.raises(CliContractError, match="HOME"):
+        validate_invocation(
+            _record(env={"PATH": "/usr/bin", "HOME": nested_home})
+        )
+    with pytest.raises(CliContractError, match="HOME"):
+        validate_invocation(
+            _record(env={"PATH": "/usr/bin", "HOME": str(_REPO_ROOT)})
+        )
+
+
+def test_missing_home_fails_isolation() -> None:
+    with pytest.raises(CliContractError, match="HOME is missing"):
+        validate_invocation(_record(env={"PATH": "/usr/bin"}))
+
+
+def test_canary_path_or_content_in_argv_env_or_stdin_fails(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    home = tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+    canaries = plant_canaries(project, home, token="abc123")
+    agents = next(item for item in canaries if item.path.name == "AGENTS.md")
+
+    with pytest.raises(CliContractError, match="canary"):
+        validate_invocation(
+            _record(
+                argv=[
+                    "python",
+                    "fake_cli_contract.py",
+                    "--system-instructions",
+                    str(agents.path),
+                ]
+            ),
+            canaries=canaries,
+        )
+    with pytest.raises(CliContractError, match="canary"):
+        validate_invocation(
+            _record(
+                env={
+                    "PATH": "/usr/bin",
+                    "HOME": "/tmp/llm-nomic-isolated-home",
+                    "NOTE": agents.content,
+                }
+            ),
+            canaries=canaries,
+        )
+    with pytest.raises(CliContractError, match="canary"):
+        validate_invocation(
+            _record(
+                stdin=(
+                    '[{"role":"user","content":'
+                    + json.dumps(agents.content)
+                    + "}]"
+                )
+            ),
+            canaries=canaries,
+        )
+
+
+def test_multiline_repo_agents_content_in_json_stdin_fails() -> None:
+    agents_path = _REPO_ROOT / "AGENTS.md"
+    content = agents_path.read_text(encoding="utf-8")
+    assert "\n" in content
+    assert "AGENTS.md" not in content
+    stdin = json.dumps(
+        [{"role": "user", "content": content}],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    assert content not in stdin
+    canary = PlantedCanary(path=agents_path.resolve(), content=content)
+    with pytest.raises(CliContractError, match="canary"):
+        validate_invocation(_record(stdin=stdin), canaries=(canary,))
+
+
+def test_canary_or_project_files_in_isolated_dirs_fail(
+    tmp_path: Path,
+) -> None:
+    cwd = tmp_path / "cwd"
+    home = tmp_path / "home"
+    cwd.mkdir()
+    home.mkdir()
+    (cwd / "AGENTS.md").write_text("secret project instructions\n")
+    with pytest.raises(CliContractError, match="project or canary"):
+        assert_isolated_directories_clean(cwd, home)
+    (cwd / "AGENTS.md").unlink()
+    rules = home / "rules"
+    rules.mkdir()
+    (rules / "canary.md").write_text(
+        f"{CANARY_CONTENT_PREFIX}home:rules/canary.md:xyz\n"
+    )
+    with pytest.raises(CliContractError, match="project or canary"):
+        assert_isolated_directories_clean(cwd, home)
+
+
+def test_fresh_isolation_directories_are_empty_and_outside_repo() -> None:
+    isolation = create_isolated_invocation()
+    try:
+        repo = repository_root()
+        caller_home = caller_home_directory()
+        assert isolation.cwd.is_dir()
+        assert isolation.home.is_dir()
+        assert list(isolation.cwd.iterdir()) == []
+        assert list(isolation.home.iterdir()) == []
+        assert not isolation.cwd.is_relative_to(repo)
+        assert not isolation.home.is_relative_to(repo)
+        assert not isolation.cwd.is_relative_to(caller_home)
+        assert not isolation.home.is_relative_to(caller_home)
+        assert isolation.canaries
+        for canary in isolation.canaries:
+            assert canary.path.is_file()
+            assert CANARY_CONTENT_PREFIX in canary.content
+            assert not canary.path.is_relative_to(isolation.cwd)
+            assert not canary.path.is_relative_to(isolation.home)
+        copied = [
+            path.name
+            for path in isolation.cwd.rglob("*")
+            if path.name in {"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+        ]
+        assert copied == []
+        assert (_REPO_ROOT / "AGENTS.md").is_file()
+        assert not (isolation.cwd / "AGENTS.md").exists()
+        assert not (isolation.home / "AGENTS.md").exists()
+    finally:
+        isolation.cleanup()
+        assert not isolation.cwd.exists()
+        assert not isolation.home.exists()
+
+
+def test_two_isolated_invocations_do_not_share_directories() -> None:
+    first = create_isolated_invocation()
+    second = create_isolated_invocation()
+    try:
+        assert first.cwd != second.cwd
+        assert first.home != second.home
+        marker = first.cwd / "call-one.txt"
+        marker.write_text("first call\n", encoding="utf-8")
+        assert not (second.cwd / "call-one.txt").exists()
+        assert not (first.cwd / "pyproject.toml").exists()
+        assert not (second.cwd / "ROADMAP.md").exists()
+        assert (_REPO_ROOT / "ROADMAP.md").is_file()
+        assert (_REPO_ROOT / "pyproject.toml").is_file()
+    finally:
+        first.cleanup()
+        second.cleanup()
+
+
+def test_shared_cwd_across_calls_fails_fresh_sequence() -> None:
+    first = _record(
+        pid=51,
+        invocation_id="call-a",
+        cwd="/tmp/llm-nomic-shared-cwd",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-isolated-home-a",
+        },
+    )
+    second = _record(
+        pid=52,
+        invocation_id="call-b",
+        cwd="/tmp/llm-nomic-shared-cwd",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-isolated-home-b",
+        },
+    )
+    with pytest.raises(CliContractError, match="working directory"):
+        validate_fresh_sequence([first, second])
+
+
+def test_shared_home_across_calls_fails_fresh_sequence() -> None:
+    first = _record(
+        pid=61,
+        invocation_id="call-a",
+        cwd="/tmp/llm-nomic-isolated-cwd-a",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-shared-home",
+        },
+    )
+    second = _record(
+        pid=62,
+        invocation_id="call-b",
+        cwd="/tmp/llm-nomic-isolated-cwd-b",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/llm-nomic-shared-home",
+        },
+    )
+    with pytest.raises(CliContractError, match="HOME directory"):
+        validate_fresh_sequence([first, second])

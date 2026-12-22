@@ -13,7 +13,7 @@ virtual machine, later on a ChatGPT Dot VM (P0e), save them to Google
 Drive, review correctness, and fix demonstrated engine and prompt
 defects. No new competitive features are needed for this loop.
 
-### Status (2026-12-17)
+### Status (2026-12-22)
 
 - **P0a done.** The first native `openai-chatgpt-plan` game ran on the
   Grok Bot VM on 2026-12-09: `live-20261209-144151`.
@@ -23,10 +23,16 @@ defects. No new competitive features are needed for this loop.
   (`623ccaea`).
 - **Next gameplay, not bot work.** An 8-turn P2 sample, owned by
   Aron / the parent chat, then a P3 review of that archive.
-- **Next bot work.** P0b.1 is implemented offline (invocation record
-  and prompt-fidelity against the API path). Next is P0b.2, then
-  P0b.3, then offline, disabled-by-default adapters for Claude Code
-  and Antigravity CLI (`agy`). A live CLI trial is Aron's decision.
+- **Next bot work.** P0b.1 (LN-24) merged in
+  [#167](https://github.com/aronfoster/llm-nomic/pull/167)
+  (`8f559576`). P0b.2 is the isolated cwd/HOME harness. Then P0b.3,
+  then offline, disabled-by-default adapters for Claude Code and
+  Antigravity CLI (`agy`). A live CLI trial is Aron's decision.
+- **Deferred.** LN-25: `_refuse_provider_argv` matches whole argv
+  tokens and path parts, so a shell string such as
+  `['sh', '-c', 'claude --print']` is not refused. Tracked at
+  [LN-25](https://foster.youtrack.cloud/issue/LN-25). Not part of
+  P0b.2.
 - **On hold, untouched (Aron's decision).** Codex CLI
   [#154](https://github.com/aronfoster/llm-nomic/pull/154)
   (`ln-codex-cli-provider`) and Grok CLI
@@ -43,7 +49,9 @@ defects. No new competitive features are needed for this loop.
   LN-19 [#159](https://github.com/aronfoster/llm-nomic/pull/159),
   LN-20 [#160](https://github.com/aronfoster/llm-nomic/pull/160),
   LN-21 [#162](https://github.com/aronfoster/llm-nomic/pull/162),
-  LN-22 [#164](https://github.com/aronfoster/llm-nomic/pull/164).
+  LN-22 [#164](https://github.com/aronfoster/llm-nomic/pull/164),
+  LN-24 [#167](https://github.com/aronfoster/llm-nomic/pull/167)
+  (`8f559576`).
 
 ### How the daily team should use this roadmap
 
@@ -149,9 +157,16 @@ Acceptance:
 - An invocation that continues a session fails the test.
 - No provider binary is executed.
 
-Status: implemented offline. The harness records a stub executable
-and compares that record with the OpenAI, Anthropic, and Google
-API-path input for the same engine messages. P0b.2 is next.
+Status: merged in
+[#167](https://github.com/aronfoster/llm-nomic/pull/167)
+(`8f559576`, LN-24). The harness records a stub executable and
+compares that record with the OpenAI, Anthropic, and Google
+API-path input for the same engine messages.
+
+Deferred follow-up from that PR: LN-25, shell-wrapper token
+splitting in `_refuse_provider_argv`. A token such as
+`'claude --print'` is not split before the provider-name check.
+See [LN-25](https://foster.youtrack.cloud/issue/LN-25).
 
 **P0b.2 — Context-isolation harness.**
 Depends on P0b.1. Give each call an isolated working directory and
@@ -165,6 +180,11 @@ Acceptance:
 - Each call gets a fresh directory. Project files are not copied in.
 - The notes distinguish the invocation record from provider-side
   behavior the tests do not prove.
+
+Status: implemented offline in this packet. Each call gets a fresh
+cwd and HOME outside the repository and the caller home. Canaries
+are planted at auto-load paths. See
+[docs/CLI_CONTRACT.md](docs/CLI_CONTRACT.md).
 
 **P0b.3 — Tools, MCP, hooks, web, and the usage lifecycle.**
 Depends on P0b.2. The recorded invocation must disable tools, MCP,
@@ -498,8 +518,10 @@ is bot work.
 
 Next eligible bot work, in order:
 
-1. P0b.2, then P0b.3. P0b.1 is implemented offline. Independent of
-   the held CLI PRs.
+1. P0b.3, after P0b.2. P0b.1 merged in
+   [#167](https://github.com/aronfoster/llm-nomic/pull/167)
+   (`8f559576`). Independent of the held CLI PRs. LN-25 remains a
+   deferred harness follow-up.
 2. P0d.1 (Claude Code) and P0d.2 (Antigravity CLI), after P0b.3 is
    merged. Offline and disabled by default. Not gated on a Grok CLI
    trial. Any live trial is Aron's decision.

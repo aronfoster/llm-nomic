@@ -23,7 +23,7 @@ This project runs full games of Nomic with any mix of human and LLM players. The
 
 - **[EVIDENCE.md](docs/EVIDENCE.md)** — Where rules, scores, turn order, and the messages sent to each participant live in a game directory.
 
-- **[CLI_CONTRACT.md](docs/CLI_CONTRACT.md)** — Offline CLI invocation and prompt-fidelity contract (P0b.1).
+- **[CLI_CONTRACT.md](docs/CLI_CONTRACT.md)** — Offline CLI invocation, prompt-fidelity, and context-isolation contract (P0b.1–P0b.2).
 
 - [Peter Suber’s original 1982 rules](http://legacy.earlham.edu/~peters/writing/nomic.htm) (external reference)
 

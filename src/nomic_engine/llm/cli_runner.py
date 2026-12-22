@@ -2,8 +2,9 @@
 
 The runner builds the shared P0b.1 invocation from the same engine
 messages the API path would send, records what the child received,
-and enforces the contract. It refuses known provider binary names
-and never performs a live or paid model call.
+and enforces the contract. Each call gets a fresh isolated cwd and
+HOME (P0b.2). It refuses known provider binary names and never
+performs a live or paid model call.
 """
 
 from __future__ import annotations
@@ -29,6 +30,10 @@ from .cli_contract import (
     plan_shared_invocation,
     validate_invocation,
 )
+from .cli_isolation import (
+    assert_isolated_directories_clean,
+    create_isolated_invocation,
+)
 
 # Basenames that would be a real provider CLI. The P0b.1 harness
 # must not execute them.
@@ -49,7 +54,6 @@ _HARNESS_ENV_ALLOWLIST: tuple[str, ...] = (
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
-    "HOME",
     "TMPDIR",
     "TMP",
     "TEMP",
@@ -65,7 +69,6 @@ class OfflineCliRunner:
         self,
         executable_argv: Sequence[str],
         *,
-        cwd: str | Path,
         extra_env: Mapping[str, str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
@@ -76,9 +79,6 @@ class OfflineCliRunner:
             _absolute_if_exists(token) for token in executable_argv
         )
         _refuse_provider_argv(self._executable_argv)
-        # Resolve before the child chdirs, so a relative cwd cannot
-        # nest the record path under itself.
-        self._cwd = str(Path(cwd).resolve())
         self._extra_env = dict(extra_env or {})
         self._timeout_seconds = timeout_seconds
 
@@ -88,48 +88,52 @@ class OfflineCliRunner:
         argv, stdin = plan_shared_invocation(
             api_input, executable_argv=self._executable_argv
         )
-        invocation_id = uuid.uuid4().hex
-        record_path = Path(self._cwd) / f"cli-record-{invocation_id}.json"
-        env = _harness_env(
-            record_path=record_path,
-            invocation_id=invocation_id,
-            extra_env=self._extra_env,
-        )
-        started_at = _utc_timestamp()
-        planned = CliInvocationRecord(
-            argv=argv,
-            cwd=self._cwd,
-            env=env,
-            stdin=stdin,
-            pid=1,
-            invocation_id=invocation_id,
-            started_at=started_at,
-        )
-        validate_invocation(planned)
+        isolation = create_isolated_invocation()
+        record_path: Path | None = None
+        try:
+            invocation_id = uuid.uuid4().hex
+            record_path = isolation.cwd / f"cli-record-{invocation_id}.json"
+            env = _harness_env(
+                record_path=record_path,
+                invocation_id=invocation_id,
+                isolated_home=isolation.home,
+                extra_env=self._extra_env,
+            )
+            started_at = _utc_timestamp()
+            planned = CliInvocationRecord(
+                argv=argv,
+                cwd=str(isolation.cwd),
+                env=env,
+                stdin=stdin,
+                pid=1,
+                invocation_id=invocation_id,
+                started_at=started_at,
+            )
+            validate_invocation(planned, canaries=isolation.canaries)
+            assert_isolated_directories_clean(isolation.cwd, isolation.home)
 
-        process = subprocess.Popen(
-            argv,
-            cwd=self._cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            _stdout, stderr = process.communicate(
-                input=stdin, timeout=self._timeout_seconds
+            process = subprocess.Popen(
+                argv,
+                cwd=str(isolation.cwd),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
             )
-        except subprocess.TimeoutExpired as exc:
-            process.kill()
-            process.wait()
-            raise CliContractError("offline CLI stub timed out") from exc
-        if process.returncode != 0:
-            raise CliContractError(
-                "offline CLI stub exited "
-                f"{process.returncode}: {stderr.strip()}"
-            )
-        try:
+            try:
+                _stdout, stderr = process.communicate(
+                    input=stdin, timeout=self._timeout_seconds
+                )
+            except subprocess.TimeoutExpired as exc:
+                process.kill()
+                process.wait()
+                raise CliContractError("offline CLI stub timed out") from exc
+            if process.returncode != 0:
+                raise CliContractError(
+                    "offline CLI stub exited "
+                    f"{process.returncode}: {stderr.strip()}"
+                )
             record = _load_child_record(
                 record_path,
                 fallback_pid=process.pid,
@@ -140,11 +144,25 @@ class OfflineCliRunner:
                 raise CliContractError(
                     "recorded pid does not match the launched process"
                 )
-            validate_invocation(record)
+            if Path(record.cwd).resolve() != isolation.cwd.resolve():
+                raise CliContractError(
+                    "recorded cwd does not match the isolated working "
+                    "directory"
+                )
+            recorded_home = record.env.get("HOME", "")
+            if Path(recorded_home).resolve() != isolation.home.resolve():
+                raise CliContractError(
+                    "recorded HOME does not match the isolated HOME"
+                )
+            validate_invocation(record, canaries=isolation.canaries)
             assert_prompt_fidelity(record, api_input)
+            record_path.unlink(missing_ok=True)
+            assert_isolated_directories_clean(isolation.cwd, isolation.home)
             return record
         finally:
-            record_path.unlink(missing_ok=True)
+            if record_path is not None:
+                record_path.unlink(missing_ok=True)
+            isolation.cleanup()
 
 
 def _absolute_if_exists(token: str) -> str:
@@ -195,6 +213,7 @@ def _harness_env(
     *,
     record_path: Path,
     invocation_id: str,
+    isolated_home: Path,
     extra_env: Mapping[str, str],
 ) -> dict[str, str]:
     """Build a small child environment without provider credentials."""
@@ -203,9 +222,14 @@ def _harness_env(
         value = os.environ.get(key)
         if value is not None:
             env[key] = value
+    env.update(extra_env)
+    home = str(isolated_home)
+    env["HOME"] = home
+    env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
+    env["XDG_CACHE_HOME"] = str(isolated_home / ".cache")
+    env["XDG_DATA_HOME"] = str(isolated_home / ".local" / "share")
     env[RECORD_PATH_ENV] = str(record_path)
     env[INVOCATION_ID_ENV] = invocation_id
-    env.update(extra_env)
     return env
 
 
