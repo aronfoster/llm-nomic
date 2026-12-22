@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline stub for the P0b.1 CLI invocation contract.
+"""Offline stub for the P0b CLI invocation contract.
 
 Records argv, cwd, env, stdin, and pid. Prints a dummy completion.
 Does not call a model, read credentials, or open a network socket.

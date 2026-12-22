@@ -13,7 +13,7 @@ active sprint. Acceptance criteria match
   Antigravity CLI (`agy`, Gemini).
 - No live or paid model call. Any live CLI trial is Aron's decision.
 
-## Current status (2026-12-17)
+## Current status (2026-12-22)
 
 - P0a is done. The first native `openai-chatgpt-plan` game ran on the
   Grok Bot VM on 2026-12-09 (`live-20261209-144151`).
@@ -31,7 +31,10 @@ active sprint. Acceptance criteria match
   [#159](https://github.com/aronfoster/llm-nomic/pull/159), LN-20
   [#160](https://github.com/aronfoster/llm-nomic/pull/160), LN-21
   [#162](https://github.com/aronfoster/llm-nomic/pull/162), LN-22
-  [#164](https://github.com/aronfoster/llm-nomic/pull/164).
+  [#164](https://github.com/aronfoster/llm-nomic/pull/164), LN-24
+  [#167](https://github.com/aronfoster/llm-nomic/pull/167)
+  (`8f559576`). P0b.1 is merged. P0b.2 is implemented in this
+  packet. Next is P0b.3.
 
 ## Not this sprint
 
@@ -87,7 +90,7 @@ to the API path does not pass.
 
 ---
 
-## Task 2 — P0b.2 Context-isolation harness
+## DONE ✅ Task 2 — P0b.2 Context-isolation harness
 
 **Priority:** High
 
@@ -103,13 +106,13 @@ provider-side behavior the tests do not prove.
 
 **Acceptance criteria:**
 
-- [ ] Tests fail if cwd is the repository, if HOME is the real home, or
+- [x] Tests fail if cwd is the repository, if HOME is the real home, or
   if a canary path appears in argv, env, or stdin
-- [ ] Each call gets a fresh directory. Project files are not copied in
-- [ ] The notes distinguish the invocation record from unverified
+- [x] Each call gets a fresh directory. Project files are not copied in
+- [x] The notes distinguish the invocation record from unverified
   provider-side behavior
-- [ ] `make ci` passes
-- [ ] No live or paid model call
+- [x] `make ci` passes
+- [x] No live or paid model call
 
 ---
 

@@ -5,20 +5,35 @@ full prompt and system instructions, matching the API-path input for
 the same call. The invocation record captures argv, cwd, env, and
 stdin. Session continuation, resume, and CLI-side memory are rejected.
 
-This module does not isolate cwd or HOME (P0b.2), disable tools
-(P0b.3), or talk to a provider binary.
+P0b.2: each call uses an isolated cwd and HOME outside the repository
+and outside the real/caller home. Canary paths and canary content must
+not appear in argv, env, or stdin.
+
+This module does not disable tools (P0b.3) or talk to a provider
+binary. Isolation checks are engine-side evidence about the recorded
+invocation. They do not prove how a real provider CLI behaves after
+it starts.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..data_models import ChatMessage
+from .cli_isolation import (
+    PlantedCanary,
+    caller_home_directory,
+    canary_needles,
+    is_same_or_inside,
+    repository_root,
+)
 
 # Flags the shared P0b.1 harness may pass. Later adapters add their
 # own documented flags through ``documented_flags``.
@@ -215,8 +230,11 @@ def validate_invocation(
     record: CliInvocationRecord,
     *,
     documented_flags: frozenset[str] | None = None,
+    repo_root: Path | None = None,
+    caller_home: Path | None = None,
+    canaries: Sequence[PlantedCanary] = (),
 ) -> None:
-    """Reject session, resume, memory, or undocumented invocation flags."""
+    """Reject session, isolation, canary, or undocumented invocations."""
     allowed = (
         SHARED_DOCUMENTED_FLAGS
         if documented_flags is None
@@ -227,24 +245,86 @@ def validate_invocation(
     _reject_forbidden_stdin(record.stdin)
     if not record.invocation_id.strip():
         raise CliContractError("invocation_id must be a non-empty string")
+    validate_context_isolation(
+        record,
+        repo_root=repo_root,
+        caller_home=caller_home,
+        canaries=canaries,
+    )
+
+
+def validate_context_isolation(
+    record: CliInvocationRecord,
+    *,
+    repo_root: Path | None = None,
+    caller_home: Path | None = None,
+    canaries: Sequence[PlantedCanary] = (),
+) -> None:
+    """Reject a record whose cwd, HOME, or payload is not isolated.
+
+    ``cwd`` must be outside the repository. ``HOME`` must be present,
+    outside the real/caller home, and outside the repository. Canary
+    paths and canary content must not appear in argv, env, or stdin.
+    """
+    resolved_repo = (repo_root or repository_root()).resolve()
+    resolved_home = (caller_home or caller_home_directory()).resolve()
+    cwd = _resolved_record_path(record.cwd, label="cwd")
+    if is_same_or_inside(cwd, resolved_repo):
+        raise CliContractError(
+            "cwd is the repository or inside it; each call needs an "
+            "isolated working directory"
+        )
+    if is_same_or_inside(cwd, resolved_home):
+        raise CliContractError(
+            "cwd is inside the real/caller home; each call needs an "
+            "isolated working directory"
+        )
+    home_value = record.env.get("HOME")
+    if home_value is None or not home_value.strip():
+        raise CliContractError(
+            "HOME is missing; each call needs an isolated HOME"
+        )
+    home = _resolved_record_path(home_value, label="HOME")
+    if home == resolved_home or is_same_or_inside(home, resolved_home):
+        raise CliContractError(
+            "HOME is the real/caller home; each call needs an isolated HOME"
+        )
+    if is_same_or_inside(home, resolved_repo):
+        raise CliContractError(
+            "HOME is inside the repository; each call needs an isolated HOME"
+        )
+    if cwd == home:
+        raise CliContractError("cwd and HOME must be distinct directories")
+    _reject_canary_leak(record, canaries)
 
 
 def validate_fresh_sequence(
     records: Sequence[CliInvocationRecord],
     *,
     documented_flags: frozenset[str] | None = None,
+    repo_root: Path | None = None,
+    caller_home: Path | None = None,
+    canaries: Sequence[PlantedCanary] = (),
 ) -> None:
-    """Reject a sequence that shares a process, session, or memory file."""
+    """Reject a sequence that shares process, directory, or session state."""
     if len(records) < 2:
         raise CliContractError(
             "fresh-sequence check needs at least two invocations"
         )
     pids: set[int] = set()
     invocation_ids: set[str] = set()
+    cwds: set[str] = set()
+    homes: set[str] = set()
     session_ids: set[str] = set()
     memory_files: set[str] = set()
     for record in records:
-        validate_invocation(record, documented_flags=documented_flags)
+        validate_invocation(
+            record,
+            documented_flags=documented_flags,
+            repo_root=repo_root,
+            caller_home=caller_home,
+            canaries=canaries,
+        )
         if record.pid in pids:
             raise CliContractError(
                 "sequential calls reused a process id; each call "
@@ -254,6 +334,17 @@ def validate_fresh_sequence(
         if record.invocation_id in invocation_ids:
             raise CliContractError("sequential calls reused an invocation id")
         invocation_ids.add(record.invocation_id)
+        cwd_key = str(_resolved_record_path(record.cwd, label="cwd"))
+        if cwd_key in cwds:
+            raise CliContractError(
+                "sequential calls shared a working directory"
+            )
+        cwds.add(cwd_key)
+        home_value = record.env.get("HOME", "")
+        home_key = str(_resolved_record_path(home_value, label="HOME"))
+        if home_key in homes:
+            raise CliContractError("sequential calls shared a HOME directory")
+        homes.add(home_key)
         for session_id in _session_ids_in_record(record):
             if session_id in session_ids:
                 raise CliContractError("sequential calls shared a session id")
@@ -555,3 +646,34 @@ def _split_flag(token: str) -> tuple[str, str | None]:
         flag, value = token.split("=", 1)
         return flag, value
     return token, None
+
+
+def _resolved_record_path(value: str, *, label: str) -> Path:
+    """Resolve a recorded cwd or HOME path."""
+    if not value.strip():
+        raise CliContractError(f"{label} must be a non-empty path")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path(os.getcwd()) / path
+    return path.resolve()
+
+
+def _reject_canary_leak(
+    record: CliInvocationRecord,
+    canaries: Sequence[PlantedCanary],
+) -> None:
+    """Reject canary paths or content in argv, env, or stdin."""
+    haystacks = [
+        *record.argv,
+        *record.env.keys(),
+        *record.env.values(),
+        record.stdin,
+        record.cwd,
+    ]
+    blob = "\n".join(haystacks)
+    for needle in canary_needles(canaries):
+        if needle in blob:
+            raise CliContractError(
+                "canary path or canary content appeared in argv, env, "
+                f"or stdin: {needle}"
+            )
