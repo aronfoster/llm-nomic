@@ -823,6 +823,22 @@ def test_canary_path_or_content_in_argv_env_or_stdin_fails(
         )
 
 
+def test_multiline_repo_agents_content_in_json_stdin_fails() -> None:
+    agents_path = _REPO_ROOT / "AGENTS.md"
+    content = agents_path.read_text(encoding="utf-8")
+    assert "\n" in content
+    assert "AGENTS.md" not in content
+    stdin = json.dumps(
+        [{"role": "user", "content": content}],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    assert content not in stdin
+    canary = PlantedCanary(path=agents_path.resolve(), content=content)
+    with pytest.raises(CliContractError, match="canary"):
+        validate_invocation(_record(stdin=stdin), canaries=(canary,))
+
+
 def test_canary_or_project_files_in_isolated_dirs_fail(
     tmp_path: Path,
 ) -> None:

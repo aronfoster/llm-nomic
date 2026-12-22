@@ -669,6 +669,7 @@ def _reject_canary_leak(
         *record.env.values(),
         record.stdin,
         record.cwd,
+        *_decoded_stdin_strings(record.stdin),
     ]
     blob = "\n".join(haystacks)
     for needle in canary_needles(canaries):
@@ -677,3 +678,34 @@ def _reject_canary_leak(
                 "canary path or canary content appeared in argv, env, "
                 f"or stdin: {needle}"
             )
+
+
+def _decoded_stdin_strings(stdin: str) -> tuple[str, ...]:
+    """Return decoded JSON strings from stdin, including nested values.
+
+    Raw stdin is JSON, so multiline canary content appears with escaped
+    newlines. Searching only the raw bytes would miss that leak.
+    """
+    try:
+        payload: Any = json.loads(stdin)
+    except json.JSONDecodeError:
+        return ()
+    found: list[str] = []
+    _collect_json_strings(payload, found)
+    return tuple(found)
+
+
+def _collect_json_strings(payload: Any, found: list[str]) -> None:
+    """Walk a JSON value and collect every string key and value."""
+    if isinstance(payload, str):
+        found.append(payload)
+        return
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if isinstance(key, str):
+                found.append(key)
+            _collect_json_strings(value, found)
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            _collect_json_strings(item, found)
