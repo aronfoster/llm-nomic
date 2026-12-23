@@ -33,12 +33,15 @@ from src.nomic_engine.llm.api_clients import (
     OpenAICompatibleApiClient,
 )
 from src.nomic_engine.llm.cli_contract import (
+    REQUIRED_DISABLE_ENV,
+    REQUIRED_DISABLE_FLAGS,
     SHARED_DOCUMENTED_FLAGS,
     ApiPathInput,
     CliContractError,
     CliInvocationRecord,
     api_path_input_from_messages,
     assert_prompt_fidelity,
+    parse_cli_usage,
     plan_shared_invocation,
     validate_fresh_sequence,
     validate_invocation,
@@ -339,19 +342,32 @@ def _assert_record_matches_api_path(
     return api_input
 
 
+def _disabled_argv(*extra: str) -> list[str]:
+    return [
+        "python",
+        "fake_cli_contract.py",
+        "--system-instructions",
+        "sys",
+        *REQUIRED_DISABLE_FLAGS,
+        *extra,
+    ]
+
+
+def _disabled_env(home: str, **extra: str) -> dict[str, str]:
+    env = {
+        "PATH": "/usr/bin",
+        "HOME": home,
+        **REQUIRED_DISABLE_ENV,
+    }
+    env.update(extra)
+    return env
+
+
 def _record(**overrides: Any) -> CliInvocationRecord:
     payload: dict[str, Any] = {
-        "argv": [
-            "python",
-            "fake_cli_contract.py",
-            "--system-instructions",
-            "sys",
-        ],
+        "argv": _disabled_argv(),
         "cwd": "/tmp/llm-nomic-isolated-cwd",
-        "env": {
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-isolated-home",
-        },
+        "env": _disabled_env("/tmp/llm-nomic-isolated-home"),
         "stdin": '[{"role":"user","content":"hi"}]',
         "pid": 11,
         "invocation_id": "call-1",
@@ -415,10 +431,15 @@ def test_two_sequential_calls_are_fresh_and_match_api_path(
     assert "--session-id" not in second.argv
     for record in (first, second):
         flags = [token for token in record.argv if token.startswith("-")]
-        assert flags == ["--system-instructions"]
+        assert flags == [
+            "--system-instructions",
+            *REQUIRED_DISABLE_FLAGS,
+        ]
         assert "SESSION_ID" not in record.env
         assert "CLI_MEMORY_FILE" not in record.env
         assert "CLI_SESSION_ID" not in record.env
+        for key, value in REQUIRED_DISABLE_ENV.items():
+            assert record.env[key] == value
 
     _assert_record_matches_api_path(monkeypatch, first, first_messages)
     _assert_record_matches_api_path(monkeypatch, second, second_messages)
@@ -437,6 +458,7 @@ def test_session_continuation_invocation_fails_contract() -> None:
             "fake_cli_contract.py",
             "--system-instructions",
             "sys",
+            *REQUIRED_DISABLE_FLAGS,
             "--resume",
             "sess-1",
         ]
@@ -462,6 +484,7 @@ def test_resume_session_or_memory_flag_fails_contract(flag: str) -> None:
             "fake_cli_contract.py",
             "--system-instructions",
             "sys",
+            *REQUIRED_DISABLE_FLAGS,
             flag,
             "shared-state",
         ]
@@ -478,6 +501,7 @@ def test_resume_subcommand_fails_contract() -> None:
             "resume",
             "--system-instructions",
             "sys",
+            *REQUIRED_DISABLE_FLAGS,
         ]
     )
     with pytest.raises(CliContractError, match="continues a session"):
@@ -491,8 +515,9 @@ def test_undocumented_flag_fails_contract() -> None:
             "fake_cli_contract.py",
             "--system-instructions",
             "sys",
-            "--tools",
-            "all",
+            *REQUIRED_DISABLE_FLAGS,
+            "--not-a-real-flag",
+            "value",
         ]
     )
     with pytest.raises(CliContractError, match="undocumented"):
@@ -503,22 +528,20 @@ def test_shared_session_id_across_calls_fails_contract() -> None:
     first = _record(
         pid=21,
         invocation_id="call-a",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-isolated-home-a",
-            "SESSION_ID": "shared-session",
-        },
+        env=_disabled_env(
+            "/tmp/llm-nomic-isolated-home-a",
+            SESSION_ID="shared-session",
+        ),
         cwd="/tmp/llm-nomic-isolated-cwd-a",
     )
     second = _record(
         pid=22,
         invocation_id="call-b",
         cwd="/tmp/llm-nomic-isolated-cwd-b",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-isolated-home-b",
-            "SESSION_ID": "shared-session",
-        },
+        env=_disabled_env(
+            "/tmp/llm-nomic-isolated-home-b",
+            SESSION_ID="shared-session",
+        ),
     )
     with pytest.raises(CliContractError, match="SESSION_ID"):
         validate_fresh_sequence([first, second])
@@ -533,6 +556,7 @@ def test_shared_cli_memory_file_across_calls_fails_contract() -> None:
             "fake_cli_contract.py",
             "--system-instructions",
             "sys",
+            *REQUIRED_DISABLE_FLAGS,
             "--memory-file",
             "/tmp/cli-memory.json",
         ],
@@ -545,6 +569,7 @@ def test_shared_cli_memory_file_across_calls_fails_contract() -> None:
             "fake_cli_contract.py",
             "--system-instructions",
             "sys",
+            *REQUIRED_DISABLE_FLAGS,
             "--memory-file",
             "/tmp/cli-memory.json",
         ],
@@ -558,19 +583,13 @@ def test_reused_pid_fails_fresh_sequence() -> None:
         pid=41,
         invocation_id="call-a",
         cwd="/tmp/llm-nomic-isolated-cwd-a",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-isolated-home-a",
-        },
+        env=_disabled_env("/tmp/llm-nomic-isolated-home-a"),
     )
     second = _record(
         pid=41,
         invocation_id="call-b",
         cwd="/tmp/llm-nomic-isolated-cwd-b",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-isolated-home-b",
-        },
+        env=_disabled_env("/tmp/llm-nomic-isolated-home-b"),
     )
     with pytest.raises(CliContractError, match="process id"):
         validate_fresh_sequence([first, second])
@@ -710,7 +729,9 @@ def test_invoke_removes_the_record_file() -> None:
 
 
 def test_documented_flags_are_only_the_shared_set() -> None:
-    assert SHARED_DOCUMENTED_FLAGS == frozenset({"--system-instructions"})
+    assert SHARED_DOCUMENTED_FLAGS == frozenset(
+        {"--system-instructions", *REQUIRED_DISABLE_FLAGS}
+    )
 
 
 def test_validate_invocation_accepts_shared_record() -> None:
@@ -758,23 +779,19 @@ def test_cwd_inside_repository_fails_isolation() -> None:
 def test_home_inside_caller_home_or_repository_fails_isolation() -> None:
     caller_home = str(caller_home_directory())
     with pytest.raises(CliContractError, match="HOME"):
-        validate_invocation(
-            _record(env={"PATH": "/usr/bin", "HOME": caller_home})
-        )
+        validate_invocation(_record(env=_disabled_env(caller_home)))
     nested_home = str(caller_home_directory() / "nested-cli-home")
     with pytest.raises(CliContractError, match="HOME"):
-        validate_invocation(
-            _record(env={"PATH": "/usr/bin", "HOME": nested_home})
-        )
+        validate_invocation(_record(env=_disabled_env(nested_home)))
     with pytest.raises(CliContractError, match="HOME"):
-        validate_invocation(
-            _record(env={"PATH": "/usr/bin", "HOME": str(_REPO_ROOT)})
-        )
+        validate_invocation(_record(env=_disabled_env(str(_REPO_ROOT))))
 
 
 def test_missing_home_fails_isolation() -> None:
     with pytest.raises(CliContractError, match="HOME is missing"):
-        validate_invocation(_record(env={"PATH": "/usr/bin"}))
+        validate_invocation(
+            _record(env={"PATH": "/usr/bin", **REQUIRED_DISABLE_ENV})
+        )
 
 
 def test_canary_path_or_content_in_argv_env_or_stdin_fails(
@@ -795,6 +812,7 @@ def test_canary_path_or_content_in_argv_env_or_stdin_fails(
                     "fake_cli_contract.py",
                     "--system-instructions",
                     str(agents.path),
+                    *REQUIRED_DISABLE_FLAGS,
                 ]
             ),
             canaries=canaries,
@@ -802,11 +820,10 @@ def test_canary_path_or_content_in_argv_env_or_stdin_fails(
     with pytest.raises(CliContractError, match="canary"):
         validate_invocation(
             _record(
-                env={
-                    "PATH": "/usr/bin",
-                    "HOME": "/tmp/llm-nomic-isolated-home",
-                    "NOTE": agents.content,
-                }
+                env=_disabled_env(
+                    "/tmp/llm-nomic-isolated-home",
+                    NOTE=agents.content,
+                )
             ),
             canaries=canaries,
         )
@@ -916,19 +933,13 @@ def test_shared_cwd_across_calls_fails_fresh_sequence() -> None:
         pid=51,
         invocation_id="call-a",
         cwd="/tmp/llm-nomic-shared-cwd",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-isolated-home-a",
-        },
+        env=_disabled_env("/tmp/llm-nomic-isolated-home-a"),
     )
     second = _record(
         pid=52,
         invocation_id="call-b",
         cwd="/tmp/llm-nomic-shared-cwd",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-isolated-home-b",
-        },
+        env=_disabled_env("/tmp/llm-nomic-isolated-home-b"),
     )
     with pytest.raises(CliContractError, match="working directory"):
         validate_fresh_sequence([first, second])
@@ -939,19 +950,97 @@ def test_shared_home_across_calls_fails_fresh_sequence() -> None:
         pid=61,
         invocation_id="call-a",
         cwd="/tmp/llm-nomic-isolated-cwd-a",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-shared-home",
-        },
+        env=_disabled_env("/tmp/llm-nomic-shared-home"),
     )
     second = _record(
         pid=62,
         invocation_id="call-b",
         cwd="/tmp/llm-nomic-isolated-cwd-b",
-        env={
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/llm-nomic-shared-home",
-        },
+        env=_disabled_env("/tmp/llm-nomic-shared-home"),
     )
     with pytest.raises(CliContractError, match="HOME directory"):
         validate_fresh_sequence([first, second])
+
+
+def test_recorded_invocation_disables_tools_mcp_hooks_and_web() -> None:
+    record = _runner().invoke(
+        [
+            ChatMessage(role="system", content="You are helpful."),
+            ChatMessage(role="user", content="Hello!"),
+        ]
+    )
+    validate_invocation(record)
+    for flag in REQUIRED_DISABLE_FLAGS:
+        assert flag in record.argv
+    for key, value in REQUIRED_DISABLE_ENV.items():
+        assert record.env[key] == value
+    assert record.usage_available is True
+    assert record.input_tokens == 11
+    assert record.output_tokens == 7
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--tools", "all"),
+        ("--mcp-config", "/tmp/mcp.json"),
+        ("--hooks", "on"),
+        ("--web", "true"),
+        ("--enable-tools", "1"),
+        ("--browser", "1"),
+    ],
+)
+def test_enabling_tool_mcp_hook_or_web_fails_contract(
+    flag: str, value: str
+) -> None:
+    record = _record(argv=_disabled_argv(flag, value))
+    with pytest.raises(CliContractError, match="enables a tool"):
+        validate_invocation(record)
+
+
+@pytest.mark.parametrize("flag", list(REQUIRED_DISABLE_FLAGS))
+def test_omitted_disablement_flag_fails_contract(flag: str) -> None:
+    argv = [token for token in _disabled_argv() if token != flag]
+    with pytest.raises(CliContractError, match="omits required disablement"):
+        validate_invocation(_record(argv=argv))
+
+
+@pytest.mark.parametrize("key", list(REQUIRED_DISABLE_ENV))
+def test_omitted_disablement_env_fails_contract(key: str) -> None:
+    env = _disabled_env("/tmp/llm-nomic-isolated-home")
+    del env[key]
+    with pytest.raises(CliContractError, match="omits required disablement"):
+        validate_invocation(_record(env=env))
+
+
+def test_enablement_env_or_stdin_fails_contract() -> None:
+    with pytest.raises(CliContractError, match="enables a tool"):
+        validate_invocation(
+            _record(
+                env=_disabled_env(
+                    "/tmp/llm-nomic-isolated-home",
+                    MCP_SERVERS="demo",
+                )
+            )
+        )
+    with pytest.raises(CliContractError, match="enables a tool"):
+        validate_invocation(
+            _record(stdin='[{"role":"user","content":"hi","tools":["bash"]}]')
+        )
+
+
+def test_parse_cli_usage_missing_is_unavailable_not_zero() -> None:
+    assert parse_cli_usage('{"text":"offline-cli-stub"}') == (
+        False,
+        None,
+        None,
+    )
+    assert parse_cli_usage(
+        '{"text":"ok","usage":{"input_tokens":0,"output_tokens":0}}'
+    ) == (True, 0, 0)
+    assert parse_cli_usage(
+        '{"usage":{"input_tokens":4,"output_tokens":2}}'
+    ) == (True, 4, 2)
+    assert parse_cli_usage(
+        '{"usage":{"input_tokens":true,"output_tokens":1}}'
+    ) == (False, None, None)

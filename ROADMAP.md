@@ -13,7 +13,7 @@ virtual machine, later on a ChatGPT Dot VM (P0e), save them to Google
 Drive, review correctness, and fix demonstrated engine and prompt
 defects. No new competitive features are needed for this loop.
 
-### Status (2026-12-22)
+### Status (2026-12-23)
 
 - **P0a done.** The first native `openai-chatgpt-plan` game ran on the
   Grok Bot VM on 2026-12-09: `live-20261209-144151`.
@@ -25,14 +25,17 @@ defects. No new competitive features are needed for this loop.
   Aron / the parent chat, then a P3 review of that archive.
 - **Next bot work.** P0b.1 (LN-24) merged in
   [#167](https://github.com/aronfoster/llm-nomic/pull/167)
-  (`8f559576`). P0b.2 is the isolated cwd/HOME harness. Then P0b.3,
-  then offline, disabled-by-default adapters for Claude Code and
-  Antigravity CLI (`agy`). A live CLI trial is Aron's decision.
+  (`8f559576`). P0b.2 (LN-26) merged in
+  [#168](https://github.com/aronfoster/llm-nomic/pull/168)
+  (`198f3a91`). P0b.3 is the tools/MCP/hooks/web disablement and
+  usage lifecycle packet. Then offline, disabled-by-default adapters
+  for Claude Code and Antigravity CLI (`agy`). A live CLI trial is
+  Aron's decision.
 - **Deferred.** LN-25: `_refuse_provider_argv` matches whole argv
   tokens and path parts, so a shell string such as
   `['sh', '-c', 'claude --print']` is not refused. Tracked at
   [LN-25](https://foster.youtrack.cloud/issue/LN-25). Not part of
-  P0b.2.
+  P0b.3.
 - **On hold, untouched (Aron's decision).** Codex CLI
   [#154](https://github.com/aronfoster/llm-nomic/pull/154)
   (`ln-codex-cli-provider`) and Grok CLI
@@ -51,7 +54,9 @@ defects. No new competitive features are needed for this loop.
   LN-21 [#162](https://github.com/aronfoster/llm-nomic/pull/162),
   LN-22 [#164](https://github.com/aronfoster/llm-nomic/pull/164),
   LN-24 [#167](https://github.com/aronfoster/llm-nomic/pull/167)
-  (`8f559576`).
+  (`8f559576`),
+  LN-26 [#168](https://github.com/aronfoster/llm-nomic/pull/168)
+  (`198f3a91`).
 
 ### How the daily team should use this roadmap
 
@@ -181,9 +186,11 @@ Acceptance:
 - The notes distinguish the invocation record from provider-side
   behavior the tests do not prove.
 
-Status: implemented offline in this packet. Each call gets a fresh
-cwd and HOME outside the repository and the caller home. Canaries
-are planted at auto-load paths. See
+Status: merged in
+[#168](https://github.com/aronfoster/llm-nomic/pull/168)
+(`198f3a91`, LN-26). Each call gets a fresh cwd and HOME outside
+the repository and the caller home. Canaries are planted at
+auto-load paths. See
 [docs/CLI_CONTRACT.md](docs/CLI_CONTRACT.md).
 
 **P0b.3 — Tools, MCP, hooks, web, and the usage lifecycle.**
@@ -198,6 +205,12 @@ Acceptance:
 - Missing usage is unavailable, not zero, and stops the next call.
 - Timeout and cancel tests reap the child process group.
 - No live or paid call. Provider adapters are later packets.
+
+Status: implemented offline in this packet. Recorded invocations
+disable tools, MCP servers, hooks, and web access. Missing usage is
+unavailable, not zero, and stops the next call through the existing
+budget guard. Timeout and cancellation reap the child process group.
+See [docs/CLI_CONTRACT.md](docs/CLI_CONTRACT.md).
 
 **P0c — Grok CLI, on hold (Aron's decision).**
 [#145](https://github.com/aronfoster/llm-nomic/pull/145) (LN-4,
@@ -518,13 +531,15 @@ is bot work.
 
 Next eligible bot work, in order:
 
-1. P0b.3, after P0b.2. P0b.1 merged in
+1. P0d.1 (Claude Code) and P0d.2 (Antigravity CLI), after P0b.3 is
+   merged. P0b.1 merged in
    [#167](https://github.com/aronfoster/llm-nomic/pull/167)
-   (`8f559576`). Independent of the held CLI PRs. LN-25 remains a
-   deferred harness follow-up.
-2. P0d.1 (Claude Code) and P0d.2 (Antigravity CLI), after P0b.3 is
-   merged. Offline and disabled by default. Not gated on a Grok CLI
-   trial. Any live trial is Aron's decision.
+   (`8f559576`). P0b.2 merged in
+   [#168](https://github.com/aronfoster/llm-nomic/pull/168)
+   (`198f3a91`). P0b.3 is implemented in this packet. Independent
+   of the held CLI PRs. LN-25 remains a deferred harness follow-up.
+   Offline and disabled by default. Not gated on a Grok CLI trial.
+   Any live trial is Aron's decision.
 
 On hold, untouched, Aron's decision: Codex CLI
 [#154](https://github.com/aronfoster/llm-nomic/pull/154) and Grok CLI
