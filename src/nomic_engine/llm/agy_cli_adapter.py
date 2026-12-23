@@ -12,6 +12,7 @@ is an owner decision and is outside this packet.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from collections.abc import Mapping, Sequence
@@ -104,7 +105,8 @@ _PAID_FALLBACK_ENV_KEYS: frozenset[str] = frozenset(
 _DEFAULT_MODEL = "gemini-2.5-flash"
 
 # Marker that identifies the offline agy fake. A real provider binary
-# does not contain this string.
+# does not contain this string. Identity is the checked-in path, not
+# the presence of this marker in an arbitrary script.
 OFFLINE_FAKE_AGY_MARKER = "LLM_NOMIC_OFFLINE_FAKE_AGY"
 _PROMPT_FLAGS: tuple[str, ...] = ("-p", "--print", "--prompt")
 
@@ -113,8 +115,8 @@ class AgyCliAdapter:
     """Plan and optionally launch one offline `agy` invocation per call.
 
     Construction refuses unless ``enabled`` is true. The default game
-    path never sets that flag. Tests pass a fake executable named
-    ``agy``; this class does not search ``PATH`` for a provider binary.
+    path never sets that flag. Tests pass the checked-in offline
+    fixture; this class does not search ``PATH`` for a provider binary.
     """
 
     def __init__(
@@ -393,20 +395,46 @@ def _validate_agy_disablement_settings(record: CliInvocationRecord) -> None:
         )
 
 
-def require_offline_fake_agy(executable: str | Path) -> None:
-    """Refuse an executable that is not the offline agy fixture.
+def offline_fake_agy_path() -> Path:
+    """Return the checked-in offline agy fixture path."""
+    return (
+        Path(__file__).resolve().parents[3]
+        / "tests"
+        / "fixtures"
+        / "fake_agy.py"
+    )
 
-    Absence from PATH is not evidence that a file is fake. The adapter
-    requires the fixture marker in a text script and refuses ELF or
-    other binary provider installs, including copies outside PATH.
+
+def require_offline_fake_agy(executable: str | Path) -> None:
+    """Refuse an executable that is not the checked-in offline fixture.
+
+    The candidate path is resolved, so a symlink to the fixture is
+    accepted. A copy, a wrapper, or any other file is refused even
+    when it contains the fixture marker string.
     """
     path = Path(executable)
     try:
-        data = path.read_bytes()
+        resolved = path.resolve()
+        expected = offline_fake_agy_path().resolve()
+    except OSError as exc:
+        raise CliContractError("agy executable could not be read") from exc
+    if resolved != expected:
+        raise CliContractError(
+            "agy adapter requires the offline fake fixture; "
+            "a real provider binary or host executable is refused"
+        )
+    try:
+        data = resolved.read_bytes()
+        expected_data = expected.read_bytes()
     except OSError as exc:
         raise CliContractError("agy executable could not be read") from exc
     if data.startswith(b"\x7fELF") or data.startswith(b"MZ"):
         raise CliContractError("refusing to execute provider binary agy")
+    if hashlib.sha256(data).digest() != hashlib.sha256(expected_data).digest():
+        raise CliContractError(
+            "agy adapter requires the offline fake fixture; "
+            "a real provider binary or host executable is refused"
+        )
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:

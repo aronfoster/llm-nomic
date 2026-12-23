@@ -370,11 +370,40 @@ def test_arbitrary_absolute_executable_is_refused_without_launch(
         AgyCliAdapter(dummy, enabled=True)
     assert not launched.exists()
 
+    marked = tmp_path / "marked_dummy"
+    marked.write_text(
+        "#!/bin/sh\n"
+        "# LLM_NOMIC_OFFLINE_FAKE_AGY\n"
+        f"printf launched > {launched}\n",
+        encoding="utf-8",
+    )
+    marked.chmod(marked.stat().st_mode | stat.S_IEXEC)
+    with pytest.raises(CliContractError, match="offline fake fixture"):
+        adapter = AgyCliAdapter(marked, enabled=True)
+        adapter.invoke(_messages())
+    assert not launched.exists()
+
+    copied = tmp_path / "copied_fake_agy.py"
+    shutil.copy(_FAKE_AGY, copied)
+    copied.chmod(copied.stat().st_mode | stat.S_IEXEC)
+    with pytest.raises(CliContractError, match="offline fake fixture"):
+        AgyCliAdapter(copied, enabled=True)
+
+    linked = tmp_path / "linked_fake_agy.py"
+    linked.symlink_to(_FAKE_AGY.resolve())
+    AgyCliAdapter(linked, enabled=True)
+
     named = tmp_path / "agy"
     shutil.copy(_FAKE_AGY, named)
     named.chmod(named.stat().st_mode | stat.S_IEXEC)
-    with pytest.raises(CliContractError, match="provider binary"):
+    with pytest.raises(CliContractError, match="offline fake fixture"):
         AgyCliAdapter(named, enabled=True)
+
+    named_link = tmp_path / "agy-link" / "agy"
+    named_link.parent.mkdir()
+    named_link.symlink_to(_FAKE_AGY.resolve())
+    with pytest.raises(CliContractError, match="provider binary"):
+        AgyCliAdapter(named_link, enabled=True)
 
 
 def test_timeout_reaps_fake_agy_process_group(tmp_path: Path) -> None:

@@ -165,11 +165,12 @@ declared arity fails the contract.
 
 The offline `agy` adapter is disabled by default and is not selected
 by `create_api_client` or the default game path. Tests launch
-`tests/fixtures/fake_agy.py`, identified by the marker
-`LLM_NOMIC_OFFLINE_FAKE_AGY`. The runner still refuses provider
-binary names, including `agy`. An arbitrary host executable is
-refused before launch. They do not execute a real provider binary
-and they do not make a live or paid model call.
+`tests/fixtures/fake_agy.py`, bound by resolved path identity to
+that checked-in fixture. A marker string in another script is not
+enough. The runner still refuses provider binary names, including
+`agy`. An arbitrary host executable is refused before launch. They
+do not execute a real provider binary and they do not make a live
+or paid model call.
 
 Each call is one fresh headless process:
 
