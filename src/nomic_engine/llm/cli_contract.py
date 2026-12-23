@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -796,11 +796,32 @@ def _session_ids_in_payload(payload: Any) -> set[str]:
     return found
 
 
+def _iter_argv_flags(
+    argv: Sequence[str],
+) -> Iterator[tuple[str, str | None]]:
+    """Yield option flags, skipping values that belong to valued flags."""
+    if not argv:
+        return
+    index = 1
+    while index < len(argv) and not argv[index].startswith("-"):
+        index += 1
+    while index < len(argv):
+        token = argv[index]
+        if not token.startswith("-"):
+            index += 1
+            continue
+        flag, attached = _split_flag(token)
+        yield flag, attached
+        if flag in VALUELESS_FLAGS or attached is not None:
+            index += 1
+        else:
+            index += 2 if index + 1 < len(argv) else 1
+
+
 def _valueless_flags_in_argv(argv: Sequence[str]) -> set[str]:
     """Collect valueless documented flags present on argv."""
     found: set[str] = set()
-    for token in argv:
-        flag, attached = _split_flag(token)
+    for flag, attached in _iter_argv_flags(argv):
         if flag in VALUELESS_FLAGS and attached is None:
             found.add(flag)
     return found
@@ -808,8 +829,7 @@ def _valueless_flags_in_argv(argv: Sequence[str]) -> set[str]:
 
 def _reject_capability_enablement_argv(argv: Sequence[str]) -> None:
     """Reject flags that enable tools, MCP, hooks, web, or host commands."""
-    for token in argv:
-        flag, _attached = _split_flag(token)
+    for flag, _attached in _iter_argv_flags(argv):
         lowered = flag.lower()
         if (
             lowered in CAPABILITY_ENABLE_FLAGS

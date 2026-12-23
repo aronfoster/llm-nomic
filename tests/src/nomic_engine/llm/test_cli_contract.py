@@ -1013,6 +1013,27 @@ def test_omitted_disablement_env_fails_contract(key: str) -> None:
         validate_invocation(_record(env=env))
 
 
+def test_system_instructions_value_is_not_treated_as_a_capability_flag() -> (
+    None
+):
+    record = _runner().invoke(
+        [
+            ChatMessage(role="system", content="--tools"),
+            ChatMessage(role="user", content="Hello!"),
+        ]
+    )
+    validate_invocation(record)
+    assert record.argv[record.argv.index("--system-instructions") + 1] == (
+        "--tools"
+    )
+    omitted = [
+        token for token in _disabled_argv() if token != "--disable-tools"
+    ]
+    omitted[omitted.index("sys")] = "--disable-tools"
+    with pytest.raises(CliContractError, match="omits required disablement"):
+        validate_invocation(_record(argv=omitted))
+
+
 def test_enablement_env_or_stdin_fails_contract() -> None:
     with pytest.raises(CliContractError, match="enables a tool"):
         validate_invocation(
