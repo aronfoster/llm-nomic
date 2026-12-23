@@ -1,0 +1,491 @@
+"""Offline Claude Code CLI adapter, disabled by default.
+
+P0d.1: each call is one fresh ``claude --print`` process planned against
+the P0b contract. The adapter is not selected by the default game path
+and ``create_api_client`` refuses ``claude_cli`` unless a later live
+entry point registers it. Tests launch a fake executable named
+``claude``. This module does not run a live or paid model call.
+
+Documented invocation uses Claude Code CLI flags only. Documented
+authentication routes are ``claude auth login``,
+``CLAUDE_CODE_OAUTH_TOKEN`` from ``claude setup-token``, and an
+explicit ``ANTHROPIC_API_KEY``. The adapter never copies a parent API
+key, never uses ``--bare`` (that mode ignores a subscription login and
+requires an API key), and never falls back from one route to another.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import threading
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Literal
+
+from ..data_models import ChatMessage
+from ..usage_budget import UsageBudgetGuard
+from .cli_contract import (
+    REQUIRED_DISABLE_ENV,
+    ApiPathInput,
+    CliContractError,
+    CliInvocationRecord,
+    api_path_input_from_messages,
+    assert_prompt_fidelity,
+    validate_fresh_sequence,
+    validate_invocation,
+)
+from .cli_isolation import IsolatedInvocation, PlantedCanary
+from .cli_runner import OfflineCliRunner
+
+PROVIDER_NAME = "claude_cli"
+EXECUTABLE_NAME = "claude"
+
+# Documented Claude Code flags used by this adapter. ``--print`` and
+# ``-p`` are valueless: a following ``--mcp-config`` or ``--resume``
+# must remain visible to the contract checks.
+CLAUDE_VALUELESS_FLAGS: frozenset[str] = frozenset(
+    {
+        "--print",
+        "-p",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--restricted",
+        "--no-chrome",
+        "--disable-slash-commands",
+    }
+)
+CLAUDE_VALUED_FLAGS: frozenset[str] = frozenset(
+    {
+        "--system-prompt",
+        "--output-format",
+        "--tools",
+        "--disallowed-tools",
+        "--disallowedTools",
+        "--max-turns",
+        "--permission-prompts",
+        "--model",
+    }
+)
+CLAUDE_DOCUMENTED_FLAGS: frozenset[str] = (
+    CLAUDE_VALUELESS_FLAGS | CLAUDE_VALUED_FLAGS
+)
+
+REQUIRED_CLAUDE_VALUELESS_FLAGS: tuple[str, ...] = (
+    "--print",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+    "--restricted",
+    "--no-chrome",
+    "--disable-slash-commands",
+)
+
+CLAUDE_DISABLE_ENV: dict[str, str] = {
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",
+}
+
+PAID_OR_TOKEN_AUTH_ENV: frozenset[str] = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    }
+)
+
+AuthRoute = Literal["offline_fake", "subscription", "oauth_token", "api_key"]
+
+DOCUMENTED_AUTH_ROUTES: tuple[str, ...] = (
+    "claude auth login",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+)
+
+_CLAUDE_ENABLE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--tools",
+        "--allowed-tools",
+        "--allowedtools",
+        "--mcp-config",
+        "--mcp-server",
+        "--chrome",
+        "--hooks",
+        "--settings",
+        "--plugin-dir",
+        "--plugin-url",
+        "--add-dir",
+    }
+)
+
+
+def select_claude_cli_adapter(
+    *,
+    enabled: bool = False,
+    executable: str | Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
+    timeout_seconds: float = 10.0,
+    max_stdout_bytes: int = 1_048_576,
+    max_stderr_bytes: int = 1_048_576,
+    usage_guard: UsageBudgetGuard | None = None,
+    auth_route: AuthRoute = "offline_fake",
+    model_id: str | None = None,
+) -> ClaudeCliAdapter:
+    """Return the adapter only when the caller opts in.
+
+    The default game path never calls this helper. ``enabled`` defaults
+    to false so an accidental import cannot spawn the CLI.
+    """
+    if not enabled:
+        raise CliContractError(
+            "claude_cli adapter is disabled by default and is not "
+            "selected by the default game path"
+        )
+    if executable is None:
+        raise CliContractError(
+            "claude_cli requires an explicit executable path; PATH "
+            "lookup of claude is refused"
+        )
+    return ClaudeCliAdapter(
+        executable,
+        extra_env=extra_env,
+        timeout_seconds=timeout_seconds,
+        max_stdout_bytes=max_stdout_bytes,
+        max_stderr_bytes=max_stderr_bytes,
+        usage_guard=usage_guard,
+        auth_route=auth_route,
+        model_id=model_id,
+    )
+
+
+class ClaudeCliAdapter:
+    """Launch one isolated fake or opted-in Claude CLI process per call."""
+
+    def __init__(
+        self,
+        executable: str | Path,
+        *,
+        extra_env: Mapping[str, str] | None = None,
+        timeout_seconds: float = 10.0,
+        max_stdout_bytes: int = 1_048_576,
+        max_stderr_bytes: int = 1_048_576,
+        usage_guard: UsageBudgetGuard | None = None,
+        auth_route: AuthRoute = "offline_fake",
+        model_id: str | None = None,
+    ) -> None:
+        path = Path(executable)
+        if not path.is_file():
+            raise CliContractError(
+                "claude_cli executable must be an existing file"
+            )
+        _refuse_auth_fallback(extra_env or {}, auth_route=auth_route)
+        self._model_id = model_id
+        self._auth_route = auth_route
+        self._runner = OfflineCliRunner(
+            [str(path.resolve())],
+            extra_env=extra_env,
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+            usage_guard=usage_guard,
+            invocation_planner=self._plan,
+            documented_flags=CLAUDE_DOCUMENTED_FLAGS,
+            valueless_flags=CLAUDE_VALUELESS_FLAGS,
+            valued_flags=CLAUDE_VALUED_FLAGS,
+            require_shared_disablement=False,
+            extra_validate=self._validate_claude_record,
+            isolation_env=_claude_isolation_env,
+            permit_explicit_provider_fake=True,
+        )
+
+    def invoke(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> CliInvocationRecord:
+        """Run one fresh Claude CLI process for these engine messages."""
+        return self._runner.invoke(messages, cancel_event=cancel_event)
+
+    def _plan(
+        self,
+        api_input: ApiPathInput,
+        executable_argv: Sequence[str],
+    ) -> tuple[list[str], str]:
+        return plan_claude_invocation(
+            api_input,
+            executable_argv=executable_argv,
+            model_id=self._model_id,
+        )
+
+    def _validate_claude_record(self, record: CliInvocationRecord) -> None:
+        validate_claude_invocation(record, auth_route=self._auth_route)
+
+
+def plan_claude_invocation(
+    api_input: ApiPathInput,
+    *,
+    executable_argv: Sequence[str],
+    model_id: str | None = None,
+) -> tuple[list[str], str]:
+    """Return documented Claude argv and P0b stdin for one call."""
+    if not executable_argv:
+        raise CliContractError("executable argv must not be empty")
+    system_value = api_input.system_instructions or ""
+    argv = [
+        *executable_argv,
+        "--print",
+        "--output-format",
+        "json",
+        "--system-prompt",
+        system_value,
+        "--tools",
+        "",
+        "--disallowed-tools",
+        "*",
+        "--disallowed-tools",
+        "mcp__*",
+        "--strict-mcp-config",
+        "--restricted",
+        "--no-chrome",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--max-turns",
+        "1",
+        "--permission-prompts",
+        "none",
+    ]
+    if model_id:
+        argv.extend(["--model", model_id])
+    stdin = json.dumps(
+        [msg.model_dump() for msg in api_input.prompt_messages],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return argv, stdin
+
+
+def validate_claude_invocation(
+    record: CliInvocationRecord,
+    *,
+    auth_route: AuthRoute = "offline_fake",
+    repo_root: Path | None = None,
+    caller_home: Path | None = None,
+    canaries: Sequence[PlantedCanary] = (),
+) -> None:
+    """Reject a Claude record that violates the P0b adapter contract."""
+    validate_invocation(
+        record,
+        documented_flags=CLAUDE_DOCUMENTED_FLAGS,
+        valueless_flags=CLAUDE_VALUELESS_FLAGS,
+        valued_flags=CLAUDE_VALUED_FLAGS,
+        require_shared_disablement=False,
+        repo_root=repo_root,
+        caller_home=caller_home,
+        canaries=canaries,
+    )
+    _reject_claude_capability_enablement(record)
+    _require_claude_disablement(record)
+    _refuse_auth_fallback(record.env, auth_route=auth_route)
+    for key, expected in REQUIRED_DISABLE_ENV.items():
+        value = record.env.get(key)
+        if value is None or value.strip().lower() != expected:
+            raise CliContractError(
+                f"invocation omits required disablement environment {key}"
+            )
+    for key, expected in CLAUDE_DISABLE_ENV.items():
+        if record.env.get(key) != expected:
+            raise CliContractError(
+                f"invocation omits required Claude disablement {key}"
+            )
+
+
+def validate_claude_fresh_sequence(
+    records: Sequence[CliInvocationRecord],
+    *,
+    canaries: Sequence[PlantedCanary] = (),
+) -> None:
+    """Reject sequential Claude calls that share process or session state."""
+    validate_fresh_sequence(
+        records,
+        documented_flags=CLAUDE_DOCUMENTED_FLAGS,
+        valueless_flags=CLAUDE_VALUELESS_FLAGS,
+        valued_flags=CLAUDE_VALUED_FLAGS,
+        require_shared_disablement=False,
+        canaries=canaries,
+    )
+    for record in records:
+        validate_claude_invocation(record, canaries=canaries)
+
+
+def assert_claude_prompt_fidelity(
+    record: CliInvocationRecord,
+    messages: Sequence[ChatMessage],
+) -> None:
+    """Compare a Claude invocation with the API-path fixture."""
+    api_input = api_path_input_from_messages(messages)
+    assert_prompt_fidelity(
+        record,
+        api_input,
+        valueless_flags=CLAUDE_VALUELESS_FLAGS,
+        valued_flags=CLAUDE_VALUED_FLAGS,
+    )
+
+
+def default_game_selects_claude_cli(provider: str) -> bool:
+    """True only when a provider name is the disabled Claude CLI adapter."""
+    return provider == PROVIDER_NAME
+
+
+def installed_claude_binary() -> str | None:
+    """Return the PATH ``claude`` binary, if one is installed."""
+    return shutil.which(EXECUTABLE_NAME)
+
+
+def _claude_isolation_env(isolation: IsolatedInvocation) -> dict[str, str]:
+    """Point Claude config at the isolated tree and disable memory files."""
+    env = dict(CLAUDE_DISABLE_ENV)
+    env["CLAUDE_CONFIG_DIR"] = str(isolation.home / ".claude-config")
+    return env
+
+
+def _require_claude_disablement(record: CliInvocationRecord) -> None:
+    """Require documented Claude switches that disable tools and sessions."""
+    present_valueless = {
+        flag
+        for flag, attached in _claude_flags(record.argv)
+        if attached is None
+    }
+    for flag in REQUIRED_CLAUDE_VALUELESS_FLAGS:
+        if flag not in present_valueless:
+            raise CliContractError(
+                f"invocation omits required Claude disablement flag {flag}"
+            )
+    tools_values = [
+        value
+        for flag, value in _claude_flags(record.argv)
+        if flag == "--tools"
+    ]
+    if tools_values != [""]:
+        raise CliContractError(
+            "invocation must disable built-in tools with --tools ''"
+        )
+    disallowed = [
+        value
+        for flag, value in _claude_flags(record.argv)
+        if flag in {"--disallowed-tools", "--disallowedTools"}
+    ]
+    if "*" not in disallowed or "mcp__*" not in disallowed:
+        raise CliContractError(
+            "invocation must disable tools and MCP with --disallowed-tools"
+        )
+    output_formats = [
+        value
+        for flag, value in _claude_flags(record.argv)
+        if flag == "--output-format"
+    ]
+    if output_formats != ["json"]:
+        raise CliContractError("invocation must request --output-format json")
+    max_turns = [
+        value
+        for flag, value in _claude_flags(record.argv)
+        if flag == "--max-turns"
+    ]
+    if max_turns != ["1"]:
+        raise CliContractError("invocation must pass --max-turns 1")
+    permission_prompts = [
+        value
+        for flag, value in _claude_flags(record.argv)
+        if flag == "--permission-prompts"
+    ]
+    if permission_prompts != ["none"]:
+        raise CliContractError(
+            "invocation must pass --permission-prompts none"
+        )
+
+
+def _reject_claude_capability_enablement(
+    record: CliInvocationRecord,
+) -> None:
+    """Reject Claude flags that enable tools, MCP, hooks, or web access."""
+    for flag, value in _claude_flags(record.argv):
+        lowered = flag.lower()
+        if flag == "--tools" or lowered == "--tools":
+            if value != "":
+                raise CliContractError(
+                    "invocation enables a tool, MCP server, hook, or web "
+                    f"access via {flag}"
+                )
+            continue
+        if flag in _CLAUDE_ENABLE_FLAGS or lowered in _CLAUDE_ENABLE_FLAGS:
+            raise CliContractError(
+                "invocation enables a tool, MCP server, hook, or web "
+                f"access via {flag}"
+            )
+    if "--bare" in record.argv:
+        raise CliContractError(
+            "invocation passes --bare, which ignores subscription login "
+            "and requires an API key"
+        )
+
+
+def _claude_flags(
+    argv: Sequence[str],
+) -> list[tuple[str, str | None]]:
+    """Walk Claude argv using the adapter's declared flag arity."""
+    from .cli_contract import iter_cli_argv_flags
+
+    return list(
+        iter_cli_argv_flags(
+            argv,
+            valueless_flags=CLAUDE_VALUELESS_FLAGS,
+            valued_flags=CLAUDE_VALUED_FLAGS,
+        )
+    )
+
+
+def _refuse_auth_fallback(
+    env: Mapping[str, str],
+    *,
+    auth_route: AuthRoute,
+) -> None:
+    """Refuse mixed credentials that would silently change billing."""
+    present = {key for key in PAID_OR_TOKEN_AUTH_ENV if env.get(key)}
+    if auth_route == "offline_fake":
+        if present:
+            names = ", ".join(sorted(present))
+            raise CliContractError(
+                "offline Claude adapter must not receive auth secrets: "
+                f"{names}"
+            )
+        return
+    if auth_route == "subscription":
+        if present:
+            raise CliContractError(
+                "subscription auth cannot include an API key or OAuth "
+                "token; that would silently fall back to paid inference"
+            )
+        return
+    if auth_route == "oauth_token":
+        if "CLAUDE_CODE_OAUTH_TOKEN" not in present:
+            raise CliContractError(
+                "oauth_token auth requires CLAUDE_CODE_OAUTH_TOKEN"
+            )
+        extras = present - {"CLAUDE_CODE_OAUTH_TOKEN"}
+        if extras:
+            raise CliContractError(
+                "oauth_token auth cannot also pass an API key"
+            )
+        return
+    if auth_route == "api_key":
+        if "ANTHROPIC_API_KEY" not in present:
+            raise CliContractError(
+                "api_key auth requires an explicit ANTHROPIC_API_KEY"
+            )
+        extras = present - {"ANTHROPIC_API_KEY"}
+        if extras:
+            raise CliContractError(
+                "api_key auth cannot mix other credential routes"
+            )
+        return
+    raise CliContractError(f"undocumented Claude auth route {auth_route}")

@@ -100,13 +100,18 @@ def responses(monkeypatch: pytest.MonkeyPatch) -> FakeResponses:
 
 
 def _args(tmp_path: Path, *extra: str) -> list[str]:
+    # argparse on some 3.12 builds rejects an optional positional after
+    # flags, so keep the action immediately after the provider name.
+    actions = [item for item in extra if item in live_run.ACTIONS]
+    flags = [item for item in extra if item not in live_run.ACTIONS]
     return [
         "openai-chatgpt-plan",
+        *actions,
         "--config-dir",
         str(tmp_path / "cfg"),
         "--games-dir",
         str(tmp_path / "games"),
-        *extra,
+        *flags,
     ]
 
 

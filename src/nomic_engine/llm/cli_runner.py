@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, cast
@@ -33,6 +33,7 @@ from .cli_contract import (
     INVOCATION_ID_ENV,
     RECORD_PATH_ENV,
     REQUIRED_DISABLE_ENV,
+    ApiPathInput,
     CliContractError,
     CliInvocationRecord,
     api_path_input_from_messages,
@@ -42,9 +43,16 @@ from .cli_contract import (
     validate_invocation,
 )
 from .cli_isolation import (
+    IsolatedInvocation,
     assert_isolated_directories_clean,
     create_isolated_invocation,
 )
+
+InvocationPlanner = Callable[
+    [ApiPathInput, Sequence[str]], tuple[list[str], str]
+]
+IsolationEnvBuilder = Callable[[IsolatedInvocation], Mapping[str, str]]
+RecordValidator = Callable[[CliInvocationRecord], None]
 
 # Basenames that would be a real provider CLI. The P0b.1 harness
 # must not execute them.
@@ -90,6 +98,14 @@ class OfflineCliRunner:
         max_stdout_bytes: int = _DEFAULT_OUTPUT_CAP_BYTES,
         max_stderr_bytes: int = _DEFAULT_OUTPUT_CAP_BYTES,
         usage_guard: UsageBudgetGuard | None = None,
+        invocation_planner: InvocationPlanner | None = None,
+        documented_flags: frozenset[str] | None = None,
+        valueless_flags: frozenset[str] | None = None,
+        valued_flags: frozenset[str] | None = None,
+        require_shared_disablement: bool = True,
+        extra_validate: RecordValidator | None = None,
+        isolation_env: IsolationEnvBuilder | None = None,
+        permit_explicit_provider_fake: bool = False,
     ) -> None:
         if not executable_argv:
             raise CliContractError("executable argv must not be empty")
@@ -97,16 +113,30 @@ class OfflineCliRunner:
             raise CliContractError("timeout_seconds must be positive")
         if max_stdout_bytes < 1 or max_stderr_bytes < 1:
             raise CliContractError("output caps must be positive")
-        _refuse_provider_argv(executable_argv)
+        if permit_explicit_provider_fake:
+            _refuse_path_provider_lookup(executable_argv)
+        else:
+            _refuse_provider_argv(executable_argv)
         self._executable_argv = tuple(
             _absolute_if_exists(token) for token in executable_argv
         )
-        _refuse_provider_argv(self._executable_argv)
+        if permit_explicit_provider_fake:
+            _refuse_path_provider_lookup(self._executable_argv)
+            _refuse_installed_provider_binary(self._executable_argv)
+        else:
+            _refuse_provider_argv(self._executable_argv)
         self._extra_env = dict(extra_env or {})
         self._timeout_seconds = timeout_seconds
         self._max_stdout_bytes = max_stdout_bytes
         self._max_stderr_bytes = max_stderr_bytes
         self._usage_guard = real_usage_guard(usage_guard)
+        self._invocation_planner = invocation_planner
+        self._documented_flags = documented_flags
+        self._valueless_flags = valueless_flags
+        self._valued_flags = valued_flags
+        self._require_shared_disablement = require_shared_disablement
+        self._extra_validate = extra_validate
+        self._isolation_env = isolation_env
 
     def invoke(
         self,
@@ -150,9 +180,14 @@ class OfflineCliRunner:
     ) -> CliInvocationRecord:
         """Launch, record, and validate one isolated stub process."""
         api_input = api_path_input_from_messages(messages)
-        argv, stdin = plan_shared_invocation(
-            api_input, executable_argv=self._executable_argv
-        )
+        if self._invocation_planner is None:
+            argv, stdin = plan_shared_invocation(
+                api_input, executable_argv=self._executable_argv
+            )
+        else:
+            argv, stdin = self._invocation_planner(
+                api_input, self._executable_argv
+            )
         isolation = create_isolated_invocation()
         record_path: Path | None = None
         process: subprocess.Popen[bytes] | None = None
@@ -160,11 +195,14 @@ class OfflineCliRunner:
         try:
             invocation_id = uuid.uuid4().hex
             record_path = isolation.cwd / f"cli-record-{invocation_id}.json"
+            extra_env = dict(self._extra_env)
+            if self._isolation_env is not None:
+                extra_env.update(self._isolation_env(isolation))
             env = _harness_env(
                 record_path=record_path,
                 invocation_id=invocation_id,
                 isolated_home=isolation.home,
-                extra_env=self._extra_env,
+                extra_env=extra_env,
             )
             started_at = _utc_timestamp()
             planned = CliInvocationRecord(
@@ -176,7 +214,7 @@ class OfflineCliRunner:
                 invocation_id=invocation_id,
                 started_at=started_at,
             )
-            validate_invocation(planned, canaries=isolation.canaries)
+            self._validate_record(planned, isolation)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
 
             process = subprocess.Popen(
@@ -239,8 +277,13 @@ class OfflineCliRunner:
                     "output_tokens": output_tokens,
                 }
             )
-            validate_invocation(record, canaries=isolation.canaries)
-            assert_prompt_fidelity(record, api_input)
+            self._validate_record(record, isolation)
+            assert_prompt_fidelity(
+                record,
+                api_input,
+                valueless_flags=self._valueless_flags,
+                valued_flags=self._valued_flags,
+            )
             record_path.unlink(missing_ok=True)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
             return record
@@ -250,6 +293,23 @@ class OfflineCliRunner:
             if record_path is not None:
                 record_path.unlink(missing_ok=True)
             isolation.cleanup()
+
+    def _validate_record(
+        self,
+        record: CliInvocationRecord,
+        isolation: IsolatedInvocation,
+    ) -> None:
+        """Apply shared contract checks and any adapter validator."""
+        validate_invocation(
+            record,
+            documented_flags=self._documented_flags,
+            valueless_flags=self._valueless_flags,
+            valued_flags=self._valued_flags,
+            require_shared_disablement=self._require_shared_disablement,
+            canaries=isolation.canaries,
+        )
+        if self._extra_validate is not None:
+            self._extra_validate(record)
 
 
 def _absolute_if_exists(token: str) -> str:
@@ -277,6 +337,40 @@ def _refuse_provider_argv(executable_argv: Sequence[str]) -> None:
             if found is not None:
                 _refuse_provider_binary(found)
                 _refuse_provider_binary(str(Path(found).resolve()))
+
+
+def _refuse_path_provider_lookup(executable_argv: Sequence[str]) -> None:
+    """Refuse a bare provider name that would be resolved on PATH."""
+    for token in executable_argv:
+        path = Path(token)
+        if path.exists() or path.is_symlink():
+            continue
+        if os.sep in token or (os.altsep is not None and os.altsep in token):
+            continue
+        _refuse_provider_binary(token)
+
+
+def _refuse_installed_provider_binary(executable_argv: Sequence[str]) -> None:
+    """Refuse an explicit path that is the installed provider binary."""
+    for token in executable_argv:
+        path = Path(token)
+        if not path.exists() and not path.is_symlink():
+            continue
+        resolved = path.resolve()
+        name = resolved.name.lower()
+        stem = resolved.stem.lower()
+        for candidate in _PROVIDER_BINARY_NAMES:
+            found = shutil.which(candidate)
+            if found is None:
+                continue
+            if Path(found).resolve() == resolved:
+                raise CliContractError(
+                    f"refusing to execute provider binary {candidate}"
+                )
+        if name in _PROVIDER_BINARY_NAMES or stem in _PROVIDER_BINARY_NAMES:
+            # A fake used by offline tests is allowed only when it is
+            # not the installed provider binary checked above.
+            continue
 
 
 def _refuse_provider_binary(executable: str) -> None:

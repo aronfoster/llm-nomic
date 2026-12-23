@@ -150,3 +150,55 @@ refused. The child environment is an allowlist plus an isolated
 `HOME`, the harness record path, the invocation id, and the
 capability-disablement keys. Provider API keys are not copied. The
 real/caller `HOME` is not passed through.
+
+## P0d.1 Claude Code adapter (disabled by default)
+
+`ClaudeCliAdapter` plans one documented `claude --print` invocation
+per call against this contract. The adapter is disabled by default.
+`create_api_client` refuses provider `claude_cli`, and `models.yml`
+does not list it, so the default game path cannot select it.
+`select_claude_cli_adapter` requires `enabled=True` and an explicit
+executable path. Offline tests copy `tests/fixtures/fake_claude.py`
+to a file named `claude`. PATH lookup of `claude` is refused, and
+the installed provider binary is never executed.
+
+Documented invocation flags:
+
+- valueless: `--print` / `-p`, `--no-session-persistence`,
+  `--strict-mcp-config`, `--restricted`, `--no-chrome`,
+  `--disable-slash-commands`
+- valued: `--system-prompt`, `--output-format json`, `--tools ""`,
+  `--disallowed-tools *` and `mcp__*`, `--max-turns 1`,
+  `--permission-prompts none`, optional `--model`
+
+`--print` and `-p` are valueless. Contract walks use that arity, so
+a following `--mcp-config` or `--resume` stays visible and fails.
+`--bare` is not passed: that mode ignores a subscription login and
+requires an API key.
+
+Stdin is the same JSON prompt-message list as the shared harness.
+`--system-prompt` carries the joined Anthropic `system` text. The
+recorded bytes are compared with the API-path fixture.
+
+Each call still gets a fresh isolated cwd and HOME. The child env
+sets `CLAUDE_CONFIG_DIR` under that HOME, plus documented
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`,
+and `CLAUDE_CODE_SKIP_PROMPT_HISTORY`. Isolated directories start
+empty, so `CLAUDE.md`, `AGENTS.md`, and rules directories are not
+present to load.
+
+Documented authentication routes, chosen explicitly, never mixed:
+
+- `claude auth login` (subscription; `ANTHROPIC_API_KEY` must be
+  absent, because `-p` would otherwise bill the API key)
+- `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`
+- explicit `ANTHROPIC_API_KEY`
+
+The offline fake uses none of those secrets. There is no silent paid
+fallback and no undocumented sign-in. A live trial is an owner
+decision and is outside this packet.
+
+The invocation record remains engine-side evidence. These tests do
+not prove that a live Claude CLI honors `--tools ""`,
+`--strict-mcp-config`, `--restricted`, isolated HOME, or the usage
+JSON shape.

@@ -709,6 +709,11 @@ def create_api_client(
         client = AnthropicApiClient(model_config, call_options=options)
     elif model_config.provider == "google":
         client = GoogleApiClient(model_config, call_options=options)
+    elif model_config.provider == "claude_cli":
+        raise ValueError(
+            "Provider claude_cli is disabled by default and is not "
+            "selected by the default game path."
+        )
     elif model_config.provider == "openai_chatgpt_plan":
         if _CHATGPT_PLAN_TOKENS is None:
             raise ValueError(
