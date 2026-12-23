@@ -118,10 +118,15 @@ class OfflineCliRunner:
         guard = self._usage_guard
         if guard is not None:
             guard.before_call()
+        launched = _LaunchFlag()
         try:
-            record = self._invoke_once(messages, cancel_event=cancel_event)
+            record = self._invoke_once(
+                messages,
+                cancel_event=cancel_event,
+                launched=launched,
+            )
         except Exception:
-            if guard is not None:
+            if guard is not None and launched.value:
                 guard.after_call(
                     usage_available=False,
                     input_tokens=None,
@@ -141,6 +146,7 @@ class OfflineCliRunner:
         messages: Sequence[ChatMessage],
         *,
         cancel_event: threading.Event | None,
+        launched: _LaunchFlag,
     ) -> CliInvocationRecord:
         """Launch, record, and validate one isolated stub process."""
         api_input = api_path_input_from_messages(messages)
@@ -182,6 +188,7 @@ class OfflineCliRunner:
                 stderr=subprocess.PIPE,
                 start_new_session=True,
             )
+            launched.value = True
             pgid = process.pid
             try:
                 stdout_bytes, stderr_bytes = _communicate_limited(
@@ -354,6 +361,13 @@ def fake_cli_argv(fake_script: str | Path) -> tuple[str, ...]:
     return (sys.executable, str(fake_script))
 
 
+class _LaunchFlag:
+    """Mutable flag set once ``Popen`` has started a child."""
+
+    def __init__(self) -> None:
+        self.value = False
+
+
 def _communicate_limited(
     process: subprocess.Popen[bytes],
     stdin: bytes,
@@ -433,7 +447,11 @@ def _communicate_limited(
                         raise CliContractError(
                             "offline CLI stderr exceeded output cap"
                         )
-        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        _wait_for_exit(
+            process,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
     except subprocess.TimeoutExpired as exc:
         raise CliContractError("offline CLI stub timed out") from exc
     finally:
@@ -442,6 +460,25 @@ def _communicate_limited(
         _close_quietly(process.stdout)
         _close_quietly(process.stderr)
     return bytes(stdout), bytes(stderr)
+
+
+def _wait_for_exit(
+    process: subprocess.Popen[bytes],
+    *,
+    deadline: float,
+    cancel_event: threading.Event | None,
+) -> None:
+    """Wait for process exit while still honoring cancel and timeout."""
+    while process.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CliContractError("offline CLI stub was cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CliContractError("offline CLI stub timed out")
+        try:
+            process.wait(timeout=min(_POLL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _write_stdin(

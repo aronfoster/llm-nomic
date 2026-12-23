@@ -11,6 +11,8 @@ Stub modes are selected with harness environment keys:
 - LLM_NOMIC_FAKE_HANG: sleep until killed
 - LLM_NOMIC_FAKE_GRANDCHILD_PID_FILE: spawn a sleeping grandchild
 - LLM_NOMIC_FAKE_STDOUT_BYTES / LLM_NOMIC_FAKE_STDERR_BYTES: flood output
+- LLM_NOMIC_FAKE_CLOSE_PIPES_THEN_HANG: close stdio, then sleep
+- LLM_NOMIC_FAKE_READY_FILE: write this path after the stub is running
 """
 
 from __future__ import annotations
@@ -56,6 +58,13 @@ def main() -> int:
         sys.stderr.buffer.write(b"y" * int(stderr_bytes))
         sys.stderr.buffer.flush()
         return 0
+    if os.environ.get("LLM_NOMIC_FAKE_CLOSE_PIPES_THEN_HANG"):
+        _signal_ready()
+        sys.stdin.close()
+        sys.stdout.close()
+        sys.stderr.close()
+        time.sleep(3600)
+        return 0
     if os.environ.get("LLM_NOMIC_FAKE_HANG") or os.environ.get(
         "LLM_NOMIC_FAKE_GRANDCHILD_PID_FILE"
     ):
@@ -71,6 +80,13 @@ def main() -> int:
         payload["usage"] = {"input_tokens": 11, "output_tokens": 7}
     sys.stdout.write(json.dumps(payload) + "\n")
     return 0
+
+
+def _signal_ready() -> None:
+    """Publish a ready marker for cancellation tests."""
+    ready = os.environ.get("LLM_NOMIC_FAKE_READY_FILE")
+    if ready:
+        Path(ready).write_text("ready\n", encoding="utf-8")
 
 
 def _maybe_spawn_grandchild() -> None:

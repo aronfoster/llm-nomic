@@ -223,3 +223,55 @@ def test_timeout_counts_as_unavailable_usage_for_the_budget() -> None:
     assert guard.unavailable_calls == 1
     with pytest.raises(UsageBudgetExceeded, match="unavailable"):
         runner.invoke(_messages())
+
+
+def test_cancel_after_child_closes_pipes(tmp_path: Path) -> None:
+    ready = tmp_path / "ready.txt"
+    runner = _runner(
+        extra_env={
+            "LLM_NOMIC_FAKE_CLOSE_PIPES_THEN_HANG": "1",
+            "LLM_NOMIC_FAKE_READY_FILE": str(ready),
+        },
+        timeout_seconds=15.0,
+    )
+    cancel_event = threading.Event()
+    error: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            runner.invoke(_messages(), cancel_event=cancel_event)
+        except Exception as exc:
+            error.append(exc)
+
+    thread = threading.Thread(target=_run)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not ready.is_file():
+        time.sleep(0.05)
+    assert ready.is_file()
+    started = time.monotonic()
+    cancel_event.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert time.monotonic() - started < 3
+    assert error
+    assert isinstance(error[0], CliContractError)
+    assert "cancelled" in str(error[0])
+
+
+def test_prelaunch_failure_does_not_charge_the_budget() -> None:
+    guard = UsageBudgetGuard(
+        UsageBudget(max_calls_per_game=1, max_total_tokens_per_game=1000)
+    )
+    runner = _runner(
+        extra_env={"MCP_SERVERS": "demo"},
+        usage_guard=guard,
+    )
+    with pytest.raises(CliContractError, match="enables a tool"):
+        runner.invoke(_messages())
+    assert guard.calls == 0
+    assert guard.unavailable_calls == 0
+    clean = _runner(usage_guard=guard)
+    record = clean.invoke(_messages())
+    assert record.usage_available is True
+    assert guard.calls == 1
