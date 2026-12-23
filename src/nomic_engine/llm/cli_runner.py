@@ -3,30 +3,41 @@
 The runner builds the shared P0b.1 invocation from the same engine
 messages the API path would send, records what the child received,
 and enforces the contract. Each call gets a fresh isolated cwd and
-HOME (P0b.2). It refuses known provider binary names and never
-performs a live or paid model call.
+HOME (P0b.2). Tools, MCP servers, hooks, and web access are disabled
+on the recorded invocation (P0b.3). Usage is reported to the existing
+``UsageBudgetGuard``. Timeout, cancellation, and stdout/stderr caps
+reap the child process group. The runner refuses known provider
+binary names and never performs a live or paid model call.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO, cast
 
 from ..data_models import ChatMessage
+from ..usage_budget import UsageBudgetGuard, real_usage_guard
 from .cli_contract import (
     INVOCATION_ID_ENV,
     RECORD_PATH_ENV,
+    REQUIRED_DISABLE_ENV,
     CliContractError,
     CliInvocationRecord,
     api_path_input_from_messages,
     assert_prompt_fidelity,
+    parse_cli_usage,
     plan_shared_invocation,
     validate_invocation,
 )
@@ -61,6 +72,11 @@ _HARNESS_ENV_ALLOWLIST: tuple[str, ...] = (
     "WINDIR",
 )
 
+_DEFAULT_OUTPUT_CAP_BYTES = 1_048_576
+_READ_CHUNK_BYTES = 65_536
+_REAP_GRACE_SECONDS = 1.0
+_POLL_SECONDS = 0.05
+
 
 class OfflineCliRunner:
     """Launch a stub executable once per call and record the invocation."""
@@ -71,9 +87,16 @@ class OfflineCliRunner:
         *,
         extra_env: Mapping[str, str] | None = None,
         timeout_seconds: float = 10.0,
+        max_stdout_bytes: int = _DEFAULT_OUTPUT_CAP_BYTES,
+        max_stderr_bytes: int = _DEFAULT_OUTPUT_CAP_BYTES,
+        usage_guard: UsageBudgetGuard | None = None,
     ) -> None:
         if not executable_argv:
             raise CliContractError("executable argv must not be empty")
+        if timeout_seconds <= 0:
+            raise CliContractError("timeout_seconds must be positive")
+        if max_stdout_bytes < 1 or max_stderr_bytes < 1:
+            raise CliContractError("output caps must be positive")
         _refuse_provider_argv(executable_argv)
         self._executable_argv = tuple(
             _absolute_if_exists(token) for token in executable_argv
@@ -81,15 +104,59 @@ class OfflineCliRunner:
         _refuse_provider_argv(self._executable_argv)
         self._extra_env = dict(extra_env or {})
         self._timeout_seconds = timeout_seconds
+        self._max_stdout_bytes = max_stdout_bytes
+        self._max_stderr_bytes = max_stderr_bytes
+        self._usage_guard = real_usage_guard(usage_guard)
 
-    def invoke(self, messages: Sequence[ChatMessage]) -> CliInvocationRecord:
+    def invoke(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> CliInvocationRecord:
         """Run one fresh process for these engine messages."""
+        guard = self._usage_guard
+        if guard is not None:
+            guard.before_call()
+        launched = _LaunchFlag()
+        try:
+            record = self._invoke_once(
+                messages,
+                cancel_event=cancel_event,
+                launched=launched,
+            )
+        except Exception:
+            if guard is not None and launched.value:
+                guard.after_call(
+                    usage_available=False,
+                    input_tokens=None,
+                    output_tokens=None,
+                )
+            raise
+        if guard is not None:
+            guard.after_call(
+                usage_available=record.usage_available,
+                input_tokens=record.input_tokens,
+                output_tokens=record.output_tokens,
+            )
+        return record
+
+    def _invoke_once(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        cancel_event: threading.Event | None,
+        launched: _LaunchFlag,
+    ) -> CliInvocationRecord:
+        """Launch, record, and validate one isolated stub process."""
         api_input = api_path_input_from_messages(messages)
         argv, stdin = plan_shared_invocation(
             api_input, executable_argv=self._executable_argv
         )
         isolation = create_isolated_invocation()
         record_path: Path | None = None
+        process: subprocess.Popen[bytes] | None = None
+        pgid: int | None = None
         try:
             invocation_id = uuid.uuid4().hex
             record_path = isolation.cwd / f"cli-record-{invocation_id}.json"
@@ -119,16 +186,24 @@ class OfflineCliRunner:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                start_new_session=True,
             )
+            launched.value = True
+            pgid = process.pid
             try:
-                _stdout, stderr = process.communicate(
-                    input=stdin, timeout=self._timeout_seconds
+                stdout_bytes, stderr_bytes = _communicate_limited(
+                    process,
+                    stdin.encode("utf-8"),
+                    timeout_seconds=self._timeout_seconds,
+                    cancel_event=cancel_event,
+                    max_stdout_bytes=self._max_stdout_bytes,
+                    max_stderr_bytes=self._max_stderr_bytes,
                 )
-            except subprocess.TimeoutExpired as exc:
-                process.kill()
-                process.wait()
-                raise CliContractError("offline CLI stub timed out") from exc
+            except CliContractError:
+                _reap_process_group(process, pgid)
+                raise
+            stdout = stdout_bytes.decode("utf-8", errors="replace")
+            stderr = stderr_bytes.decode("utf-8", errors="replace")
             if process.returncode != 0:
                 raise CliContractError(
                     "offline CLI stub exited "
@@ -154,12 +229,24 @@ class OfflineCliRunner:
                 raise CliContractError(
                     "recorded HOME does not match the isolated HOME"
                 )
+            usage_available, input_tokens, output_tokens = parse_cli_usage(
+                stdout
+            )
+            record = record.model_copy(
+                update={
+                    "usage_available": usage_available,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                }
+            )
             validate_invocation(record, canaries=isolation.canaries)
             assert_prompt_fidelity(record, api_input)
             record_path.unlink(missing_ok=True)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
             return record
         finally:
+            if process is not None:
+                _reap_process_group(process, pgid)
             if record_path is not None:
                 record_path.unlink(missing_ok=True)
             isolation.cleanup()
@@ -230,6 +317,7 @@ def _harness_env(
     env["XDG_DATA_HOME"] = str(isolated_home / ".local" / "share")
     env[RECORD_PATH_ENV] = str(record_path)
     env[INVOCATION_ID_ENV] = invocation_id
+    env.update(REQUIRED_DISABLE_ENV)
     return env
 
 
@@ -271,3 +359,253 @@ def _utc_timestamp() -> str:
 def fake_cli_argv(fake_script: str | Path) -> tuple[str, ...]:
     """Return argv that runs the offline stub with this interpreter."""
     return (sys.executable, str(fake_script))
+
+
+class _LaunchFlag:
+    """Mutable flag set once ``Popen`` has started a child."""
+
+    def __init__(self) -> None:
+        self.value = False
+
+
+def _communicate_limited(
+    process: subprocess.Popen[bytes],
+    stdin: bytes,
+    *,
+    timeout_seconds: float,
+    cancel_event: threading.Event | None,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> tuple[bytes, bytes]:
+    """Write stdin and read stdout/stderr under timeout, cancel, and caps."""
+    if (
+        process.stdin is None
+        or process.stdout is None
+        or process.stderr is None
+    ):
+        raise CliContractError("offline CLI stub pipes were not created")
+    stdin_fd = process.stdin.fileno()
+    stdout_fd = process.stdout.fileno()
+    stderr_fd = process.stderr.fileno()
+    os.set_blocking(stdin_fd, False)
+    os.set_blocking(stdout_fd, False)
+    os.set_blocking(stderr_fd, False)
+
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+    selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+    selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+    stdout = bytearray()
+    stderr = bytearray()
+    stdin_view = memoryview(stdin)
+    stdin_offset = 0
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while selector.get_map():
+            if cancel_event is not None and cancel_event.is_set():
+                raise CliContractError("offline CLI stub was cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CliContractError("offline CLI stub timed out")
+            events = selector.select(timeout=min(_POLL_SECONDS, remaining))
+            if not events:
+                if process.poll() is not None:
+                    _drain_ready_pipes(
+                        process,
+                        selector,
+                        stdout,
+                        stderr,
+                        max_stdout_bytes,
+                        max_stderr_bytes,
+                    )
+                    if process.stdin and not process.stdin.closed:
+                        _close_pipe(selector, process.stdin)
+                continue
+            for key, _mask in events:
+                label = key.data
+                if label == "stdin":
+                    stdin_offset = _write_stdin(
+                        process, selector, stdin_view, stdin_offset
+                    )
+                    continue
+                pipe = _as_byte_pipe(key.fileobj)
+                chunk = _read_pipe(pipe)
+                if chunk is None:
+                    continue
+                if chunk == b"":
+                    _close_pipe(selector, pipe)
+                    continue
+                if label == "stdout":
+                    stdout.extend(chunk)
+                    if len(stdout) > max_stdout_bytes:
+                        raise CliContractError(
+                            "offline CLI stdout exceeded output cap"
+                        )
+                else:
+                    stderr.extend(chunk)
+                    if len(stderr) > max_stderr_bytes:
+                        raise CliContractError(
+                            "offline CLI stderr exceeded output cap"
+                        )
+        _wait_for_exit(
+            process,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CliContractError("offline CLI stub timed out") from exc
+    finally:
+        selector.close()
+        _close_quietly(process.stdin)
+        _close_quietly(process.stdout)
+        _close_quietly(process.stderr)
+    return bytes(stdout), bytes(stderr)
+
+
+def _wait_for_exit(
+    process: subprocess.Popen[bytes],
+    *,
+    deadline: float,
+    cancel_event: threading.Event | None,
+) -> None:
+    """Wait for process exit while still honoring cancel and timeout."""
+    while process.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CliContractError("offline CLI stub was cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CliContractError("offline CLI stub timed out")
+        try:
+            process.wait(timeout=min(_POLL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _write_stdin(
+    process: subprocess.Popen[bytes],
+    selector: selectors.DefaultSelector,
+    stdin_view: memoryview,
+    offset: int,
+) -> int:
+    """Write as much pending stdin as the pipe will take."""
+    if process.stdin is None:
+        return offset
+    if offset >= len(stdin_view):
+        _close_pipe(selector, process.stdin)
+        return offset
+    try:
+        written = os.write(process.stdin.fileno(), stdin_view[offset:])
+    except BrokenPipeError:
+        _close_pipe(selector, process.stdin)
+        return offset
+    except BlockingIOError:
+        return offset
+    offset += written
+    if offset >= len(stdin_view):
+        _close_pipe(selector, process.stdin)
+    return offset
+
+
+def _as_byte_pipe(fileobj: object) -> IO[bytes]:
+    """Return a registered stdout/stderr pipe."""
+    if isinstance(fileobj, int) or not hasattr(fileobj, "fileno"):
+        raise CliContractError("offline CLI stub pipe is not a file object")
+    return cast(IO[bytes], fileobj)
+
+
+def _read_pipe(fileobj: IO[bytes]) -> bytes | None:
+    """Read one chunk from a non-blocking pipe, or None if it would block."""
+    try:
+        return os.read(fileobj.fileno(), _READ_CHUNK_BYTES)
+    except BlockingIOError:
+        return None
+
+
+def _drain_ready_pipes(
+    process: subprocess.Popen[bytes],
+    selector: selectors.DefaultSelector,
+    stdout: bytearray,
+    stderr: bytearray,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> None:
+    """Read remaining stdout/stderr after the child has exited."""
+    for pipe, bucket, cap, label in (
+        (process.stdout, stdout, max_stdout_bytes, "stdout"),
+        (process.stderr, stderr, max_stderr_bytes, "stderr"),
+    ):
+        if pipe is None or pipe.closed:
+            continue
+        while True:
+            chunk = _read_pipe(pipe)
+            if chunk is None:
+                break
+            if chunk == b"":
+                _close_pipe(selector, pipe)
+                break
+            bucket.extend(chunk)
+            if len(bucket) > cap:
+                raise CliContractError(
+                    f"offline CLI {label} exceeded output cap"
+                )
+
+
+def _close_pipe(
+    selector: selectors.DefaultSelector, fileobj: IO[bytes]
+) -> None:
+    """Unregister and close a pipe if it is still open."""
+    try:
+        selector.unregister(fileobj)
+    except (KeyError, ValueError):
+        pass
+    _close_quietly(fileobj)
+
+
+def _close_quietly(fileobj: IO[bytes] | None) -> None:
+    """Close a pipe, ignoring errors from an already-closed handle."""
+    if fileobj is None:
+        return
+    try:
+        fileobj.close()
+    except OSError:
+        return
+
+
+def _reap_process_group(
+    process: subprocess.Popen[bytes], pgid: int | None
+) -> None:
+    """Terminate and wait for the child process group."""
+    group = pgid
+    if group is None:
+        try:
+            group = os.getpgid(process.pid)
+        except ProcessLookupError:
+            group = None
+    if process.poll() is None:
+        if group is not None:
+            _kill_process_group(group, signal.SIGTERM)
+        try:
+            process.wait(timeout=_REAP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            if group is not None:
+                _kill_process_group(group, signal.SIGKILL)
+            else:
+                process.kill()
+            process.wait()
+    elif group is not None:
+        # Direct child already exited; still kill leftover group members
+        # such as a grandchild the stub spawned.
+        _kill_process_group(group, signal.SIGTERM)
+        _kill_process_group(group, signal.SIGKILL)
+    if process.poll() is None:
+        process.wait()
+
+
+def _kill_process_group(pgid: int, sig: signal.Signals) -> None:
+    """Send ``sig`` to ``pgid``, ignoring a group that is already gone."""
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        return

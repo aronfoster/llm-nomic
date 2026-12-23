@@ -5,9 +5,9 @@ does not add a provider, run a live or paid model call, or execute a
 provider binary.
 
 P0b.1 records each invocation and checks prompt fidelity. P0b.2 adds
-isolated cwd and HOME plus project-file canaries. P0b.3 (tools, MCP,
-hooks, web, budget, timeout, and process cleanup) is a separate
-packet.
+isolated cwd and HOME plus project-file canaries. P0b.3 disables
+tools, MCP servers, hooks, and web access, and wires usage, timeout,
+cancellation, output caps, and process-group cleanup.
 
 ## What each call must do
 
@@ -19,14 +19,19 @@ packet.
   an engine invocation id so two sequential calls can be shown to be
   distinct processes.
 - Pass only documented invocation flags. The shared harness documents
-  `--system-instructions`. System text uses the same `"\n\n".join`
-  split as the Anthropic and Google API clients. Non-system messages
-  go on stdin as a JSON array of `{role, content}` objects, matching
-  the remaining API-path messages.
+  `--system-instructions` and the disablement switches
+  `--disable-tools`, `--disable-mcp`, `--disable-hooks`, and
+  `--disable-web`. System text uses the same `"\n\n".join` split as
+  the Anthropic and Google API clients. Non-system messages go on
+  stdin as a JSON array of `{role, content}` objects, matching the
+  remaining API-path messages.
 - Give the child a fresh working directory and a fresh `HOME`, both
   outside the repository and outside the real/caller home. Do not
   copy project files into those directories. Remove them after the
   call.
+- Disable tools, MCP servers, hooks, and web access on the recorded
+  invocation. No arbitrary commands or host tools are exposed to
+  players or judges.
 
 ## Prompt-fidelity check
 
@@ -64,13 +69,64 @@ Contract validation and the offline tests fail when:
 - a canary or other project file is present in the isolated `cwd` or
   `HOME`
 
+## Capability disablement
+
+The shared harness records disablement on both argv and the child
+environment:
+
+- argv includes `--disable-tools`, `--disable-mcp`,
+  `--disable-hooks`, and `--disable-web`
+- env sets `LLM_NOMIC_CLI_TOOLS`, `LLM_NOMIC_CLI_MCP`,
+  `LLM_NOMIC_CLI_HOOKS`, and `LLM_NOMIC_CLI_WEB` to `disabled`
+
+Contract validation and the offline tests fail when a fixture:
+
+- enables a tool, an MCP server, a hook, or web access on argv, in
+  env, or in stdin
+- omits a required disablement flag or disablement environment value
+
+Provider-specific adapter flags are later packets (P0d.1 and P0d.2).
+Known provider binary names are still refused. No real provider
+binary is executed.
+
+## Usage lifecycle and the budget guard
+
+The runner checks the existing `UsageBudgetGuard` before launching a
+call and reports the child's usage afterward. It does not keep a
+second budget.
+
+Stdout JSON may include `usage.input_tokens` and
+`usage.output_tokens`. Missing, non-integer, boolean, or negative
+counts are unavailable, not zero. When a token cap is configured,
+unavailable usage stops the next call. Explicit zero counts are
+valid reported usage. Valid reported usage is added to the guard,
+and budget exhaustion stops subsequent calls.
+
+A timeout, cancellation, or output-cap stop is counted as a call
+with unavailable usage.
+
+## Timeout, cancellation, output caps, and process cleanup
+
+Each child runs in its own session and process group. The runner
+enforces a per-call timeout, an optional cancellation event, and
+stdout/stderr byte caps. On timeout, cancellation, cap overflow, or
+any other stop, the runner reaps the entire child process group,
+including a grandchild the stub spawned.
+
+Offline tests prove that timeout and cancellation terminate that
+grandchild and leave no running process or zombie, and that output
+caps fail the call cleanly.
+
 ## Invocation record versus unverified provider-side behavior
 
 The invocation record is engine-side evidence: the process the engine
-started, the isolated `cwd` and `HOME` it assigned, and the bytes it
-passed on argv, in the environment, and on stdin. Directory listings
-of those isolated paths, taken by the harness, are also engine-side
-evidence about what the child could see on disk at launch.
+started, the isolated `cwd` and `HOME` it assigned, the disablement
+flags and environment it passed, and the bytes it passed on argv, in
+the environment, and on stdin. Directory listings of those isolated
+paths, taken by the harness, are also engine-side evidence about what
+the child could see on disk at launch. Usage parsed from stub stdout,
+timeouts, cancellation, output caps, and process-group cleanup are
+also engine-side observations of the harness.
 
 These tests do not prove how a real provider CLI behaves after it
 starts. They do not prove that a live binary:
@@ -80,6 +136,8 @@ starts. They do not prove that a live binary:
 - honors the isolated `HOME` instead of another config path
 - refrains from walking parent directories
 - honors a disable flag for tools, MCP, hooks, or web access
+- reports usage the same way the stub does
+- exits its whole process tree when the engine kills the group
 
 That remains unverified until a later, owner-authorized live trial.
 If isolation cannot be established, the provider is omitted.
@@ -89,5 +147,6 @@ If isolation cannot be established, the provider is omitted.
 `OfflineCliRunner` launches `tests/fixtures/fake_cli_contract.py`
 with the current interpreter. Known provider binary names are
 refused. The child environment is an allowlist plus an isolated
-`HOME`, the harness record path, and the invocation id. Provider API
-keys are not copied. The real/caller `HOME` is not passed through.
+`HOME`, the harness record path, the invocation id, and the
+capability-disablement keys. Provider API keys are not copied. The
+real/caller `HOME` is not passed through.

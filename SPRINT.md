@@ -13,7 +13,7 @@ active sprint. Acceptance criteria match
   Antigravity CLI (`agy`, Gemini).
 - No live or paid model call. Any live CLI trial is Aron's decision.
 
-## Current status (2026-12-22)
+## Current status (2026-12-23)
 
 - P0a is done. The first native `openai-chatgpt-plan` game ran on the
   Grok Bot VM on 2026-12-09 (`live-20261209-144151`).
@@ -33,8 +33,10 @@ active sprint. Acceptance criteria match
   [#162](https://github.com/aronfoster/llm-nomic/pull/162), LN-22
   [#164](https://github.com/aronfoster/llm-nomic/pull/164), LN-24
   [#167](https://github.com/aronfoster/llm-nomic/pull/167)
-  (`8f559576`). P0b.1 is merged. P0b.2 is implemented in this
-  packet. Next is P0b.3.
+  (`8f559576`), LN-26
+  [#168](https://github.com/aronfoster/llm-nomic/pull/168)
+  (`198f3a91`). P0b.1 and P0b.2 are merged. P0b.3 is implemented
+  in this packet. Next is P0d.1 / P0d.2 after P0b.3 merges.
 
 ## Not this sprint
 
@@ -116,7 +118,7 @@ provider-side behavior the tests do not prove.
 
 ---
 
-## Task 3 — P0b.3 Tools, MCP, hooks, web, and the usage lifecycle
+## DONE ✅ Task 3 — P0b.3 Tools, MCP, hooks, web, and the usage lifecycle
 
 **Priority:** High
 
@@ -133,12 +135,12 @@ task.
 
 **Acceptance criteria:**
 
-- [ ] A fixture that enables a tool, an MCP server, a hook, or web
+- [x] A fixture that enables a tool, an MCP server, a hook, or web
   access fails
-- [ ] Missing usage is unavailable, not zero, and stops the next call
-- [ ] Timeout and cancel tests reap the child process group
-- [ ] `make ci` passes
-- [ ] No live or paid model call, and no provider binary
+- [x] Missing usage is unavailable, not zero, and stops the next call
+- [x] Timeout and cancel tests reap the child process group
+- [x] `make ci` passes
+- [x] No live or paid model call, and no provider binary
 
 ---
 

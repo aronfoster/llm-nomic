@@ -9,8 +9,9 @@ P0b.2: each call uses an isolated cwd and HOME outside the repository
 and outside the real/caller home. Canary paths and canary content must
 not appear in argv, env, or stdin.
 
-This module does not disable tools (P0b.3) or talk to a provider
-binary. Isolation checks are engine-side evidence about the recorded
+P0b.3: each recorded invocation must explicitly disable tools, MCP
+servers, hooks, and web access. Missing usage is unavailable, not
+zero. These checks are engine-side evidence about the recorded
 invocation. They do not prove how a real provider CLI behaves after
 it starts.
 """
@@ -20,7 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +36,58 @@ from .cli_isolation import (
     repository_root,
 )
 
-# Flags the shared P0b.1 harness may pass. Later adapters add their
-# own documented flags through ``documented_flags``.
-SHARED_DOCUMENTED_FLAGS: frozenset[str] = frozenset({"--system-instructions"})
+# Flags the shared harness may pass. Later adapters add their own
+# documented flags through ``documented_flags``.
+REQUIRED_DISABLE_FLAGS: tuple[str, ...] = (
+    "--disable-tools",
+    "--disable-mcp",
+    "--disable-hooks",
+    "--disable-web",
+)
+VALUELESS_FLAGS: frozenset[str] = frozenset(REQUIRED_DISABLE_FLAGS)
+SHARED_DOCUMENTED_FLAGS: frozenset[str] = frozenset(
+    {"--system-instructions", *REQUIRED_DISABLE_FLAGS}
+)
+
+# Harness env that records the same disablement as the argv flags.
+REQUIRED_DISABLE_ENV: dict[str, str] = {
+    "LLM_NOMIC_CLI_TOOLS": "disabled",
+    "LLM_NOMIC_CLI_MCP": "disabled",
+    "LLM_NOMIC_CLI_HOOKS": "disabled",
+    "LLM_NOMIC_CLI_WEB": "disabled",
+}
+
+# Flags that enable a tool, MCP server, hook, web access, or a host
+# command. Presence fails the contract even when a disable flag is
+# also present.
+CAPABILITY_ENABLE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--tools",
+        "--tool",
+        "--allowed-tools",
+        "--allowedtools",
+        "--enable-tools",
+        "--enable-tool",
+        "--mcp",
+        "--mcp-config",
+        "--mcp-server",
+        "--mcp-servers",
+        "--enable-mcp",
+        "--hooks",
+        "--hook",
+        "--enable-hooks",
+        "--enable-hook",
+        "--web",
+        "--web-search",
+        "--browser",
+        "--enable-web",
+        "--search",
+        "--command",
+        "--exec",
+        "--shell",
+        "--bash",
+    }
+)
 
 # Session, resume, and CLI-memory switches. Presence of any of these
 # fails the contract even when the value is unique to one call.
@@ -78,6 +128,44 @@ FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset(
         "CLI_MEMORY_FILE",
         "MEMORY_FILE",
         "CLI_SESSION_FILE",
+    }
+)
+
+CAPABILITY_ENABLE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "TOOLS",
+        "ALLOWED_TOOLS",
+        "ENABLE_TOOLS",
+        "CLI_TOOLS",
+        "MCP",
+        "MCP_SERVERS",
+        "MCP_CONFIG",
+        "ENABLE_MCP",
+        "HOOKS",
+        "ENABLE_HOOKS",
+        "CLI_HOOKS",
+        "WEB",
+        "WEB_SEARCH",
+        "ENABLE_WEB",
+        "BROWSER",
+    }
+)
+
+CAPABILITY_ENABLE_STDIN_KEYS: frozenset[str] = frozenset(
+    {
+        "tools",
+        "tool",
+        "allowed_tools",
+        "mcp",
+        "mcp_servers",
+        "mcp_config",
+        "hooks",
+        "hook",
+        "web",
+        "web_search",
+        "browser",
+        "command",
+        "commands",
     }
 )
 
@@ -123,6 +211,9 @@ class CliInvocationRecord(BaseModel):
     ``pid`` and ``invocation_id`` identify a fresh process. They are
     engine-side evidence. They do not prove provider-side session
     behavior of a real CLI.
+
+    Usage fields are filled by the runner from the child's stdout.
+    Missing usage is unavailable, not zero.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -134,6 +225,9 @@ class CliInvocationRecord(BaseModel):
     pid: int = Field(..., ge=1)
     invocation_id: str
     started_at: str
+    usage_available: bool = False
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 def api_path_input_from_messages(
@@ -177,6 +271,7 @@ def plan_shared_invocation(
         *executable_argv,
         "--system-instructions",
         system_value,
+        *REQUIRED_DISABLE_FLAGS,
     ]
     stdin = json.dumps(
         [msg.model_dump() for msg in api_input.prompt_messages],
@@ -238,11 +333,13 @@ def validate_invocation(
     allowed = (
         SHARED_DOCUMENTED_FLAGS
         if documented_flags is None
-        else documented_flags
+        else SHARED_DOCUMENTED_FLAGS | documented_flags
     )
+    _reject_capability_enablement_argv(record.argv)
     _reject_forbidden_argv(record.argv, allowed)
     _reject_forbidden_env(record.env)
     _reject_forbidden_stdin(record.stdin)
+    validate_capability_disablement(record)
     if not record.invocation_id.strip():
         raise CliContractError("invocation_id must be a non-empty string")
     validate_context_isolation(
@@ -296,6 +393,58 @@ def validate_context_isolation(
     if cwd == home:
         raise CliContractError("cwd and HOME must be distinct directories")
     _reject_canary_leak(record, canaries)
+
+
+def validate_capability_disablement(record: CliInvocationRecord) -> None:
+    """Reject an invocation that enables or omits capability disablement.
+
+    Tools, MCP servers, hooks, and web access must be disabled on argv
+    and in the recorded environment. Enablement flags, env keys, or
+    stdin fields fail even when a disable switch is also present.
+    """
+    _reject_capability_enablement_argv(record.argv)
+    _reject_capability_enablement_env(record.env)
+    _reject_capability_enablement_stdin(record.stdin)
+    present = _valueless_flags_in_argv(record.argv)
+    for flag in REQUIRED_DISABLE_FLAGS:
+        if flag not in present:
+            raise CliContractError(
+                f"invocation omits required disablement flag {flag}"
+            )
+    for key, expected in REQUIRED_DISABLE_ENV.items():
+        value = record.env.get(key)
+        if value is None or not value.strip():
+            raise CliContractError(
+                f"invocation omits required disablement environment {key}"
+            )
+        if value.strip().lower() != expected:
+            raise CliContractError(
+                f"invocation does not disable capability via {key}"
+            )
+
+
+def parse_cli_usage(
+    stdout: str,
+) -> tuple[bool, int | None, int | None]:
+    """Read input/output token counts from CLI stdout JSON.
+
+    Missing, non-integer, boolean, or negative counts are unavailable,
+    not zero. Explicit zero counts are valid reported usage.
+    """
+    try:
+        payload: Any = json.loads(stdout)
+    except json.JSONDecodeError:
+        return False, None, None
+    if not isinstance(payload, dict):
+        return False, None, None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return False, None, None
+    input_tokens = _usable_usage_count(usage.get("input_tokens"))
+    output_tokens = _usable_usage_count(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
+        return False, None, None
+    return True, input_tokens, output_tokens
 
 
 def validate_fresh_sequence(
@@ -488,6 +637,13 @@ def _reject_forbidden_argv(
             raise CliContractError(f"invocation passes forbidden flag {flag}")
         if flag not in documented_flags:
             raise CliContractError(f"undocumented invocation flag {flag}")
+        if flag in VALUELESS_FLAGS:
+            if attached is not None:
+                raise CliContractError(
+                    f"{flag} must not take a value; disablement is the flag"
+                )
+            index += 1
+            continue
         if attached is None:
             if index + 1 >= len(argv):
                 raise CliContractError(f"{flag} is missing its value")
@@ -638,6 +794,118 @@ def _session_ids_in_payload(payload: Any) -> set[str]:
         for item in payload:
             found.update(_session_ids_in_payload(item))
     return found
+
+
+def _iter_argv_flags(
+    argv: Sequence[str],
+) -> Iterator[tuple[str, str | None]]:
+    """Yield option flags, skipping values that belong to valued flags."""
+    if not argv:
+        return
+    index = 1
+    while index < len(argv) and not argv[index].startswith("-"):
+        index += 1
+    while index < len(argv):
+        token = argv[index]
+        if not token.startswith("-"):
+            index += 1
+            continue
+        flag, attached = _split_flag(token)
+        yield flag, attached
+        if flag in VALUELESS_FLAGS or attached is not None:
+            index += 1
+        else:
+            index += 2 if index + 1 < len(argv) else 1
+
+
+def _valueless_flags_in_argv(argv: Sequence[str]) -> set[str]:
+    """Collect valueless documented flags present on argv."""
+    found: set[str] = set()
+    for flag, attached in _iter_argv_flags(argv):
+        if flag in VALUELESS_FLAGS and attached is None:
+            found.add(flag)
+    return found
+
+
+def _reject_capability_enablement_argv(argv: Sequence[str]) -> None:
+    """Reject flags that enable tools, MCP, hooks, web, or host commands."""
+    for flag, _attached in _iter_argv_flags(argv):
+        lowered = flag.lower()
+        if (
+            lowered in CAPABILITY_ENABLE_FLAGS
+            or flag in CAPABILITY_ENABLE_FLAGS
+        ):
+            raise CliContractError(
+                f"invocation enables a tool, MCP server, hook, or web "
+                f"access via {flag}"
+            )
+
+
+def _reject_capability_enablement_env(env: Mapping[str, str]) -> None:
+    """Reject environment keys that enable tools, MCP, hooks, or web."""
+    disable_keys = {key.upper() for key in REQUIRED_DISABLE_ENV}
+    for key, value in env.items():
+        upper = key.upper()
+        if upper in disable_keys:
+            continue
+        if upper in CAPABILITY_ENABLE_ENV_KEYS:
+            raise CliContractError(
+                "invocation enables a tool, MCP server, hook, or web "
+                f"access via environment key {key}"
+            )
+        lowered_value = value.strip().lower()
+        if upper.startswith("LLM_NOMIC_CLI_") and lowered_value in {
+            "enabled",
+            "enable",
+            "on",
+            "true",
+            "1",
+            "all",
+        }:
+            if any(
+                token in upper
+                for token in ("TOOL", "MCP", "HOOK", "WEB", "BROWSER")
+            ):
+                raise CliContractError(
+                    "invocation enables a tool, MCP server, hook, or "
+                    f"web access via environment key {key}"
+                )
+
+
+def _reject_capability_enablement_stdin(stdin: str) -> None:
+    """Reject stdin JSON fields that enable tools, MCP, hooks, or web."""
+    try:
+        payload: Any = json.loads(stdin)
+    except json.JSONDecodeError:
+        return
+    _reject_capability_payload(payload)
+
+
+def _reject_capability_payload(payload: Any) -> None:
+    """Walk JSON stdin for capability-enablement keys."""
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if isinstance(key, str) and key.lower() in (
+                CAPABILITY_ENABLE_STDIN_KEYS
+            ):
+                raise CliContractError(
+                    "invocation enables a tool, MCP server, hook, or "
+                    f"web access via stdin field {key}"
+                )
+            _reject_capability_payload(value)
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            _reject_capability_payload(item)
+
+
+def _usable_usage_count(value: object) -> int | None:
+    """Return a non-negative int token count, or None when unusable."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return value
 
 
 def _split_flag(token: str) -> tuple[str, str | None]:
