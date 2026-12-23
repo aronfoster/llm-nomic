@@ -54,6 +54,10 @@ InvocationPlanner = Callable[
 IsolationEnvBuilder = Callable[[IsolatedInvocation], Mapping[str, str]]
 RecordValidator = Callable[[CliInvocationRecord], None]
 
+# Marker that identifies the offline Claude fake. A real provider
+# binary does not contain this string.
+OFFLINE_FAKE_CLAUDE_MARKER = "LLM_NOMIC_OFFLINE_FAKE_CLAUDE"
+
 # Basenames that would be a real provider CLI. The P0b.1 harness
 # must not execute them.
 _PROVIDER_BINARY_NAMES: frozenset[str] = frozenset(
@@ -368,9 +372,36 @@ def _refuse_installed_provider_binary(executable_argv: Sequence[str]) -> None:
                     f"refusing to execute provider binary {candidate}"
                 )
         if name in _PROVIDER_BINARY_NAMES or stem in _PROVIDER_BINARY_NAMES:
-            # A fake used by offline tests is allowed only when it is
-            # not the installed provider binary checked above.
-            continue
+            require_offline_fake_claude(resolved)
+
+
+def require_offline_fake_claude(executable: str | Path) -> None:
+    """Refuse a Claude executable that is not the offline test fixture.
+
+    Absence from PATH is not evidence that a file is fake. The adapter
+    requires the fixture marker in a text script and refuses ELF or
+    other binary provider installs, including copies outside PATH.
+    """
+    path = Path(executable)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CliContractError(
+            "claude_cli executable could not be read"
+        ) from exc
+    if data.startswith(b"\x7fELF") or data.startswith(b"MZ"):
+        raise CliContractError("refusing to execute provider binary claude")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CliContractError(
+            "refusing to execute provider binary claude"
+        ) from exc
+    if OFFLINE_FAKE_CLAUDE_MARKER not in text:
+        raise CliContractError(
+            "claude_cli requires the offline fake fixture; "
+            "a real provider binary is refused"
+        )
 
 
 def _refuse_provider_binary(executable: str) -> None:

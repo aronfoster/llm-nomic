@@ -159,8 +159,10 @@ per call against this contract. The adapter is disabled by default.
 does not list it, so the default game path cannot select it.
 `select_claude_cli_adapter` requires `enabled=True` and an explicit
 executable path. Offline tests copy `tests/fixtures/fake_claude.py`
-to a file named `claude`. PATH lookup of `claude` is refused, and
-the installed provider binary is never executed.
+to a file named `claude`. PATH lookup of `claude` is refused. The
+adapter also requires the fixture marker
+`LLM_NOMIC_OFFLINE_FAKE_CLAUDE`, so a real Claude binary is refused
+even when it is outside PATH.
 
 Documented invocation flags:
 

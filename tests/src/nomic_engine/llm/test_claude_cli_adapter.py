@@ -381,6 +381,23 @@ def test_isolated_directories_helper_still_rejects_project_files(
         assert_isolated_directories_clean(cwd, home)
 
 
+def test_real_or_unmarked_claude_executable_is_refused(
+    tmp_path: Path,
+) -> None:
+    unmarked = tmp_path / "claude"
+    unmarked.write_text("#!/bin/sh\necho real-looking\n", encoding="utf-8")
+    unmarked.chmod(unmarked.stat().st_mode | stat.S_IEXEC)
+    with pytest.raises(CliContractError, match="offline fake fixture"):
+        select_claude_cli_adapter(enabled=True, executable=unmarked)
+
+    elf = tmp_path / "nested" / "claude"
+    elf.parent.mkdir()
+    elf.write_bytes(b"\x7fELF" + b"\x00" * 16)
+    elf.chmod(elf.stat().st_mode | stat.S_IEXEC)
+    with pytest.raises(CliContractError, match="provider binary"):
+        select_claude_cli_adapter(enabled=True, executable=elf)
+
+
 def test_fake_claude_is_not_the_installed_provider_binary(
     tmp_path: Path,
 ) -> None:

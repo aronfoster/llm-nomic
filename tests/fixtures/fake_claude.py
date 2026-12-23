@@ -4,6 +4,10 @@
 Records argv, cwd, env, stdin, and pid. Prints Claude-style JSON with
 usage. Does not call a model, read credentials, or open a network
 socket. Modes match ``fake_cli_contract.py``.
+
+The adapter identifies this fixture by the marker
+``LLM_NOMIC_OFFLINE_FAKE_CLAUDE``. A real Claude binary does not
+contain that marker and is refused.
 """
 
 from __future__ import annotations

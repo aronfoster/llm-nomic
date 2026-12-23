@@ -36,7 +36,7 @@ from .cli_contract import (
     validate_invocation,
 )
 from .cli_isolation import IsolatedInvocation, PlantedCanary
-from .cli_runner import OfflineCliRunner
+from .cli_runner import OfflineCliRunner, require_offline_fake_claude
 
 PROVIDER_NAME = "claude_cli"
 EXECUTABLE_NAME = "claude"
@@ -178,6 +178,7 @@ class ClaudeCliAdapter:
             raise CliContractError(
                 "claude_cli executable must be an existing file"
             )
+        require_offline_fake_claude(path)
         _refuse_auth_fallback(extra_env or {}, auth_route=auth_route)
         self._model_id = model_id
         self._auth_route = auth_route
