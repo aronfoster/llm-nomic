@@ -1013,6 +1013,46 @@ def test_omitted_disablement_env_fails_contract(key: str) -> None:
         validate_invocation(_record(env=env))
 
 
+def test_valueless_flag_does_not_hide_following_capability_flag() -> None:
+    argv = [
+        "python",
+        "fake_cli_contract.py",
+        "--system-instructions",
+        "sys",
+        "--disable-tools",
+        "--mcp",
+        "--disable-mcp",
+        "--disable-hooks",
+        "--disable-web",
+    ]
+    with pytest.raises(CliContractError, match="enables a tool"):
+        validate_invocation(_record(argv=argv))
+
+
+def test_adapter_valueless_flag_requires_declared_arity() -> None:
+    argv = [
+        "python",
+        "fake.py",
+        "--disable-slash-commands",
+        "--mcp",
+    ]
+    with pytest.raises(CliContractError, match="missing a declared arity"):
+        validate_invocation(
+            _record(argv=argv, stdin="[]"),
+            documented_flags=frozenset({"--disable-slash-commands"}),
+            include_shared_flags=False,
+            required_disable_flags=(),
+        )
+    with pytest.raises(CliContractError, match="enables a tool"):
+        validate_invocation(
+            _record(argv=argv, stdin="[]"),
+            documented_flags=frozenset({"--disable-slash-commands"}),
+            valueless_flags=frozenset({"--disable-slash-commands"}),
+            include_shared_flags=False,
+            required_disable_flags=("--disable-slash-commands",),
+        )
+
+
 def test_system_instructions_value_is_not_treated_as_a_capability_flag() -> (
     None
 ):

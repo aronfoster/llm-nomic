@@ -150,3 +150,52 @@ refused. The child environment is an allowlist plus an isolated
 `HOME`, the harness record path, the invocation id, and the
 capability-disablement keys. Provider API keys are not copied. The
 real/caller `HOME` is not passed through.
+
+## Flag arity
+
+Every documented flag has a declared arity: valued or valueless.
+Contract checks skip the value of a valued flag and never skip the
+token after a valueless flag. A valueless adapter flag that is
+treated as valued would consume the next argv token and could hide
+a following `--mcp`, `--resume`, or tool flag. Adapters must declare
+arity for every documented flag they add. A documented flag with no
+declared arity fails the contract.
+
+## Antigravity CLI adapter (P0d.2)
+
+The offline `agy` adapter is disabled by default and is not selected
+by `create_api_client` or the default game path. Tests launch a fake
+executable named `agy`. They do not execute a real provider binary
+and they do not make a live or paid model call.
+
+Each call is one fresh headless process:
+
+```
+agy -p <api-path-json> --output-format json --input-format text
+  --model <slug> --settings <deny-tools-mcp-web>
+  --print-timeout 0s --disable-slash-commands --no-server --sandbox
+```
+
+`-p` carries the Google API-path fixture: joined
+`system_instruction` plus the remaining `contents`. Stdin is empty.
+`--continue`, `--conversation`, `-c`, and `--input-format
+stream-json` are refused. Isolated cwd and HOME keep `GEMINI.md`,
+`AGENTS.md`, and rules directories out of the launch directories.
+
+Tools, MCP, and web are denied with documented `--settings`
+permission rules (`command(*)`, `read_file(*)`, `write_file(*)`,
+`read_url(*)`, `execute_url(*)`, `mcp(*)`). Hooks are not loaded
+from the isolated HOME or empty cwd. Documented authentication
+routes are `agy login`, `agy login --no-browser`, and
+`agy login --status`. The adapter does not run those commands, does
+not copy credentials, and refuses `GEMINI_API_KEY`,
+`GOOGLE_API_KEY`, and `AGY_ADC_AUTH` so a missing CLI session cannot
+silently fall back to a paid API.
+
+Missing usage is unavailable, not zero, and stops the next call.
+Timeout, cancellation, output caps, and process-group cleanup reuse
+the P0b runner.
+
+These tests prove the engine-side invocation record. They do not
+prove that a live `agy` binary honors isolation, deny rules, or
+usage reporting. A live trial is an owner decision.

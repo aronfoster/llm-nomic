@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, cast
@@ -33,6 +33,7 @@ from .cli_contract import (
     INVOCATION_ID_ENV,
     RECORD_PATH_ENV,
     REQUIRED_DISABLE_ENV,
+    ApiPathInput,
     CliContractError,
     CliInvocationRecord,
     api_path_input_from_messages,
@@ -42,6 +43,7 @@ from .cli_contract import (
     validate_invocation,
 )
 from .cli_isolation import (
+    PlantedCanary,
     assert_isolated_directories_clean,
     create_isolated_invocation,
 )
@@ -77,6 +79,14 @@ _READ_CHUNK_BYTES = 65_536
 _REAP_GRACE_SECONDS = 1.0
 _POLL_SECONDS = 0.05
 
+InvocationPlanner = Callable[
+    [ApiPathInput, Sequence[str]], tuple[list[str], str]
+]
+InvocationValidator = Callable[
+    [CliInvocationRecord, Sequence[PlantedCanary]], None
+]
+PromptFidelityCheck = Callable[[CliInvocationRecord, ApiPathInput], None]
+
 
 class OfflineCliRunner:
     """Launch a stub executable once per call and record the invocation."""
@@ -90,6 +100,10 @@ class OfflineCliRunner:
         max_stdout_bytes: int = _DEFAULT_OUTPUT_CAP_BYTES,
         max_stderr_bytes: int = _DEFAULT_OUTPUT_CAP_BYTES,
         usage_guard: UsageBudgetGuard | None = None,
+        refuse_provider_binaries: bool = True,
+        plan_invocation: InvocationPlanner | None = None,
+        validate_record: InvocationValidator | None = None,
+        check_prompt_fidelity: PromptFidelityCheck | None = None,
     ) -> None:
         if not executable_argv:
             raise CliContractError("executable argv must not be empty")
@@ -97,16 +111,23 @@ class OfflineCliRunner:
             raise CliContractError("timeout_seconds must be positive")
         if max_stdout_bytes < 1 or max_stderr_bytes < 1:
             raise CliContractError("output caps must be positive")
-        _refuse_provider_argv(executable_argv)
+        if refuse_provider_binaries:
+            _refuse_provider_argv(executable_argv)
         self._executable_argv = tuple(
             _absolute_if_exists(token) for token in executable_argv
         )
-        _refuse_provider_argv(self._executable_argv)
+        if refuse_provider_binaries:
+            _refuse_provider_argv(self._executable_argv)
         self._extra_env = dict(extra_env or {})
         self._timeout_seconds = timeout_seconds
         self._max_stdout_bytes = max_stdout_bytes
         self._max_stderr_bytes = max_stderr_bytes
         self._usage_guard = real_usage_guard(usage_guard)
+        self._plan_invocation = plan_invocation or _plan_shared
+        self._validate_record = validate_record or _validate_shared_record
+        self._check_prompt_fidelity = (
+            check_prompt_fidelity or assert_prompt_fidelity
+        )
 
     def invoke(
         self,
@@ -150,9 +171,7 @@ class OfflineCliRunner:
     ) -> CliInvocationRecord:
         """Launch, record, and validate one isolated stub process."""
         api_input = api_path_input_from_messages(messages)
-        argv, stdin = plan_shared_invocation(
-            api_input, executable_argv=self._executable_argv
-        )
+        argv, stdin = self._plan_invocation(api_input, self._executable_argv)
         isolation = create_isolated_invocation()
         record_path: Path | None = None
         process: subprocess.Popen[bytes] | None = None
@@ -176,7 +195,7 @@ class OfflineCliRunner:
                 invocation_id=invocation_id,
                 started_at=started_at,
             )
-            validate_invocation(planned, canaries=isolation.canaries)
+            self._validate_record(planned, isolation.canaries)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
 
             process = subprocess.Popen(
@@ -239,8 +258,8 @@ class OfflineCliRunner:
                     "output_tokens": output_tokens,
                 }
             )
-            validate_invocation(record, canaries=isolation.canaries)
-            assert_prompt_fidelity(record, api_input)
+            self._validate_record(record, isolation.canaries)
+            self._check_prompt_fidelity(record, api_input)
             record_path.unlink(missing_ok=True)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
             return record
@@ -250,6 +269,20 @@ class OfflineCliRunner:
             if record_path is not None:
                 record_path.unlink(missing_ok=True)
             isolation.cleanup()
+
+
+def _plan_shared(
+    api_input: ApiPathInput, executable_argv: Sequence[str]
+) -> tuple[list[str], str]:
+    """Plan the shared-harness argv and stdin for one call."""
+    return plan_shared_invocation(api_input, executable_argv=executable_argv)
+
+
+def _validate_shared_record(
+    record: CliInvocationRecord, canaries: Sequence[PlantedCanary]
+) -> None:
+    """Validate a shared-harness invocation record."""
+    validate_invocation(record, canaries=canaries)
 
 
 def _absolute_if_exists(token: str) -> str:

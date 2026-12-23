@@ -1,0 +1,418 @@
+"""Offline Antigravity CLI (`agy`) adapter, disabled by default.
+
+P0d.2: each call is one fresh headless `agy` process planned against
+the P0b contract. The adapter uses only documented invocation flags.
+It does not sign in, does not fall back to a paid Gemini API key, and
+is not selected by ``create_api_client`` or the default game path.
+
+The invocation record is engine-side evidence. These checks do not
+prove how a real `agy` binary behaves after it starts. A live trial
+is an owner decision and is outside this packet.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from ..data_models import ChatMessage
+from ..usage_budget import UsageBudgetGuard
+from .cli_contract import (
+    ApiPathInput,
+    CliContractError,
+    CliInvocationRecord,
+    validate_fresh_sequence,
+    validate_invocation,
+)
+from .cli_isolation import PlantedCanary
+from .cli_runner import OfflineCliRunner
+
+PROVIDER = "google_agy_cli"
+
+# Documented Antigravity CLI flags used by this adapter.
+# https://antigravity.google/docs/cli/reference/
+# https://antigravity.google/docs/cli/headless/
+AGY_VALUED_FLAGS: frozenset[str] = frozenset(
+    {
+        "-p",
+        "--print",
+        "--prompt",
+        "--output-format",
+        "--input-format",
+        "--model",
+        "--settings",
+        "--print-timeout",
+    }
+)
+AGY_VALUELESS_FLAGS: frozenset[str] = frozenset(
+    {
+        "--disable-slash-commands",
+        "--no-server",
+        "--sandbox",
+    }
+)
+AGY_DOCUMENTED_FLAGS: frozenset[str] = AGY_VALUED_FLAGS | AGY_VALUELESS_FLAGS
+AGY_REQUIRED_DISABLE_FLAGS: tuple[str, ...] = (
+    "--disable-slash-commands",
+    "--no-server",
+    "--sandbox",
+)
+
+# Documented switches that continue a session, attach to a shared
+# server, auto-approve tools, or open an interactive prompt.
+AGY_FORBIDDEN_FLAGS: frozenset[str] = frozenset(
+    {
+        "-c",
+        "--continue",
+        "--conversation",
+        "-i",
+        "--prompt-interactive",
+        "--dangerously-skip-permissions",
+        "--remote-control",
+        "--server",
+        "--remote-agent",
+        "--add-dir",
+        "--agent",
+    }
+)
+
+# Permission deny rules that disable tools, MCP, and web access.
+# Deny wins over ask/allow. See Antigravity CLI permissions docs.
+AGY_DENY_RULES: tuple[str, ...] = (
+    "command(*)",
+    "read_file(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "mcp(*)",
+)
+
+# Paid or alternate billed routes. The adapter never copies these
+# into the child environment and never writes modelProvider=gemini.
+_PAID_FALLBACK_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+        "AGY_ADC_AUTH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    }
+)
+
+_DEFAULT_MODEL = "gemini-2.5-flash"
+
+
+class AgyCliAdapter:
+    """Plan and optionally launch one offline `agy` invocation per call.
+
+    Construction refuses unless ``enabled`` is true. The default game
+    path never sets that flag. Tests pass a fake executable named
+    ``agy``; this class does not search ``PATH`` for a provider binary.
+    """
+
+    def __init__(
+        self,
+        executable: str | Path,
+        *,
+        enabled: bool = False,
+        model: str = _DEFAULT_MODEL,
+        extra_env: Mapping[str, str] | None = None,
+        timeout_seconds: float = 10.0,
+        max_stdout_bytes: int = 1_048_576,
+        max_stderr_bytes: int = 1_048_576,
+        usage_guard: UsageBudgetGuard | None = None,
+    ) -> None:
+        if not enabled:
+            raise CliContractError(
+                "Antigravity CLI adapter is disabled by default"
+            )
+        path = Path(executable)
+        if not path.is_absolute():
+            raise CliContractError(
+                "agy executable must be an absolute path; "
+                "PATH lookup is refused"
+            )
+        if not path.is_file():
+            raise CliContractError(f"agy executable does not exist: {path}")
+        _refuse_paid_fallback_env(extra_env or {})
+        self._model = model
+        self._runner = OfflineCliRunner(
+            (str(path),),
+            extra_env=extra_env,
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+            usage_guard=usage_guard,
+            refuse_provider_binaries=False,
+            plan_invocation=self._plan,
+            validate_record=self._validate_record,
+            check_prompt_fidelity=assert_agy_prompt_fidelity,
+        )
+
+    def invoke(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> CliInvocationRecord:
+        """Run one fresh fake or configured `agy` process."""
+        return self._runner.invoke(messages, cancel_event=cancel_event)
+
+    def _plan(
+        self, api_input: ApiPathInput, executable_argv: Sequence[str]
+    ) -> tuple[list[str], str]:
+        return plan_agy_invocation(
+            api_input,
+            executable_argv=executable_argv,
+            model=self._model,
+        )
+
+    def _validate_record(
+        self,
+        record: CliInvocationRecord,
+        canaries: Sequence[PlantedCanary],
+    ) -> None:
+        validate_agy_invocation(record, canaries=canaries)
+
+
+def plan_agy_invocation(
+    api_input: ApiPathInput,
+    *,
+    executable_argv: Sequence[str],
+    model: str = _DEFAULT_MODEL,
+) -> tuple[list[str], str]:
+    """Return documented `agy` argv and empty stdin for one call.
+
+    The engine prompt travels on ``-p`` as the Google API-path JSON
+    fixture: joined system instructions plus the remaining messages.
+    Stdin stays empty so the process cannot become a stream-json
+    session.
+    """
+    if not executable_argv:
+        raise CliContractError("executable argv must not be empty")
+    argv = [
+        *executable_argv,
+        "-p",
+        agy_prompt_payload(api_input),
+        "--output-format",
+        "json",
+        "--input-format",
+        "text",
+        "--model",
+        model,
+        "--settings",
+        agy_disablement_settings(),
+        "--print-timeout",
+        "0s",
+        *AGY_REQUIRED_DISABLE_FLAGS,
+    ]
+    return argv, ""
+
+
+def agy_prompt_payload(api_input: ApiPathInput) -> str:
+    """Serialize the Google API-path input as the headless prompt."""
+    payload = {
+        "system_instruction": api_input.system_instructions or "",
+        "contents": [msg.model_dump() for msg in api_input.prompt_messages],
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def agy_disablement_settings() -> str:
+    """Return inline ``--settings`` JSON that denies tools, MCP, and web."""
+    payload = {
+        "toolPermission": "strict",
+        "allowNonWorkspaceAccess": False,
+        "enableTerminalSandbox": True,
+        "disableSlashCommands": True,
+        "permissions": {"deny": list(AGY_DENY_RULES)},
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def extract_agy_prompt_and_system(
+    record: CliInvocationRecord,
+) -> tuple[str, tuple[dict[str, str], ...]]:
+    """Read the Google API-path fixture back from the `-p` prompt."""
+    prompt = _flag_value(record.argv, "-p")
+    if prompt is None:
+        prompt = _flag_value(record.argv, "--print")
+    if prompt is None:
+        prompt = _flag_value(record.argv, "--prompt")
+    if prompt is None:
+        raise CliContractError("agy invocation is missing documented -p")
+    try:
+        payload = json.loads(prompt)
+    except json.JSONDecodeError as exc:
+        raise CliContractError(
+            "agy -p prompt is not the API-path JSON fixture"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise CliContractError("agy -p prompt must be a JSON object")
+    system = payload.get("system_instruction")
+    contents = payload.get("contents")
+    if not isinstance(system, str):
+        raise CliContractError("agy prompt is missing system_instruction")
+    if not isinstance(contents, list):
+        raise CliContractError("agy prompt is missing contents")
+    messages: list[dict[str, str]] = []
+    for item in contents:
+        if not isinstance(item, dict):
+            raise CliContractError("agy prompt contents must be objects")
+        role = item.get("role")
+        content = item.get("content")
+        if not isinstance(role, str) or not isinstance(content, str):
+            raise CliContractError(
+                "agy prompt contents must have role and content"
+            )
+        messages.append({"role": role, "content": content})
+    return system, tuple(messages)
+
+
+def assert_agy_prompt_fidelity(
+    record: CliInvocationRecord,
+    api_input: ApiPathInput,
+) -> None:
+    """Reject an `agy` prompt that differs from the Google API path."""
+    system, contents = extract_agy_prompt_and_system(record)
+    expected_system = api_input.system_instructions or ""
+    if system != expected_system:
+        raise CliContractError(
+            "CLI system instructions do not match the API-path input"
+        )
+    expected = tuple(msg.model_dump() for msg in api_input.prompt_messages)
+    if contents != expected:
+        raise CliContractError("CLI prompt does not match the API-path input")
+    if record.stdin:
+        raise CliContractError(
+            "agy invocation must not send a session prompt on stdin"
+        )
+
+
+def validate_agy_invocation(
+    record: CliInvocationRecord,
+    *,
+    canaries: Sequence[PlantedCanary] = (),
+) -> None:
+    """Validate one recorded `agy` invocation against the P0b contract."""
+    validate_invocation(
+        record,
+        documented_flags=AGY_DOCUMENTED_FLAGS,
+        valueless_flags=AGY_VALUELESS_FLAGS,
+        valued_flags=AGY_VALUED_FLAGS,
+        required_disable_flags=AGY_REQUIRED_DISABLE_FLAGS,
+        extra_forbidden_flags=AGY_FORBIDDEN_FLAGS,
+        include_shared_flags=False,
+        canaries=canaries,
+    )
+    _validate_agy_disablement_settings(record)
+    _refuse_paid_fallback_env(record.env)
+    if _flag_value(record.argv, "--output-format") != "json":
+        raise CliContractError("agy invocation must use --output-format json")
+    if _flag_value(record.argv, "--input-format") != "text":
+        raise CliContractError(
+            "agy invocation must use --input-format text; "
+            "stream-json continues a session"
+        )
+
+
+def validate_agy_fresh_sequence(
+    records: Sequence[CliInvocationRecord],
+    *,
+    canaries: Sequence[PlantedCanary] = (),
+) -> None:
+    """Reject sequential `agy` calls that share process or session state."""
+    validate_fresh_sequence(
+        records,
+        documented_flags=AGY_DOCUMENTED_FLAGS,
+        valueless_flags=AGY_VALUELESS_FLAGS,
+        valued_flags=AGY_VALUED_FLAGS,
+        required_disable_flags=AGY_REQUIRED_DISABLE_FLAGS,
+        extra_forbidden_flags=AGY_FORBIDDEN_FLAGS,
+        include_shared_flags=False,
+        canaries=canaries,
+    )
+    for record in records:
+        _validate_agy_disablement_settings(record)
+        _refuse_paid_fallback_env(record.env)
+
+
+def documented_agy_login_commands() -> tuple[str, ...]:
+    """Documented authentication routes. The adapter does not run them."""
+    return (
+        "agy login",
+        "agy login --no-browser",
+        "agy login --status",
+    )
+
+
+def _validate_agy_disablement_settings(record: CliInvocationRecord) -> None:
+    """Require `--settings` deny rules for tools, MCP, and web."""
+    raw = _flag_value(record.argv, "--settings")
+    if raw is None:
+        raise CliContractError(
+            "agy invocation omits documented --settings disablement"
+        )
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CliContractError("agy --settings is not JSON") from exc
+    if not isinstance(payload, dict):
+        raise CliContractError("agy --settings must be a JSON object")
+    if payload.get("modelProvider") == "gemini":
+        raise CliContractError(
+            "agy --settings must not enable the paid Gemini API route"
+        )
+    permissions = payload.get("permissions")
+    if not isinstance(permissions, dict):
+        raise CliContractError("agy --settings omits permissions")
+    deny = permissions.get("deny")
+    if not isinstance(deny, list):
+        raise CliContractError("agy --settings omits permissions.deny")
+    deny_set = {item for item in deny if isinstance(item, str)}
+    missing = [rule for rule in AGY_DENY_RULES if rule not in deny_set]
+    if missing:
+        raise CliContractError(
+            "agy --settings does not deny tools, MCP, or web access"
+        )
+    allow = permissions.get("allow")
+    if isinstance(allow, list) and allow:
+        raise CliContractError(
+            "agy --settings must not allow tools, MCP, or web access"
+        )
+
+
+def _flag_value(argv: Sequence[str], flag: str) -> str | None:
+    """Return the value of a documented valued flag, if present."""
+    index = 0
+    found: str | None = None
+    while index < len(argv):
+        token = argv[index]
+        name = token.split("=", 1)[0] if token.startswith("-") else token
+        if name == flag:
+            if "=" in token and token.startswith("--"):
+                value = token.split("=", 1)[1]
+                index += 1
+            else:
+                if index + 1 >= len(argv):
+                    raise CliContractError(f"{flag} is missing its value")
+                value = argv[index + 1]
+                index += 2
+            if found is not None:
+                raise CliContractError(f"{flag} was passed more than once")
+            found = value
+            continue
+        index += 1
+    return found
+
+
+def _refuse_paid_fallback_env(env: Mapping[str, str]) -> None:
+    """Refuse environment keys that would bill a Gemini API or ADC route."""
+    for key in env:
+        if key.upper() in _PAID_FALLBACK_ENV_KEYS:
+            raise CliContractError(
+                "agy adapter refuses silent paid fallback via "
+                f"environment key {key}"
+            )
