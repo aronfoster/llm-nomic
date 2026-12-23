@@ -164,8 +164,11 @@ declared arity fails the contract.
 ## Antigravity CLI adapter (P0d.2)
 
 The offline `agy` adapter is disabled by default and is not selected
-by `create_api_client` or the default game path. Tests launch a fake
-executable named `agy`. They do not execute a real provider binary
+by `create_api_client` or the default game path. Tests launch
+`tests/fixtures/fake_agy.py`, identified by the marker
+`LLM_NOMIC_OFFLINE_FAKE_AGY`. The runner still refuses provider
+binary names, including `agy`. An arbitrary host executable is
+refused before launch. They do not execute a real provider binary
 and they do not make a live or paid model call.
 
 Each call is one fresh headless process:
@@ -177,7 +180,8 @@ agy -p <api-path-json> --output-format json --input-format text
 ```
 
 `-p` carries the Google API-path fixture: joined
-`system_instruction` plus the remaining `contents`. Stdin is empty.
+`system_instruction` plus the remaining `contents`. Stdin is empty,
+and exactly one prompt operand is allowed.
 `--continue`, `--conversation`, `-c`, and `--input-format
 stream-json` are refused. Isolated cwd and HOME keep `GEMINI.md`,
 `AGENTS.md`, and rules directories out of the launch directories.

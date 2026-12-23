@@ -1,8 +1,9 @@
 """Offline P0d.2 tests for the Antigravity CLI (`agy`) adapter.
 
-The fake executable is named ``agy`` and records what it received.
-Those records are compared with the Google API-path input for the
-same engine messages. No real provider binary is executed.
+The fake executable is ``tests/fixtures/fake_agy.py`` and records
+what it received. Those records are compared with the Google
+API-path input for the same engine messages. No real provider
+binary is executed.
 """
 
 from __future__ import annotations
@@ -55,12 +56,9 @@ def _messages() -> list[ChatMessage]:
     ]
 
 
-def _install_fake_agy(tmp_path: Path) -> Path:
-    """Copy the stub to an executable named ``agy``."""
-    target = tmp_path / "agy"
-    shutil.copy(_FAKE_AGY, target)
-    target.chmod(target.stat().st_mode | stat.S_IEXEC)
-    return target
+def _offline_fake_agy() -> Path:
+    """Return the identified offline fixture. It is not named ``agy``."""
+    return _FAKE_AGY.resolve()
 
 
 def _adapter(
@@ -74,7 +72,7 @@ def _adapter(
     enabled: bool = True,
 ) -> AgyCliAdapter:
     return AgyCliAdapter(
-        _install_fake_agy(tmp_path),
+        _offline_fake_agy(),
         enabled=enabled,
         extra_env=extra_env,
         timeout_seconds=timeout_seconds,
@@ -130,9 +128,9 @@ def _record_from_adapter(record: CliInvocationRecord) -> dict[str, object]:
     return payload
 
 
-def test_adapter_is_disabled_by_default(tmp_path: Path) -> None:
+def test_adapter_is_disabled_by_default() -> None:
     with pytest.raises(CliContractError, match="disabled by default"):
-        AgyCliAdapter(_install_fake_agy(tmp_path))
+        AgyCliAdapter(_offline_fake_agy())
 
 
 def test_adapter_refuses_path_lookup_of_agy() -> None:
@@ -180,7 +178,7 @@ def test_fresh_stateless_process_per_call(tmp_path: Path) -> None:
     assert first.cwd != second.cwd
     assert first.env["HOME"] != second.env["HOME"]
     for record in (first, second):
-        assert Path(record.argv[0]).name == "agy"
+        assert Path(record.argv[0]).name == "fake_agy.py"
         joined = " ".join(record.argv)
         assert "--continue" not in record.argv
         assert "-c" not in record.argv
@@ -330,8 +328,53 @@ def test_continue_and_stream_json_fail_contract(tmp_path: Path) -> None:
         validate_agy_invocation(continued)
     streamed = list(record.argv)
     streamed[streamed.index("--input-format") + 1] = "stream-json"
+    streamed_record = record.model_copy(update={"argv": streamed})
     with pytest.raises(CliContractError, match="stream-json"):
-        validate_agy_invocation(record.model_copy(update={"argv": streamed}))
+        validate_agy_invocation(streamed_record)
+    second = record.model_copy(
+        update={
+            "pid": record.pid + 1,
+            "invocation_id": "call-2",
+            "cwd": record.cwd + "-2",
+            "env": {**record.env, "HOME": record.env["HOME"] + "-2"},
+        }
+    )
+    with pytest.raises(CliContractError, match="stream-json"):
+        validate_agy_fresh_sequence([streamed_record, second])
+
+
+def test_nonempty_stdin_and_duplicate_prompt_fail_contract(
+    tmp_path: Path,
+) -> None:
+    record = _adapter(tmp_path).invoke(_messages())
+    with pytest.raises(CliContractError, match="stdin"):
+        validate_agy_invocation(
+            record.model_copy(update={"stdin": '[{"role":"user"}]'})
+        )
+    combined = [*record.argv, "--prompt", "other"]
+    with pytest.raises(CliContractError, match="exactly one prompt"):
+        validate_agy_invocation(record.model_copy(update={"argv": combined}))
+
+
+def test_arbitrary_absolute_executable_is_refused_without_launch(
+    tmp_path: Path,
+) -> None:
+    launched = tmp_path / "launched.txt"
+    dummy = tmp_path / "harmless_dummy"
+    dummy.write_text(
+        "#!/bin/sh\n" f"printf launched > {launched}\n",
+        encoding="utf-8",
+    )
+    dummy.chmod(dummy.stat().st_mode | stat.S_IEXEC)
+    with pytest.raises(CliContractError, match="offline fake fixture"):
+        AgyCliAdapter(dummy, enabled=True)
+    assert not launched.exists()
+
+    named = tmp_path / "agy"
+    shutil.copy(_FAKE_AGY, named)
+    named.chmod(named.stat().st_mode | stat.S_IEXEC)
+    with pytest.raises(CliContractError, match="provider binary"):
+        AgyCliAdapter(named, enabled=True)
 
 
 def test_timeout_reaps_fake_agy_process_group(tmp_path: Path) -> None:

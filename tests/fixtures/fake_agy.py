@@ -14,6 +14,10 @@ Stub modes match the shared P0b fake:
 - LLM_NOMIC_FAKE_STDOUT_BYTES / LLM_NOMIC_FAKE_STDERR_BYTES: flood output
 - LLM_NOMIC_FAKE_CLOSE_PIPES_THEN_HANG: close stdio, then sleep
 - LLM_NOMIC_FAKE_READY_FILE: write this path after the stub is running
+
+The adapter identifies this fixture by the marker
+``LLM_NOMIC_OFFLINE_FAKE_AGY``. A real Antigravity binary does not
+contain that marker and is refused.
 """
 
 from __future__ import annotations

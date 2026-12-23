@@ -103,6 +103,11 @@ _PAID_FALLBACK_ENV_KEYS: frozenset[str] = frozenset(
 
 _DEFAULT_MODEL = "gemini-2.5-flash"
 
+# Marker that identifies the offline agy fake. A real provider binary
+# does not contain this string.
+OFFLINE_FAKE_AGY_MARKER = "LLM_NOMIC_OFFLINE_FAKE_AGY"
+_PROMPT_FLAGS: tuple[str, ...] = ("-p", "--print", "--prompt")
+
 
 class AgyCliAdapter:
     """Plan and optionally launch one offline `agy` invocation per call.
@@ -136,6 +141,7 @@ class AgyCliAdapter:
             )
         if not path.is_file():
             raise CliContractError(f"agy executable does not exist: {path}")
+        require_offline_fake_agy(path)
         _refuse_paid_fallback_env(extra_env or {})
         self._model = model
         self._runner = OfflineCliRunner(
@@ -145,7 +151,6 @@ class AgyCliAdapter:
             max_stdout_bytes=max_stdout_bytes,
             max_stderr_bytes=max_stderr_bytes,
             usage_guard=usage_guard,
-            refuse_provider_binaries=False,
             plan_invocation=self._plan,
             validate_record=self._validate_record,
             check_prompt_fidelity=assert_agy_prompt_fidelity,
@@ -309,6 +314,11 @@ def validate_agy_invocation(
     )
     _validate_agy_disablement_settings(record)
     _refuse_paid_fallback_env(record.env)
+    if record.stdin:
+        raise CliContractError(
+            "agy invocation must not send a session prompt on stdin"
+        )
+    _require_single_prompt_operand(record.argv)
     if _flag_value(record.argv, "--output-format") != "json":
         raise CliContractError("agy invocation must use --output-format json")
     if _flag_value(record.argv, "--input-format") != "text":
@@ -335,8 +345,7 @@ def validate_agy_fresh_sequence(
         canaries=canaries,
     )
     for record in records:
-        _validate_agy_disablement_settings(record)
-        _refuse_paid_fallback_env(record.env)
+        validate_agy_invocation(record, canaries=canaries)
 
 
 def documented_agy_login_commands() -> tuple[str, ...]:
@@ -381,6 +390,44 @@ def _validate_agy_disablement_settings(record: CliInvocationRecord) -> None:
     if isinstance(allow, list) and allow:
         raise CliContractError(
             "agy --settings must not allow tools, MCP, or web access"
+        )
+
+
+def require_offline_fake_agy(executable: str | Path) -> None:
+    """Refuse an executable that is not the offline agy fixture.
+
+    Absence from PATH is not evidence that a file is fake. The adapter
+    requires the fixture marker in a text script and refuses ELF or
+    other binary provider installs, including copies outside PATH.
+    """
+    path = Path(executable)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CliContractError("agy executable could not be read") from exc
+    if data.startswith(b"\x7fELF") or data.startswith(b"MZ"):
+        raise CliContractError("refusing to execute provider binary agy")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CliContractError(
+            "refusing to execute provider binary agy"
+        ) from exc
+    if OFFLINE_FAKE_AGY_MARKER not in text:
+        raise CliContractError(
+            "agy adapter requires the offline fake fixture; "
+            "a real provider binary or host executable is refused"
+        )
+
+
+def _require_single_prompt_operand(argv: Sequence[str]) -> None:
+    """Require exactly one documented prompt flag on the recorded call."""
+    present = [
+        flag for flag in _PROMPT_FLAGS if _flag_value(argv, flag) is not None
+    ]
+    if len(present) != 1:
+        raise CliContractError(
+            "agy invocation must pass exactly one prompt operand"
         )
 
 
