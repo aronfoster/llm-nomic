@@ -54,10 +54,6 @@ InvocationPlanner = Callable[
 IsolationEnvBuilder = Callable[[IsolatedInvocation], Mapping[str, str]]
 RecordValidator = Callable[[CliInvocationRecord], None]
 
-# Marker that identifies the offline Claude fake. A real provider
-# binary does not contain this string.
-OFFLINE_FAKE_CLAUDE_MARKER = "LLM_NOMIC_OFFLINE_FAKE_CLAUDE"
-
 # Basenames that would be a real provider CLI. The P0b.1 harness
 # must not execute them.
 _PROVIDER_BINARY_NAMES: frozenset[str] = frozenset(
@@ -375,12 +371,19 @@ def _refuse_installed_provider_binary(executable_argv: Sequence[str]) -> None:
             require_offline_fake_claude(resolved)
 
 
-def require_offline_fake_claude(executable: str | Path) -> None:
-    """Refuse a Claude executable that is not the offline test fixture.
+def checked_in_fake_claude_path() -> Path:
+    """Return the checked-in offline Claude fixture path."""
+    from .cli_isolation import repository_root
 
-    Absence from PATH is not evidence that a file is fake. The adapter
-    requires the fixture marker in a text script and refuses ELF or
-    other binary provider installs, including copies outside PATH.
+    return repository_root() / "tests" / "fixtures" / "fake_claude.py"
+
+
+def require_offline_fake_claude(executable: str | Path) -> None:
+    """Refuse a Claude executable whose bytes are not the checked-in fixture.
+
+    A self-declared marker is not enough. The file must match
+    ``tests/fixtures/fake_claude.py`` exactly. ELF or other binaries
+    are refused even when they sit outside PATH.
     """
     path = Path(executable)
     try:
@@ -392,16 +395,32 @@ def require_offline_fake_claude(executable: str | Path) -> None:
     if data.startswith(b"\x7fELF") or data.startswith(b"MZ"):
         raise CliContractError("refusing to execute provider binary claude")
     try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
+        expected = checked_in_fake_claude_path().read_bytes()
+    except OSError as exc:
         raise CliContractError(
-            "refusing to execute provider binary claude"
+            "checked-in offline Claude fixture could not be read"
         ) from exc
-    if OFFLINE_FAKE_CLAUDE_MARKER not in text:
+    if data != expected:
         raise CliContractError(
-            "claude_cli requires the offline fake fixture; "
-            "a real provider binary is refused"
+            "claude_cli requires the checked-in offline fake fixture; "
+            "a real or altered provider binary is refused"
         )
+
+
+def materialize_verified_fake_claude(
+    source: str | Path,
+) -> tuple[Path, Path]:
+    """Copy the verified fixture to a private executable for one launch."""
+    import tempfile
+
+    require_offline_fake_claude(source)
+    expected = checked_in_fake_claude_path().read_bytes()
+    root = Path(tempfile.mkdtemp(prefix="llm-nomic-fake-claude-"))
+    destination = root / "claude"
+    destination.write_bytes(expected)
+    destination.chmod(0o755)
+    require_offline_fake_claude(destination)
+    return root, destination
 
 
 def _refuse_provider_binary(executable: str) -> None:

@@ -36,7 +36,11 @@ from .cli_contract import (
     validate_invocation,
 )
 from .cli_isolation import IsolatedInvocation, PlantedCanary
-from .cli_runner import OfflineCliRunner, require_offline_fake_claude
+from .cli_runner import (
+    OfflineCliRunner,
+    materialize_verified_fake_claude,
+    require_offline_fake_claude,
+)
 
 PROVIDER_NAME = "claude_cli"
 EXECUTABLE_NAME = "claude"
@@ -148,6 +152,7 @@ def select_claude_cli_adapter(
         )
     return ClaudeCliAdapter(
         executable,
+        enabled=True,
         extra_env=extra_env,
         timeout_seconds=timeout_seconds,
         max_stdout_bytes=max_stdout_bytes,
@@ -165,6 +170,7 @@ class ClaudeCliAdapter:
         self,
         executable: str | Path,
         *,
+        enabled: bool = False,
         extra_env: Mapping[str, str] | None = None,
         timeout_seconds: float = 10.0,
         max_stdout_bytes: int = 1_048_576,
@@ -173,6 +179,16 @@ class ClaudeCliAdapter:
         auth_route: AuthRoute = "offline_fake",
         model_id: str | None = None,
     ) -> None:
+        if not enabled:
+            raise CliContractError(
+                "claude_cli adapter is disabled by default and is not "
+                "selected by the default game path"
+            )
+        if auth_route != "offline_fake":
+            raise CliContractError(
+                "claude_cli live authentication routes are documentation "
+                "only in this offline packet and cannot launch a process"
+            )
         path = Path(executable)
         if not path.is_file():
             raise CliContractError(
@@ -180,24 +196,15 @@ class ClaudeCliAdapter:
             )
         require_offline_fake_claude(path)
         _refuse_auth_fallback(extra_env or {}, auth_route=auth_route)
+        _refuse_bare_equivalent_env(extra_env or {})
+        self._source_executable = path.resolve()
+        self._extra_env = dict(extra_env or {})
+        self._timeout_seconds = timeout_seconds
+        self._max_stdout_bytes = max_stdout_bytes
+        self._max_stderr_bytes = max_stderr_bytes
+        self._usage_guard = usage_guard
         self._model_id = model_id
         self._auth_route = auth_route
-        self._runner = OfflineCliRunner(
-            [str(path.resolve())],
-            extra_env=extra_env,
-            timeout_seconds=timeout_seconds,
-            max_stdout_bytes=max_stdout_bytes,
-            max_stderr_bytes=max_stderr_bytes,
-            usage_guard=usage_guard,
-            invocation_planner=self._plan,
-            documented_flags=CLAUDE_DOCUMENTED_FLAGS,
-            valueless_flags=CLAUDE_VALUELESS_FLAGS,
-            valued_flags=CLAUDE_VALUED_FLAGS,
-            require_shared_disablement=False,
-            extra_validate=self._validate_claude_record,
-            isolation_env=_claude_isolation_env,
-            permit_explicit_provider_fake=True,
-        )
 
     def invoke(
         self,
@@ -206,7 +213,30 @@ class ClaudeCliAdapter:
         cancel_event: threading.Event | None = None,
     ) -> CliInvocationRecord:
         """Run one fresh Claude CLI process for these engine messages."""
-        return self._runner.invoke(messages, cancel_event=cancel_event)
+        root, verified = materialize_verified_fake_claude(
+            self._source_executable
+        )
+        try:
+            runner = OfflineCliRunner(
+                [str(verified)],
+                extra_env=self._extra_env,
+                timeout_seconds=self._timeout_seconds,
+                max_stdout_bytes=self._max_stdout_bytes,
+                max_stderr_bytes=self._max_stderr_bytes,
+                usage_guard=self._usage_guard,
+                invocation_planner=self._plan,
+                documented_flags=CLAUDE_DOCUMENTED_FLAGS,
+                valueless_flags=CLAUDE_VALUELESS_FLAGS,
+                valued_flags=CLAUDE_VALUED_FLAGS,
+                require_shared_disablement=False,
+                extra_validate=self._validate_claude_record,
+                isolation_env=_claude_isolation_env,
+                permit_explicit_provider_fake=True,
+            )
+            record = runner.invoke(messages, cancel_event=cancel_event)
+            return _redact_credential_env(record)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def _plan(
         self,
@@ -288,6 +318,12 @@ def validate_claude_invocation(
     _reject_claude_capability_enablement(record)
     _require_claude_disablement(record)
     _refuse_auth_fallback(record.env, auth_route=auth_route)
+    _refuse_bare_equivalent_env(record.env)
+    for key in PAID_OR_TOKEN_AUTH_ENV:
+        if key in record.env:
+            raise CliContractError(
+                "invocation record must not contain credential material"
+            )
     for key, expected in REQUIRED_DISABLE_ENV.items():
         value = record.env.get(key)
         if value is None or value.strip().lower() != expected:
@@ -450,43 +486,39 @@ def _refuse_auth_fallback(
     *,
     auth_route: AuthRoute,
 ) -> None:
-    """Refuse mixed credentials that would silently change billing."""
+    """Refuse live credential routes and any credential material."""
+    if auth_route != "offline_fake":
+        raise CliContractError(
+            "claude_cli live authentication routes are documentation "
+            "only in this offline packet and cannot launch a process"
+        )
     present = {key for key in PAID_OR_TOKEN_AUTH_ENV if env.get(key)}
-    if auth_route == "offline_fake":
-        if present:
-            names = ", ".join(sorted(present))
-            raise CliContractError(
-                "offline Claude adapter must not receive auth secrets: "
-                f"{names}"
-            )
+    if present:
+        names = ", ".join(sorted(present))
+        raise CliContractError(
+            "offline Claude adapter must not receive auth secrets: " f"{names}"
+        )
+
+
+def _refuse_bare_equivalent_env(env: Mapping[str, str]) -> None:
+    """Refuse ``CLAUDE_CODE_SIMPLE``, the environment form of ``--bare``."""
+    value = env.get("CLAUDE_CODE_SIMPLE")
+    if value is None:
         return
-    if auth_route == "subscription":
-        if present:
-            raise CliContractError(
-                "subscription auth cannot include an API key or OAuth "
-                "token; that would silently fall back to paid inference"
-            )
-        return
-    if auth_route == "oauth_token":
-        if "CLAUDE_CODE_OAUTH_TOKEN" not in present:
-            raise CliContractError(
-                "oauth_token auth requires CLAUDE_CODE_OAUTH_TOKEN"
-            )
-        extras = present - {"CLAUDE_CODE_OAUTH_TOKEN"}
-        if extras:
-            raise CliContractError(
-                "oauth_token auth cannot also pass an API key"
-            )
-        return
-    if auth_route == "api_key":
-        if "ANTHROPIC_API_KEY" not in present:
-            raise CliContractError(
-                "api_key auth requires an explicit ANTHROPIC_API_KEY"
-            )
-        extras = present - {"ANTHROPIC_API_KEY"}
-        if extras:
-            raise CliContractError(
-                "api_key auth cannot mix other credential routes"
-            )
-        return
-    raise CliContractError(f"undocumented Claude auth route {auth_route}")
+    if value.strip().lower() in {"1", "true", "yes", "on"}:
+        raise CliContractError(
+            "invocation sets CLAUDE_CODE_SIMPLE, which is equivalent to "
+            "--bare and ignores subscription login"
+        )
+
+
+def _redact_credential_env(
+    record: CliInvocationRecord,
+) -> CliInvocationRecord:
+    """Drop credential keys from the returned invocation record."""
+    env = {
+        key: value
+        for key, value in record.env.items()
+        if key not in PAID_OR_TOKEN_AUTH_ENV
+    }
+    return record.model_copy(update={"env": env})

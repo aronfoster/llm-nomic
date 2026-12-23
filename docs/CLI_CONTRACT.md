@@ -157,12 +157,16 @@ real/caller `HOME` is not passed through.
 per call against this contract. The adapter is disabled by default.
 `create_api_client` refuses provider `claude_cli`, and `models.yml`
 does not list it, so the default game path cannot select it.
-`select_claude_cli_adapter` requires `enabled=True` and an explicit
-executable path. Offline tests copy `tests/fixtures/fake_claude.py`
-to a file named `claude`. PATH lookup of `claude` is refused. The
-adapter also requires the fixture marker
-`LLM_NOMIC_OFFLINE_FAKE_CLAUDE`, so a real Claude binary is refused
-even when it is outside PATH.
+`select_claude_cli_adapter` and `ClaudeCliAdapter` both require
+`enabled=True` and an explicit executable path. Offline tests copy
+`tests/fixtures/fake_claude.py` to a file named `claude`. PATH lookup
+of `claude` is refused. Launch is bound to the checked-in fixture
+bytes: an altered script is refused, and each call executes a private
+verified copy so a later swap of the source file cannot run. Live
+authentication routes are documented only and cannot launch. Credential
+keys are refused and are not left on the invocation record.
+`CLAUDE_CODE_SIMPLE` is refused because it is the environment form of
+`--bare`.
 
 Documented invocation flags:
 
@@ -196,9 +200,12 @@ Documented authentication routes, chosen explicitly, never mixed:
 - `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`
 - explicit `ANTHROPIC_API_KEY`
 
-The offline fake uses none of those secrets. There is no silent paid
-fallback and no undocumented sign-in. A live trial is an owner
-decision and is outside this packet.
+The offline fake uses none of those secrets. Live routes cannot
+launch in this packet. There is no silent paid fallback and no
+undocumented sign-in. A live trial is an owner decision and is
+outside this packet. Usage parsing adds Anthropic cache write and
+cache read tokens to `input_tokens`. A malformed cache count is
+unavailable, not zero.
 
 The invocation record remains engine-side evidence. These tests do
 not prove that a live Claude CLI honors `--tools ""`,

@@ -33,6 +33,8 @@ from src.nomic_engine.llm.claude_cli_adapter import (
     CLAUDE_VALUED_FLAGS,
     CLAUDE_VALUELESS_FLAGS,
     PROVIDER_NAME,
+    AuthRoute,
+    ClaudeCliAdapter,
     assert_claude_prompt_fidelity,
     plan_claude_invocation,
     select_claude_cli_adapter,
@@ -43,6 +45,7 @@ from src.nomic_engine.llm.cli_contract import (
     CliContractError,
     CliInvocationRecord,
     api_path_input_from_messages,
+    parse_cli_usage,
 )
 from src.nomic_engine.llm.cli_isolation import (
     CANARY_CONTENT_PREFIX,
@@ -168,13 +171,16 @@ def _planned_record(
 
 
 def test_adapter_is_disabled_by_default(tmp_path: Path) -> None:
+    fake = _install_fake_claude(tmp_path)
     with pytest.raises(CliContractError, match="disabled by default"):
         select_claude_cli_adapter(
             enabled=False,
-            executable=_install_fake_claude(tmp_path),
+            executable=fake,
         )
     with pytest.raises(CliContractError, match="disabled by default"):
         select_claude_cli_adapter()
+    with pytest.raises(CliContractError, match="disabled by default"):
+        ClaudeCliAdapter(fake)
 
 
 def test_default_game_path_does_not_select_claude_cli() -> None:
@@ -363,9 +369,33 @@ def test_offline_adapter_refuses_api_key_in_environment(
         )
 
 
+@pytest.mark.parametrize(
+    "auth_route,extra_env",
+    [
+        ("api_key", {"ANTHROPIC_API_KEY": "sk-test"}),
+        ("oauth_token", {"CLAUDE_CODE_OAUTH_TOKEN": "oauth-test"}),
+        ("subscription", {}),
+    ],
+)
+def test_live_auth_routes_cannot_launch(
+    tmp_path: Path,
+    auth_route: AuthRoute,
+    extra_env: dict[str, str],
+) -> None:
+    with pytest.raises(CliContractError, match="documentation only"):
+        select_claude_cli_adapter(
+            enabled=True,
+            executable=_install_fake_claude(tmp_path),
+            extra_env=extra_env,
+            auth_route=auth_route,
+        )
+
+
 def test_subscription_route_refuses_silent_api_key_fallback() -> None:
     record = _planned_record(env={"ANTHROPIC_API_KEY": "sk-test"})
-    with pytest.raises(CliContractError, match="auth secrets|silently"):
+    with pytest.raises(
+        CliContractError, match="auth secrets|credential|documentation"
+    ):
         validate_claude_invocation(record, auth_route="subscription")
 
 
@@ -387,8 +417,22 @@ def test_real_or_unmarked_claude_executable_is_refused(
     unmarked = tmp_path / "claude"
     unmarked.write_text("#!/bin/sh\necho real-looking\n", encoding="utf-8")
     unmarked.chmod(unmarked.stat().st_mode | stat.S_IEXEC)
-    with pytest.raises(CliContractError, match="offline fake fixture"):
+    with pytest.raises(
+        CliContractError, match="checked-in offline fake fixture"
+    ):
         select_claude_cli_adapter(enabled=True, executable=unmarked)
+
+    marked = tmp_path / "marked" / "claude"
+    marked.parent.mkdir()
+    marked.write_text(
+        _FAKE_CLAUDE_SOURCE.read_text(encoding="utf-8") + "\n# altered\n",
+        encoding="utf-8",
+    )
+    marked.chmod(marked.stat().st_mode | stat.S_IEXEC)
+    with pytest.raises(
+        CliContractError, match="checked-in offline fake fixture"
+    ):
+        select_claude_cli_adapter(enabled=True, executable=marked)
 
     elf = tmp_path / "nested" / "claude"
     elf.parent.mkdir()
@@ -406,5 +450,48 @@ def test_fake_claude_is_not_the_installed_provider_binary(
     if installed is not None:
         assert Path(installed).resolve() != fake.resolve()
     record = _adapter(tmp_path).invoke(_messages())
-    assert Path(record.argv[0]).resolve() == fake.resolve()
+    launched = Path(record.argv[0]).resolve()
+    assert launched.name == "claude"
+    assert launched != fake.resolve()
     assert os.access(fake, os.X_OK)
+    for key in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ):
+        assert key not in record.env
+
+
+def test_swapped_fixture_after_construction_is_refused(
+    tmp_path: Path,
+) -> None:
+    fake = _install_fake_claude(tmp_path)
+    adapter = select_claude_cli_adapter(enabled=True, executable=fake)
+    fake.write_text("#!/bin/sh\necho swapped\n", encoding="utf-8")
+    with pytest.raises(
+        CliContractError, match="checked-in offline fake fixture"
+    ):
+        adapter.invoke(_messages())
+
+
+def test_claude_cache_tokens_count_toward_usage() -> None:
+    assert parse_cli_usage(
+        '{"usage":{"input_tokens":10,'
+        '"cache_creation_input_tokens":100,'
+        '"cache_read_input_tokens":1000,'
+        '"output_tokens":3}}'
+    ) == (True, 1110, 3)
+    assert parse_cli_usage(
+        '{"usage":{"input_tokens":10,'
+        '"cache_creation_input_tokens":-1,'
+        '"output_tokens":3}}'
+    ) == (False, None, None)
+
+
+def test_claude_code_simple_env_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(CliContractError, match="CLAUDE_CODE_SIMPLE"):
+        select_claude_cli_adapter(
+            enabled=True,
+            executable=_install_fake_claude(tmp_path),
+            extra_env={"CLAUDE_CODE_SIMPLE": "1"},
+        )

@@ -496,6 +496,9 @@ def parse_cli_usage(
 
     Missing, non-integer, boolean, or negative counts are unavailable,
     not zero. Explicit zero counts are valid reported usage.
+    Anthropic-style cache write and cache read counts are added to
+    ``input_tokens``. A missing cache count is zero. A malformed cache
+    count makes usage unavailable.
     """
     try:
         payload: Any = json.loads(stdout)
@@ -510,7 +513,16 @@ def parse_cli_usage(
     output_tokens = _usable_usage_count(usage.get("output_tokens"))
     if input_tokens is None or output_tokens is None:
         return False, None, None
-    return True, input_tokens, output_tokens
+    from ..usage_budget import anthropic_prompt_tokens
+
+    prompt_tokens = anthropic_prompt_tokens(
+        input_tokens,
+        usage.get("cache_creation_input_tokens"),
+        usage.get("cache_read_input_tokens"),
+    )
+    if prompt_tokens is None:
+        return False, None, None
+    return True, prompt_tokens, output_tokens
 
 
 def validate_fresh_sequence(
