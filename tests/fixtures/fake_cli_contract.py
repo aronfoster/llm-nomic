@@ -59,10 +59,10 @@ def main() -> int:
         sys.stderr.buffer.flush()
         return 0
     if os.environ.get("LLM_NOMIC_FAKE_CLOSE_PIPES_THEN_HANG"):
+        os.close(0)
+        os.close(1)
+        os.close(2)
         _signal_ready()
-        sys.stdin.close()
-        sys.stdout.close()
-        sys.stderr.close()
         time.sleep(3600)
         return 0
     if os.environ.get("LLM_NOMIC_FAKE_HANG") or os.environ.get(
