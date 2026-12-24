@@ -186,10 +186,11 @@ Stdin is the same JSON prompt-message list as the shared harness.
 The joined Anthropic `system` text is written to
 `nomic-system-prompt.txt` in the isolated cwd and passed with
 documented `--system-prompt-file`. That avoids the Linux 128 KiB
-argv-token limit when the Nomic ruleset grows. The runner captures
-the file contents on the invocation record before the isolated
-directory is removed, and those bytes are compared with the
-API-path fixture. A remaining argv token over 100,000 bytes fails
+argv-token limit when the Nomic ruleset grows. The adapter writes and
+the runner reads that file as UTF-8 bytes, so `\n`, CRLF, and bare
+CR stay unchanged. The runner captures those contents on the
+invocation record before the isolated directory is removed, and
+they are compared with the API-path fixture. A remaining argv token over 100,000 bytes fails
 as a `CliContractError` instead of a raw `OSError`.
 
 Each call still gets a fresh isolated cwd and HOME. The child env

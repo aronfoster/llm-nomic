@@ -493,7 +493,7 @@ def test_claude_cache_tokens_count_toward_usage() -> None:
 def test_system_prompt_file_preserves_crlf_line_endings(
     tmp_path: Path,
 ) -> None:
-    system = "line1\r\nline2\rline3"
+    system = "line1\nline2\r\nline3\rline4"
     messages = [
         ChatMessage(role="system", content=system),
         ChatMessage(role="user", content="Hello!"),

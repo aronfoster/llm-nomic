@@ -410,7 +410,9 @@ def _prepare_claude_system_prompt_file(
         raise CliContractError("--system-prompt is missing its value")
     system_value = rewritten[flag_at + 1]
     prompt_path = isolation.cwd / SYSTEM_PROMPT_FILENAME
-    prompt_path.write_text(system_value, encoding="utf-8")
+    # Write UTF-8 bytes so ``\n`` is not translated to ``os.linesep``.
+    # The reader decodes those same bytes for the fidelity check.
+    prompt_path.write_bytes(system_value.encode("utf-8"))
     rewritten[flag_at] = "--system-prompt-file"
     rewritten[flag_at + 1] = str(prompt_path)
     return rewritten
