@@ -46,14 +46,23 @@ REQUIRED_DISABLE_FLAGS: tuple[str, ...] = (
 )
 VALUELESS_FLAGS: frozenset[str] = frozenset(REQUIRED_DISABLE_FLAGS)
 SHARED_VALUED_FLAGS: frozenset[str] = frozenset(
-    {"--system-instructions", "--system-prompt"}
+    {
+        "--system-instructions",
+        "--system-prompt",
+        "--system-prompt-file",
+    }
 )
 SHARED_DOCUMENTED_FLAGS: frozenset[str] = frozenset(
     {"--system-instructions", *REQUIRED_DISABLE_FLAGS}
 )
 SYSTEM_INSTRUCTION_FLAGS: frozenset[str] = frozenset(
-    {"--system-instructions", "--system-prompt"}
+    {
+        "--system-instructions",
+        "--system-prompt",
+        "--system-prompt-file",
+    }
 )
+SYSTEM_PROMPT_FILE_FLAG = "--system-prompt-file"
 
 # Harness env that records the same disablement as the argv flags.
 REQUIRED_DISABLE_ENV: dict[str, str] = {
@@ -236,6 +245,10 @@ class CliInvocationRecord(BaseModel):
     usage_available: bool = False
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # Filled by the runner after reading ``--system-prompt-file``.
+    # Isolated directories are removed after the call, so fidelity
+    # checks on the returned record use this captured text.
+    system_prompt_file_text: str | None = None
 
 
 def api_path_input_from_messages(
@@ -296,8 +309,8 @@ def extract_cli_prompt_and_system(
     valued_flags: frozenset[str] | None = None,
 ) -> tuple[str, tuple[ChatMessage, ...]]:
     """Return system instructions and prompt messages from a record."""
-    system = _system_instructions_from_argv(
-        record.argv,
+    system = _system_instructions_from_record(
+        record,
         valueless_flags=valueless_flags,
         valued_flags=valued_flags,
     )
@@ -628,13 +641,90 @@ def resolve_flag_arity(
     return valueless, valued
 
 
-def _system_instructions_from_argv(
-    argv: Sequence[str],
+def attach_system_prompt_file_text(
+    record: CliInvocationRecord,
+    *,
+    valueless_flags: frozenset[str] | None = None,
+    valued_flags: frozenset[str] | None = None,
+) -> CliInvocationRecord:
+    """Read ``--system-prompt-file`` into the record while the file exists."""
+    path_value = _system_prompt_file_path(
+        record,
+        valueless_flags=valueless_flags,
+        valued_flags=valued_flags,
+    )
+    if path_value is None:
+        return record
+    text = read_system_prompt_file(path_value, cwd=record.cwd)
+    return record.model_copy(update={"system_prompt_file_text": text})
+
+
+def read_system_prompt_file(path_value: str, *, cwd: str) -> str:
+    """Return system-prompt file contents from inside the isolated cwd."""
+    path = Path(path_value)
+    if not path.is_absolute():
+        path = Path(cwd) / path
+    try:
+        resolved = path.resolve()
+        cwd_resolved = Path(cwd).resolve()
+    except OSError as exc:
+        raise CliContractError(
+            "system prompt file path could not be resolved"
+        ) from exc
+    if not is_same_or_inside(resolved, cwd_resolved):
+        raise CliContractError(
+            "system prompt file must stay inside the isolated cwd"
+        )
+    if not resolved.is_file():
+        raise CliContractError("system prompt file is missing")
+    try:
+        return resolved.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CliContractError("system prompt file could not be read") from exc
+
+
+def _system_prompt_file_path(
+    record: CliInvocationRecord,
+    *,
+    valueless_flags: frozenset[str] | None = None,
+    valued_flags: frozenset[str] | None = None,
+) -> str | None:
+    """Return the ``--system-prompt-file`` path from argv, if present."""
+    found: str | None = None
+    resolved_valueless = (
+        VALUELESS_FLAGS
+        if valueless_flags is None
+        else VALUELESS_FLAGS | valueless_flags
+    )
+    resolved_valued = (
+        SHARED_VALUED_FLAGS
+        if valued_flags is None
+        else SHARED_VALUED_FLAGS | valued_flags
+    )
+    for flag, value in _iter_argv_flags(
+        record.argv,
+        valueless_flags=resolved_valueless,
+        valued_flags=resolved_valued,
+    ):
+        if flag != SYSTEM_PROMPT_FILE_FLAG:
+            continue
+        if value is None:
+            raise CliContractError(f"{flag} is missing its value")
+        if found is not None:
+            raise CliContractError(
+                "invocation passes --system-prompt-file more than once"
+            )
+        found = value
+    return found
+
+
+def _system_instructions_from_record(
+    record: CliInvocationRecord,
     *,
     valueless_flags: frozenset[str] | None = None,
     valued_flags: frozenset[str] | None = None,
 ) -> str:
-    """Read ``--system-instructions`` or ``--system-prompt`` from argv."""
+    """Read system instructions from argv or ``--system-prompt-file``."""
     resolved_valueless, resolved_valued = resolve_flag_arity(
         SHARED_DOCUMENTED_FLAGS | SYSTEM_INSTRUCTION_FLAGS,
         valueless_flags=valueless_flags,
@@ -647,7 +737,7 @@ def _system_instructions_from_argv(
     found: str | None = None
     found_flag: str | None = None
     for flag, value in _iter_argv_flags(
-        argv,
+        record.argv,
         valueless_flags=resolved_valueless,
         valued_flags=resolved_valued,
     ):
@@ -659,7 +749,13 @@ def _system_instructions_from_argv(
             raise CliContractError(
                 f"{found_flag} and {flag} cannot both set system instructions"
             )
-        found = value
+        if flag == SYSTEM_PROMPT_FILE_FLAG:
+            if record.system_prompt_file_text is not None:
+                found = record.system_prompt_file_text
+            else:
+                found = read_system_prompt_file(value, cwd=record.cwd)
+        else:
+            found = value
         found_flag = flag
     if found is None:
         raise CliContractError(
@@ -1150,6 +1246,8 @@ def _reject_canary_leak(
         record.cwd,
         *_decoded_stdin_strings(record.stdin),
     ]
+    if record.system_prompt_file_text is not None:
+        haystacks.append(record.system_prompt_file_text)
     blob = "\n".join(haystacks)
     for needle in canary_needles(canaries):
         if needle in blob:

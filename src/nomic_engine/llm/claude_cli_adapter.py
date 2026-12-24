@@ -62,6 +62,7 @@ CLAUDE_VALUELESS_FLAGS: frozenset[str] = frozenset(
 CLAUDE_VALUED_FLAGS: frozenset[str] = frozenset(
     {
         "--system-prompt",
+        "--system-prompt-file",
         "--output-format",
         "--tools",
         "--disallowed-tools",
@@ -71,6 +72,7 @@ CLAUDE_VALUED_FLAGS: frozenset[str] = frozenset(
         "--model",
     }
 )
+SYSTEM_PROMPT_FILENAME = "nomic-system-prompt.txt"
 CLAUDE_DOCUMENTED_FLAGS: frozenset[str] = (
     CLAUDE_VALUELESS_FLAGS | CLAUDE_VALUED_FLAGS
 )
@@ -231,6 +233,7 @@ class ClaudeCliAdapter:
                 require_shared_disablement=False,
                 extra_validate=self._validate_claude_record,
                 isolation_env=_claude_isolation_env,
+                isolation_prepare=_prepare_claude_system_prompt_file,
                 permit_explicit_provider_fake=True,
             )
             record = runner.invoke(messages, cancel_event=cancel_event)
@@ -384,6 +387,33 @@ def _claude_isolation_env(isolation: IsolatedInvocation) -> dict[str, str]:
     env = dict(CLAUDE_DISABLE_ENV)
     env["CLAUDE_CONFIG_DIR"] = str(isolation.home / ".claude-config")
     return env
+
+
+def _prepare_claude_system_prompt_file(
+    argv: list[str],
+    isolation: IsolatedInvocation,
+) -> list[str]:
+    """Write the system prompt into the isolated cwd and pass the file.
+
+    Linux limits one argv token to 128 KiB. The Nomic system prompt
+    carries the ruleset and can grow past that, so the launch uses
+    documented ``--system-prompt-file`` instead of ``--system-prompt``.
+    """
+    rewritten = list(argv)
+    try:
+        flag_at = rewritten.index("--system-prompt")
+    except ValueError as exc:
+        raise CliContractError(
+            "planned Claude invocation is missing --system-prompt"
+        ) from exc
+    if flag_at + 1 >= len(rewritten):
+        raise CliContractError("--system-prompt is missing its value")
+    system_value = rewritten[flag_at + 1]
+    prompt_path = isolation.cwd / SYSTEM_PROMPT_FILENAME
+    prompt_path.write_text(system_value, encoding="utf-8")
+    rewritten[flag_at] = "--system-prompt-file"
+    rewritten[flag_at + 1] = str(prompt_path)
+    return rewritten
 
 
 def _require_claude_disablement(record: CliInvocationRecord) -> None:

@@ -275,8 +275,10 @@ def test_prompt_bytes_match_anthropic_api_path(
     record = _adapter(tmp_path).invoke(messages)
     assert_claude_prompt_fidelity(record, messages)
     system, api_messages = _capture_anthropic_input(monkeypatch, messages)
-    system_at = record.argv.index("--system-prompt")
-    assert record.argv[system_at + 1] == (system or "")
+    system_at = record.argv.index("--system-prompt-file")
+    assert Path(record.argv[system_at + 1]).name == "nomic-system-prompt.txt"
+    assert "--system-prompt" not in record.argv
+    assert record.system_prompt_file_text == (system or "")
     prompt = json.loads(record.stdin)
     assert prompt == api_messages
     reconstructed = [{"role": "system", "content": system or ""}]
@@ -486,6 +488,21 @@ def test_claude_cache_tokens_count_toward_usage() -> None:
         '"cache_creation_input_tokens":-1,'
         '"output_tokens":3}}'
     ) == (False, None, None)
+
+
+def test_large_system_prompt_uses_isolated_file(tmp_path: Path) -> None:
+    system = "R" * 140_000
+    messages = [
+        ChatMessage(role="system", content=system),
+        ChatMessage(role="user", content="Hello!"),
+    ]
+    record = _adapter(tmp_path).invoke(messages)
+    assert_claude_prompt_fidelity(record, messages)
+    assert "--system-prompt-file" in record.argv
+    assert "--system-prompt" not in record.argv
+    assert record.system_prompt_file_text == system
+    assert all(len(token.encode("utf-8")) < 100_000 for token in record.argv)
+    assert not Path(record.cwd).exists()
 
 
 def test_claude_code_simple_env_is_refused(tmp_path: Path) -> None:

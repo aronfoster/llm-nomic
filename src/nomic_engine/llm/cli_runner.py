@@ -38,6 +38,7 @@ from .cli_contract import (
     CliInvocationRecord,
     api_path_input_from_messages,
     assert_prompt_fidelity,
+    attach_system_prompt_file_text,
     parse_cli_usage,
     plan_shared_invocation,
     validate_invocation,
@@ -52,7 +53,12 @@ InvocationPlanner = Callable[
     [ApiPathInput, Sequence[str]], tuple[list[str], str]
 ]
 IsolationEnvBuilder = Callable[[IsolatedInvocation], Mapping[str, str]]
+IsolationPrepare = Callable[[list[str], IsolatedInvocation], list[str]]
 RecordValidator = Callable[[CliInvocationRecord], None]
+
+# Linux MAX_ARG_STRLEN is 32 pages (128 KiB). Keep a margin so a long
+# argv token fails as a contract error instead of a raw OSError.
+_MAX_ARGV_TOKEN_BYTES = 100_000
 
 # Basenames that would be a real provider CLI. The P0b.1 harness
 # must not execute them.
@@ -105,6 +111,7 @@ class OfflineCliRunner:
         require_shared_disablement: bool = True,
         extra_validate: RecordValidator | None = None,
         isolation_env: IsolationEnvBuilder | None = None,
+        isolation_prepare: IsolationPrepare | None = None,
         permit_explicit_provider_fake: bool = False,
     ) -> None:
         if not executable_argv:
@@ -137,6 +144,7 @@ class OfflineCliRunner:
         self._require_shared_disablement = require_shared_disablement
         self._extra_validate = extra_validate
         self._isolation_env = isolation_env
+        self._isolation_prepare = isolation_prepare
 
     def invoke(
         self,
@@ -193,6 +201,9 @@ class OfflineCliRunner:
         process: subprocess.Popen[bytes] | None = None
         pgid: int | None = None
         try:
+            if self._isolation_prepare is not None:
+                argv = self._isolation_prepare(argv, isolation)
+            _reject_oversized_argv(argv)
             invocation_id = uuid.uuid4().hex
             record_path = isolation.cwd / f"cli-record-{invocation_id}.json"
             extra_env = dict(self._extra_env)
@@ -205,27 +216,34 @@ class OfflineCliRunner:
                 extra_env=extra_env,
             )
             started_at = _utc_timestamp()
-            planned = CliInvocationRecord(
-                argv=argv,
-                cwd=str(isolation.cwd),
-                env=env,
-                stdin=stdin,
-                pid=1,
-                invocation_id=invocation_id,
-                started_at=started_at,
+            planned = attach_system_prompt_file_text(
+                CliInvocationRecord(
+                    argv=argv,
+                    cwd=str(isolation.cwd),
+                    env=env,
+                    stdin=stdin,
+                    pid=1,
+                    invocation_id=invocation_id,
+                    started_at=started_at,
+                ),
+                valueless_flags=self._valueless_flags,
+                valued_flags=self._valued_flags,
             )
             self._validate_record(planned, isolation)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
 
-            process = subprocess.Popen(
-                argv,
-                cwd=str(isolation.cwd),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    cwd=str(isolation.cwd),
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise CliContractError("offline CLI launch failed") from exc
             launched.value = True
             pgid = process.pid
             try:
@@ -247,11 +265,15 @@ class OfflineCliRunner:
                     "offline CLI stub exited "
                     f"{process.returncode}: {stderr.strip()}"
                 )
-            record = _load_child_record(
-                record_path,
-                fallback_pid=process.pid,
-                invocation_id=invocation_id,
-                started_at=started_at,
+            record = attach_system_prompt_file_text(
+                _load_child_record(
+                    record_path,
+                    fallback_pid=process.pid,
+                    invocation_id=invocation_id,
+                    started_at=started_at,
+                ),
+                valueless_flags=self._valueless_flags,
+                valued_flags=self._valued_flags,
             )
             if record.pid != process.pid:
                 raise CliContractError(
@@ -310,6 +332,15 @@ class OfflineCliRunner:
         )
         if self._extra_validate is not None:
             self._extra_validate(record)
+
+
+def _reject_oversized_argv(argv: Sequence[str]) -> None:
+    """Refuse an argv token that would exceed the Linux argument limit."""
+    for token in argv:
+        if len(token.encode("utf-8")) > _MAX_ARGV_TOKEN_BYTES:
+            raise CliContractError(
+                "CLI argument exceeds the platform argument-length limit"
+            )
 
 
 def _absolute_if_exists(token: str) -> str:

@@ -173,7 +173,7 @@ Documented invocation flags:
 - valueless: `--print` / `-p`, `--no-session-persistence`,
   `--strict-mcp-config`, `--restricted`, `--no-chrome`,
   `--disable-slash-commands`
-- valued: `--system-prompt`, `--output-format json`, `--tools ""`,
+- valued: `--system-prompt-file`, `--output-format json`, `--tools ""`,
   `--disallowed-tools *` and `mcp__*`, `--max-turns 1`,
   `--permission-prompts none`, optional `--model`
 
@@ -183,8 +183,14 @@ a following `--mcp-config` or `--resume` stays visible and fails.
 requires an API key.
 
 Stdin is the same JSON prompt-message list as the shared harness.
-`--system-prompt` carries the joined Anthropic `system` text. The
-recorded bytes are compared with the API-path fixture.
+The joined Anthropic `system` text is written to
+`nomic-system-prompt.txt` in the isolated cwd and passed with
+documented `--system-prompt-file`. That avoids the Linux 128 KiB
+argv-token limit when the Nomic ruleset grows. The runner captures
+the file contents on the invocation record before the isolated
+directory is removed, and those bytes are compared with the
+API-path fixture. A remaining argv token over 100,000 bytes fails
+as a `CliContractError` instead of a raw `OSError`.
 
 Each call still gets a fresh isolated cwd and HOME. The child env
 sets `CLAUDE_CONFIG_DIR` under that HOME, plus documented
@@ -211,3 +217,22 @@ The invocation record remains engine-side evidence. These tests do
 not prove that a live Claude CLI honors `--tools ""`,
 `--strict-mcp-config`, `--restricted`, isolated HOME, or the usage
 JSON shape.
+
+The current Claude Code CLI reference lists `--restricted`,
+`--permission-prompts none`, and `--system-prompt-file`. The current
+environment-variable reference lists
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS` and
+`CLAUDE_CODE_SKIP_PROMPT_HISTORY`. A live trial still has to confirm
+those names against the installed `claude --help` and environment
+docs, because an unknown option fails at launch. This packet does
+not run a real `claude` binary.
+
+A live subscription login stores credentials under the real Claude
+config directory. Each isolated call sets `HOME` and
+`CLAUDE_CONFIG_DIR` to a fresh tree, so a later live trial needs an
+explicit credential handoff into that isolated directory. This
+offline packet does not copy credentials.
+
+PR #170 is still open and rewrites the same shared flag-arity and
+runner hooks. Whichever adapter merges second has to be reworked
+onto the other's design.
