@@ -38,11 +38,13 @@ from .cli_contract import (
     CliInvocationRecord,
     api_path_input_from_messages,
     assert_prompt_fidelity,
+    attach_system_prompt_file_text,
     parse_cli_usage,
     plan_shared_invocation,
     validate_invocation,
 )
 from .cli_isolation import (
+    IsolatedInvocation,
     PlantedCanary,
     assert_isolated_directories_clean,
     create_isolated_invocation,
@@ -86,6 +88,8 @@ InvocationValidator = Callable[
     [CliInvocationRecord, Sequence[PlantedCanary]], None
 ]
 PromptFidelityCheck = Callable[[CliInvocationRecord, ApiPathInput], None]
+IsolationEnvBuilder = Callable[[IsolatedInvocation], Mapping[str, str]]
+IsolationPrepare = Callable[[list[str], IsolatedInvocation], list[str]]
 
 
 class OfflineCliRunner:
@@ -104,6 +108,9 @@ class OfflineCliRunner:
         plan_invocation: InvocationPlanner | None = None,
         validate_record: InvocationValidator | None = None,
         check_prompt_fidelity: PromptFidelityCheck | None = None,
+        isolation_env: IsolationEnvBuilder | None = None,
+        isolation_prepare: IsolationPrepare | None = None,
+        system_prompt_valueless_flags: frozenset[str] | None = None,
     ) -> None:
         if not executable_argv:
             raise CliContractError("executable argv must not be empty")
@@ -128,6 +135,9 @@ class OfflineCliRunner:
         self._check_prompt_fidelity = (
             check_prompt_fidelity or assert_prompt_fidelity
         )
+        self._isolation_env = isolation_env
+        self._isolation_prepare = isolation_prepare
+        self._system_prompt_valueless_flags = system_prompt_valueless_flags
 
     def invoke(
         self,
@@ -177,36 +187,47 @@ class OfflineCliRunner:
         process: subprocess.Popen[bytes] | None = None
         pgid: int | None = None
         try:
+            if self._isolation_prepare is not None:
+                argv = self._isolation_prepare(argv, isolation)
             invocation_id = uuid.uuid4().hex
             record_path = isolation.cwd / f"cli-record-{invocation_id}.json"
+            extra_env = dict(self._extra_env)
+            if self._isolation_env is not None:
+                extra_env.update(self._isolation_env(isolation))
             env = _harness_env(
                 record_path=record_path,
                 invocation_id=invocation_id,
                 isolated_home=isolation.home,
-                extra_env=self._extra_env,
+                extra_env=extra_env,
             )
             started_at = _utc_timestamp()
-            planned = CliInvocationRecord(
-                argv=argv,
-                cwd=str(isolation.cwd),
-                env=env,
-                stdin=stdin,
-                pid=1,
-                invocation_id=invocation_id,
-                started_at=started_at,
+            planned = attach_system_prompt_file_text(
+                CliInvocationRecord(
+                    argv=argv,
+                    cwd=str(isolation.cwd),
+                    env=env,
+                    stdin=stdin,
+                    pid=1,
+                    invocation_id=invocation_id,
+                    started_at=started_at,
+                ),
+                valueless_flags=self._system_prompt_valueless_flags,
             )
             self._validate_record(planned, isolation.canaries)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
 
-            process = subprocess.Popen(
-                argv,
-                cwd=str(isolation.cwd),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    cwd=str(isolation.cwd),
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise CliContractError("offline CLI launch failed") from exc
             launched.value = True
             pgid = process.pid
             try:
@@ -228,11 +249,14 @@ class OfflineCliRunner:
                     "offline CLI stub exited "
                     f"{process.returncode}: {stderr.strip()}"
                 )
-            record = _load_child_record(
-                record_path,
-                fallback_pid=process.pid,
-                invocation_id=invocation_id,
-                started_at=started_at,
+            record = attach_system_prompt_file_text(
+                _load_child_record(
+                    record_path,
+                    fallback_pid=process.pid,
+                    invocation_id=invocation_id,
+                    started_at=started_at,
+                ),
+                valueless_flags=self._system_prompt_valueless_flags,
             )
             if record.pid != process.pid:
                 raise CliContractError(
@@ -310,6 +334,58 @@ def _refuse_provider_argv(executable_argv: Sequence[str]) -> None:
             if found is not None:
                 _refuse_provider_binary(found)
                 _refuse_provider_binary(str(Path(found).resolve()))
+
+
+def checked_in_fake_claude_path() -> Path:
+    """Return the checked-in offline Claude fixture path."""
+    from .cli_isolation import repository_root
+
+    return repository_root() / "tests" / "fixtures" / "fake_claude.py"
+
+
+def require_offline_fake_claude(executable: str | Path) -> None:
+    """Refuse a Claude executable whose bytes are not the checked-in fixture.
+
+    A self-declared marker is not enough. The file must match
+    ``tests/fixtures/fake_claude.py`` exactly. ELF or other binaries
+    are refused even when they sit outside PATH.
+    """
+    path = Path(executable)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CliContractError(
+            "claude_cli executable could not be read"
+        ) from exc
+    if data.startswith(b"\x7fELF") or data.startswith(b"MZ"):
+        raise CliContractError("refusing to execute provider binary claude")
+    try:
+        expected = checked_in_fake_claude_path().read_bytes()
+    except OSError as exc:
+        raise CliContractError(
+            "checked-in offline Claude fixture could not be read"
+        ) from exc
+    if data != expected:
+        raise CliContractError(
+            "claude_cli requires the checked-in offline fake fixture; "
+            "a real or altered provider binary is refused"
+        )
+
+
+def materialize_verified_fake_claude(
+    source: str | Path,
+) -> tuple[Path, Path]:
+    """Copy the verified fixture to a private executable for one launch."""
+    import tempfile
+
+    require_offline_fake_claude(source)
+    expected = checked_in_fake_claude_path().read_bytes()
+    root = Path(tempfile.mkdtemp(prefix="llm-nomic-fake-claude-"))
+    destination = root / "claude"
+    destination.write_bytes(expected)
+    destination.chmod(0o755)
+    require_offline_fake_claude(destination)
+    return root, destination
 
 
 def _refuse_provider_binary(executable: str) -> None:

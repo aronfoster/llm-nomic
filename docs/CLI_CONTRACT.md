@@ -161,6 +161,93 @@ a following `--mcp`, `--resume`, or tool flag. Adapters must declare
 arity for every documented flag they add. A documented flag with no
 declared arity fails the contract.
 
+## P0d.1 Claude Code adapter (disabled by default)
+
+`ClaudeCliAdapter` plans one documented `claude --print` invocation
+per call against this contract. The adapter is disabled by default.
+`create_api_client` refuses provider `claude_cli`, and `models.yml`
+does not list it, so the default game path cannot select it.
+`select_claude_cli_adapter` and `ClaudeCliAdapter` both require
+`enabled=True` and an explicit executable path. Offline tests copy
+`tests/fixtures/fake_claude.py` to a file named `claude`. PATH lookup
+of `claude` is refused. Launch is bound to the checked-in fixture
+bytes: an altered script is refused, and each call executes a private
+verified copy so a later swap of the source file cannot run. Live
+authentication routes are documented only and cannot launch. Credential
+keys are refused and are not left on the invocation record.
+`CLAUDE_CODE_SIMPLE` is refused because it is the environment form of
+`--bare`.
+
+Documented invocation flags:
+
+- valueless: `--print` / `-p`, `--no-session-persistence`,
+  `--strict-mcp-config`, `--restricted`, `--no-chrome`,
+  `--disable-slash-commands`
+- valued: `--system-prompt-file`, `--output-format json`, `--tools ""`,
+  `--disallowed-tools *` and `mcp__*`, `--max-turns 1`,
+  `--permission-prompts none`, optional `--model`
+
+`--print` and `-p` are valueless. Contract walks use that arity, so
+a following `--mcp-config` or `--resume` stays visible and fails.
+`--bare` is not passed: that mode ignores a subscription login and
+requires an API key.
+
+Stdin is the same JSON prompt-message list as the shared harness.
+The joined Anthropic `system` text is written to
+`nomic-system-prompt.txt` in the isolated cwd and passed with
+documented `--system-prompt-file`. That avoids the Linux 128 KiB
+argv-token limit when the Nomic ruleset grows. The adapter writes and
+the runner reads that file as UTF-8 bytes, so `\n`, CRLF, and bare
+CR stay unchanged. The runner captures those contents on the
+invocation record before the isolated directory is removed, and
+they are compared with the API-path fixture. A launch `OSError`
+is raised as a `CliContractError`.
+
+Each call still gets a fresh isolated cwd and HOME. The child env
+sets `CLAUDE_CONFIG_DIR` under that HOME, plus documented
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`,
+and `CLAUDE_CODE_SKIP_PROMPT_HISTORY`. Isolated directories start
+empty, so `CLAUDE.md`, `AGENTS.md`, and rules directories are not
+present to load.
+
+Documented authentication routes, chosen explicitly, never mixed:
+
+- `claude auth login` (subscription; `ANTHROPIC_API_KEY` must be
+  absent, because `-p` would otherwise bill the API key)
+- `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`
+- explicit `ANTHROPIC_API_KEY`
+
+The offline fake uses none of those secrets. Live routes cannot
+launch in this packet. There is no silent paid fallback and no
+undocumented sign-in. A live trial is an owner decision and is
+outside this packet. Usage parsing adds Anthropic cache write and
+cache read tokens to `input_tokens`. A malformed cache count is
+unavailable, not zero.
+
+The invocation record remains engine-side evidence. These tests do
+not prove that a live Claude CLI honors `--tools ""`,
+`--strict-mcp-config`, `--restricted`, isolated HOME, or the usage
+JSON shape.
+
+The current Claude Code CLI reference lists `--restricted`,
+`--permission-prompts none`, and `--system-prompt-file`. The current
+environment-variable reference lists
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS` and
+`CLAUDE_CODE_SKIP_PROMPT_HISTORY`. A live trial still has to confirm
+those names against the installed `claude --help` and environment
+docs, because an unknown option fails at launch. This packet does
+not run a real `claude` binary.
+
+A live subscription login stores credentials under the real Claude
+config directory. Each isolated call sets `HOME` and
+`CLAUDE_CONFIG_DIR` to a fresh tree, so a later live trial needs an
+explicit credential handoff into that isolated directory. This
+offline packet does not copy credentials.
+
+This adapter uses the shared P0b flag-arity design and the
+`OfflineCliRunner` hooks `plan_invocation` and `validate_record`
+that landed with the Antigravity adapter.
+
 ## Antigravity CLI adapter (P0d.2)
 
 The offline `agy` adapter is disabled by default and is not selected

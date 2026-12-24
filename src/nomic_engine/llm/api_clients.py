@@ -709,6 +709,11 @@ def create_api_client(
         client = AnthropicApiClient(model_config, call_options=options)
     elif model_config.provider == "google":
         client = GoogleApiClient(model_config, call_options=options)
+    elif model_config.provider == "claude_cli":
+        raise ValueError(
+            "Provider claude_cli is disabled by default and is not "
+            "selected by the default game path."
+        )
     elif model_config.provider == "google_agy_cli":
         raise ValueError(
             "Provider google_agy_cli is disabled by default; "

@@ -234,6 +234,10 @@ class CliInvocationRecord(BaseModel):
     usage_available: bool = False
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # Filled by the runner after reading ``--system-prompt-file``.
+    # Isolated directories are removed after the call, so fidelity
+    # checks on the returned record use this captured text.
+    system_prompt_file_text: str | None = None
 
 
 def api_path_input_from_messages(
@@ -470,6 +474,9 @@ def parse_cli_usage(
 
     Missing, non-integer, boolean, or negative counts are unavailable,
     not zero. Explicit zero counts are valid reported usage.
+    Anthropic-style cache write and cache read counts are added to
+    ``input_tokens``. A missing cache count is zero. A malformed cache
+    count makes usage unavailable.
     """
     try:
         payload: Any = json.loads(stdout)
@@ -484,7 +491,16 @@ def parse_cli_usage(
     output_tokens = _usable_usage_count(usage.get("output_tokens"))
     if input_tokens is None or output_tokens is None:
         return False, None, None
-    return True, input_tokens, output_tokens
+    from ..usage_budget import anthropic_prompt_tokens
+
+    prompt_tokens = anthropic_prompt_tokens(
+        input_tokens,
+        usage.get("cache_creation_input_tokens"),
+        usage.get("cache_read_input_tokens"),
+    )
+    if prompt_tokens is None:
+        return False, None, None
+    return True, prompt_tokens, output_tokens
 
 
 def validate_fresh_sequence(
@@ -554,6 +570,92 @@ def validate_fresh_sequence(
                     "sequential calls shared a CLI memory file"
                 )
             memory_files.add(memory_file)
+
+
+def attach_system_prompt_file_text(
+    record: CliInvocationRecord,
+    *,
+    valueless_flags: frozenset[str] | None = None,
+) -> CliInvocationRecord:
+    """Read ``--system-prompt-file`` into the record while the file exists."""
+    path_value = _system_prompt_file_path(
+        record, valueless_flags=valueless_flags
+    )
+    if path_value is None:
+        return record
+    text = read_system_prompt_file(path_value, cwd=record.cwd)
+    return record.model_copy(update={"system_prompt_file_text": text})
+
+
+def read_system_prompt_file(path_value: str, *, cwd: str) -> str:
+    """Return system-prompt file contents from inside the isolated cwd."""
+    path = Path(path_value)
+    if not path.is_absolute():
+        path = Path(cwd) / path
+    try:
+        resolved = path.resolve()
+        cwd_resolved = Path(cwd).resolve()
+    except OSError as exc:
+        raise CliContractError(
+            "system prompt file path could not be resolved"
+        ) from exc
+    if not is_same_or_inside(resolved, cwd_resolved):
+        raise CliContractError(
+            "system prompt file must stay inside the isolated cwd"
+        )
+    if not resolved.is_file():
+        raise CliContractError("system prompt file is missing")
+    try:
+        # Decode bytes directly so CRLF and bare CR stay unchanged.
+        # Path.read_text() applies universal newlines and would make
+        # fidelity reject a prompt the API path still sends as-is.
+        return resolved.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CliContractError("system prompt file could not be read") from exc
+
+
+def _system_prompt_file_path(
+    record: CliInvocationRecord,
+    *,
+    valueless_flags: frozenset[str] | None = None,
+) -> str | None:
+    """Return the ``--system-prompt-file`` path from argv, if present."""
+    found: str | None = None
+    arity = (
+        VALUELESS_FLAGS
+        if valueless_flags is None
+        else VALUELESS_FLAGS | valueless_flags
+    )
+    argv = record.argv
+    index = 1
+    while index < len(argv) and not argv[index].startswith("-"):
+        index += 1
+    while index < len(argv):
+        token = argv[index]
+        if not token.startswith("-"):
+            index += 1
+            continue
+        flag, attached = _split_flag(token)
+        if flag != "--system-prompt-file":
+            if flag in arity or attached is not None:
+                index += 1
+            else:
+                index += 2 if index + 1 < len(argv) else 1
+            continue
+        if attached is not None:
+            value = attached
+            index += 1
+        elif index + 1 >= len(argv):
+            raise CliContractError(f"{flag} is missing its value")
+        else:
+            value = argv[index + 1]
+            index += 2
+        if found is not None:
+            raise CliContractError(
+                "invocation passes --system-prompt-file more than once"
+            )
+        found = value
+    return found
 
 
 def _system_instructions_from_argv(argv: Sequence[str]) -> str:
@@ -1060,6 +1162,8 @@ def _reject_canary_leak(
         record.cwd,
         *_decoded_stdin_strings(record.stdin),
     ]
+    if record.system_prompt_file_text is not None:
+        haystacks.append(record.system_prompt_file_text)
     blob = "\n".join(haystacks)
     for needle in canary_needles(canaries):
         if needle in blob:
