@@ -109,6 +109,8 @@ _DEFAULT_MODEL = "gemini-2.5-flash"
 # the presence of this marker in an arbitrary script.
 OFFLINE_FAKE_AGY_MARKER = "LLM_NOMIC_OFFLINE_FAKE_AGY"
 _PROMPT_FLAGS: tuple[str, ...] = ("-p", "--print", "--prompt")
+# Linux MAX_ARG_STRLEN is 32 pages, including the trailing NUL.
+MAX_AGY_ARGV_TOKEN_BYTES = 32 * 4096 - 1
 
 
 class AgyCliAdapter:
@@ -215,6 +217,7 @@ def plan_agy_invocation(
         "0s",
         *AGY_REQUIRED_DISABLE_FLAGS,
     ]
+    _refuse_oversized_argv(argv)
     return argv, ""
 
 
@@ -321,6 +324,7 @@ def validate_agy_invocation(
             "agy invocation must not send a session prompt on stdin"
         )
     _require_single_prompt_operand(record.argv)
+    _refuse_oversized_argv(record.argv)
     if _flag_value(record.argv, "--output-format") != "json":
         raise CliContractError("agy invocation must use --output-format json")
     if _flag_value(record.argv, "--input-format") != "text":
@@ -446,6 +450,20 @@ def require_offline_fake_agy(executable: str | Path) -> None:
             "agy adapter requires the offline fake fixture; "
             "a real provider binary or host executable is refused"
         )
+
+
+def _refuse_oversized_argv(argv: Sequence[str]) -> None:
+    """Reject an argv token that Linux cannot pass to execve.
+
+    Documented headless `agy` takes the prompt on ``-p``. Stdin
+    ``stream-json`` continues a session, and a prompt file is not a
+    documented flag, so an oversized prompt fails closed here.
+    """
+    for token in argv:
+        if len(token.encode("utf-8")) > MAX_AGY_ARGV_TOKEN_BYTES:
+            raise CliContractError(
+                "agy invocation exceeds the Linux argv token limit"
+            )
 
 
 def _require_single_prompt_operand(argv: Sequence[str]) -> None:

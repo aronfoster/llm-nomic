@@ -182,7 +182,10 @@ agy -p <api-path-json> --output-format json --input-format text
 
 `-p` carries the Google API-path fixture: joined
 `system_instruction` plus the remaining `contents`. Stdin is empty,
-and exactly one prompt operand is allowed.
+and exactly one prompt operand is allowed. Documented headless
+invocation has no prompt-file flag, and stdin `stream-json`
+continues a session, so a prompt that exceeds the Linux argv token
+limit fails with a contract error before launch.
 `--continue`, `--conversation`, `-c`, and `--input-format
 stream-json` are refused. Isolated cwd and HOME keep `GEMINI.md`,
 `AGENTS.md`, and rules directories out of the launch directories.

@@ -252,6 +252,24 @@ def test_prompt_bytes_match_google_api_path(
     )
 
 
+def test_oversized_prompt_fails_before_launch() -> None:
+    adapter = AgyCliAdapter(_offline_fake_agy(), enabled=True)
+    ok = adapter.invoke(
+        [
+            ChatMessage(role="system", content="You are a Nomic player."),
+            ChatMessage(role="user", content="x" * 100_000),
+        ]
+    )
+    assert ok.usage_available is True
+    with pytest.raises(CliContractError, match="argv token limit"):
+        adapter.invoke(
+            [
+                ChatMessage(role="system", content="You are a Nomic player."),
+                ChatMessage(role="user", content="x" * 140_000),
+            ]
+        )
+
+
 def test_missing_usage_is_unavailable_and_stops_next_call(
     tmp_path: Path,
 ) -> None:
