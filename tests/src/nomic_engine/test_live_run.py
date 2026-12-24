@@ -123,6 +123,7 @@ def test_dry_run_creates_nothing(
     assert "Dry run: nothing was created" in out
     assert "signed in      : NO" in out
     assert "store=false, stream=true" in out
+    assert "players        : Ada, Grace + LLM judge" in out
     assert not (tmp_path / "games").exists()
     assert not responses.bodies
 
@@ -152,7 +153,9 @@ def test_status_reports_sign_in(tmp_path: Path, capsys: Any) -> None:
 
 
 def test_bounded_game_runs_on_the_plan_client(
-    tmp_path: Path, responses: FakeResponses, capsys: Any
+    tmp_path: Path,
+    responses: FakeResponses,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     cred = _signed_in(tmp_path / "cfg")
     code = live_run.main(_args(tmp_path, "--turns", "2", "--max-calls", "200"))
@@ -173,6 +176,8 @@ def test_bounded_game_runs_on_the_plan_client(
     config = (games[0] / "config.yml").read_text(encoding="utf-8")
     assert "max_calls_per_game: 200" in config
     assert "max_total_tokens_per_game: 200000" in config
+    assert state.turn_order == ["Ada", "Grace"]
+    assert "Ada, Grace + LLM judge" in capsys.readouterr().out
     usage = (games[0] / "token_usage.jsonl").read_text(encoding="utf-8")
     first = json.loads(usage.splitlines()[0])
     assert first["provider"] == "openai_chatgpt_plan"
@@ -635,3 +640,248 @@ def test_concurrent_bounded_calls_share_one_rotation(tmp_path: Path) -> None:
         "refresh_token"
     ) == 1
     assert bearers == [f"Bearer {saved.access_token}"] * 2
+
+
+def _game_dirs(tmp_path: Path) -> list[Path]:
+    games = tmp_path / "games"
+    if not games.exists():
+        return []
+    return sorted(path for path in games.iterdir() if path.is_dir())
+
+
+def test_default_roster_is_ada_and_grace(tmp_path: Path) -> None:
+    args = live_run.build_parser().parse_args(_args(tmp_path, "--dry-run"))
+    store = live_run._store(args)
+    plan = live_run.resolve_plan(args, store)
+    assert not isinstance(plan, str)
+    assert plan.players == ("Ada", "Grace")
+    assert live_run.PLAYER_NAMES == ("Ada", "Grace")
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--players", "3"], ("Ada", "Grace", "Alan")),
+        (
+            ["--players", "4"],
+            ("Ada", "Grace", "Alan", "Katherine"),
+        ),
+        (
+            ["--players", "9"],
+            (
+                "Ada",
+                "Grace",
+                "Alan",
+                "Katherine",
+                "Edsger",
+                "Barbara",
+                "Donald",
+                "Margaret",
+                "Player 9",
+            ),
+        ),
+        (
+            ["--player-names", "Ada,Grace,Alan,Katherine"],
+            ("Ada", "Grace", "Alan", "Katherine"),
+        ),
+        (
+            ["--player-names", " Ada, Grace , Alan "],
+            ("Ada", "Grace", "Alan"),
+        ),
+        (
+            ["--players", "3", "--player-names", "Tim,Frances,Radia"],
+            ("Tim", "Frances", "Radia"),
+        ),
+    ],
+)
+def test_player_flags_resolve_roster(
+    tmp_path: Path, flags: list[str], expected: tuple[str, ...]
+) -> None:
+    args = live_run.build_parser().parse_args(_args(tmp_path, *flags))
+    assert live_run.resolve_players(args) == expected
+
+
+def test_accepted_player_names_resolve_inside_memories(tmp_path: Path) -> None:
+    from src.nomic_engine.memory.memory_manager import MemoryManager
+
+    args = live_run.build_parser().parse_args(
+        _args(tmp_path, "--player-names", "Ada Lovelace,Grace Hopper")
+    )
+    names = live_run.resolve_players(args)
+    assert names == ("Ada Lovelace", "Grace Hopper")
+    memories = tmp_path / "memories"
+    manager = MemoryManager(tmp_path, 100)
+    for name in names:
+        path = manager.get_memory_path(name)
+        assert path.parent == memories
+        assert path.name == f"{name}_MEMORY.md"
+        assert path.resolve().is_relative_to(memories.resolve())
+
+
+@pytest.mark.parametrize(
+    ("flags", "snippet"),
+    [
+        (["--players", "1"], "--players must be at least 2"),
+        (["--players", "0"], "--players must be at least 2"),
+        (["--player-names", "Ada"], "at least 2 players are required"),
+        (["--player-names", "Ada,"], "player names must not be empty"),
+        (["--player-names", "Ada,  "], "player names must not be empty"),
+        (["--player-names", "   "], "player names must not be empty"),
+        (
+            ["--player-names", "Ada,ada"],
+            "duplicate player name",
+        ),
+        (
+            ["--player-names", "Ada,Judge"],
+            "reserved",
+        ),
+        (
+            ["--player-names", "Alice/Bob,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "../escape,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", r"Alice\Bob,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", ".,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "..,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", ".Ada,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "Ada.,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "Ada\nBob,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "Ada:Grace,Alan"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--players", "3", "--player-names", "Ada,Grace"],
+            "--players 3 does not match 2 names in --player-names",
+        ),
+    ],
+)
+def test_player_flag_validation_errors(
+    tmp_path: Path,
+    flags: list[str],
+    snippet: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert live_run.main(_args(tmp_path, *flags)) == live_run.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert snippet in err
+    assert err.startswith("refused:")
+    assert _game_dirs(tmp_path) == []
+
+
+def test_dry_run_prints_selected_players(
+    tmp_path: Path,
+    responses: FakeResponses,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = live_run.main(
+        _args(
+            tmp_path,
+            "--dry-run",
+            "--player-names",
+            "Ada,Grace,Alan,Katherine",
+            "--turns",
+            "4",
+        )
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "players        : Ada, Grace, Alan, Katherine + LLM judge" in out
+    assert "turns          : 4" in out
+    assert "Dry run: nothing was created" in out
+    assert _game_dirs(tmp_path) == []
+    assert not responses.bodies
+
+
+def test_three_player_game_writes_roster_and_archive(
+    tmp_path: Path,
+    responses: FakeResponses,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from src.nomic_engine.archive import export_game, verify_archive
+
+    _signed_in(tmp_path / "cfg")
+    code = live_run.main(
+        _args(tmp_path, "--players", "3", "--turns", "3", "--max-calls", "300")
+    )
+    assert code == 0
+    games = _game_dirs(tmp_path)
+    assert len(games) == 1
+    state = GameState.model_validate_json(
+        (games[0] / "game_state.json").read_text(encoding="utf-8")
+    )
+    assert state.turn_order == ["Ada", "Grace", "Alan"]
+    assert set(state.scores) == {"Ada", "Grace", "Alan"}
+    out = capsys.readouterr().out
+    assert "players        : Ada, Grace, Alan + LLM judge" in out
+    archive = export_game(games[0], tmp_path / "three.lnomic.zip")
+    manifest = verify_archive(archive)
+    players = [
+        participant.name
+        for participant in manifest.participants
+        if participant.role == "player"
+    ]
+    assert players == ["Ada", "Grace", "Alan"]
+    assert any(
+        participant.role == "judge" for participant in manifest.participants
+    )
+
+
+def test_four_player_four_turn_custom_names(
+    tmp_path: Path,
+    responses: FakeResponses,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from src.nomic_engine.archive import export_game, verify_archive
+
+    _signed_in(tmp_path / "cfg")
+    names = "Ada,Grace,Alan,Katherine"
+    code = live_run.main(
+        _args(
+            tmp_path,
+            "--player-names",
+            names,
+            "--turns",
+            "4",
+            "--max-calls",
+            "400",
+        )
+    )
+    assert code == 0
+    games = _game_dirs(tmp_path)
+    assert len(games) == 1
+    state = GameState.model_validate_json(
+        (games[0] / "game_state.json").read_text(encoding="utf-8")
+    )
+    assert state.turn_order == ["Ada", "Grace", "Alan", "Katherine"]
+    out = capsys.readouterr().out
+    assert "Ada, Grace, Alan, Katherine + LLM judge" in out
+    archive = export_game(games[0], tmp_path / "four.lnomic.zip")
+    manifest = verify_archive(archive)
+    players = [
+        participant.name
+        for participant in manifest.participants
+        if participant.role == "player"
+    ]
+    assert players == ["Ada", "Grace", "Alan", "Katherine"]
