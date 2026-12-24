@@ -48,6 +48,11 @@ VALUELESS_FLAGS: frozenset[str] = frozenset(REQUIRED_DISABLE_FLAGS)
 SHARED_DOCUMENTED_FLAGS: frozenset[str] = frozenset(
     {"--system-instructions", *REQUIRED_DISABLE_FLAGS}
 )
+# Valued shared flags. A documented flag that is in neither this set
+# nor ``VALUELESS_FLAGS`` must be declared by the adapter. Treating a
+# valueless flag as valued would consume the next argv token and could
+# hide a following forbidden or capability-enablement flag.
+VALUED_FLAGS: frozenset[str] = frozenset({"--system-instructions"})
 
 # Harness env that records the same disablement as the argv flags.
 REQUIRED_DISABLE_ENV: dict[str, str] = {
@@ -95,6 +100,7 @@ FORBIDDEN_FLAGS: frozenset[str] = frozenset(
     {
         "--resume",
         "--continue",
+        "--conversation",
         "--session",
         "--session-id",
         "--session_id",
@@ -114,7 +120,7 @@ FORBIDDEN_FLAGS: frozenset[str] = frozenset(
 )
 
 FORBIDDEN_SUBCOMMANDS: frozenset[str] = frozenset(
-    {"resume", "continue", "session"}
+    {"resume", "continue", "session", "mcp", "plugin", "plugins"}
 )
 
 FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset(
@@ -325,21 +331,42 @@ def validate_invocation(
     record: CliInvocationRecord,
     *,
     documented_flags: frozenset[str] | None = None,
+    valueless_flags: frozenset[str] | None = None,
+    valued_flags: frozenset[str] | None = None,
+    required_disable_flags: Sequence[str] | None = None,
+    extra_forbidden_flags: frozenset[str] | None = None,
+    include_shared_flags: bool = True,
     repo_root: Path | None = None,
     caller_home: Path | None = None,
     canaries: Sequence[PlantedCanary] = (),
 ) -> None:
     """Reject session, isolation, canary, or undocumented invocations."""
-    allowed = (
-        SHARED_DOCUMENTED_FLAGS
-        if documented_flags is None
-        else SHARED_DOCUMENTED_FLAGS | documented_flags
+    allowed = _allowed_documented_flags(
+        documented_flags, include_shared_flags=include_shared_flags
     )
-    _reject_capability_enablement_argv(record.argv)
-    _reject_forbidden_argv(record.argv, allowed)
+    arity_valueless, arity_valued = _resolved_flag_arity(
+        allowed,
+        valueless_flags=valueless_flags,
+        valued_flags=valued_flags,
+        include_shared_flags=include_shared_flags,
+    )
+    _reject_capability_enablement_argv(
+        record.argv, valueless_flags=arity_valueless
+    )
+    _reject_forbidden_argv(
+        record.argv,
+        allowed,
+        valueless_flags=arity_valueless,
+        valued_flags=arity_valued,
+        extra_forbidden_flags=extra_forbidden_flags or frozenset(),
+    )
     _reject_forbidden_env(record.env)
     _reject_forbidden_stdin(record.stdin)
-    validate_capability_disablement(record)
+    validate_capability_disablement(
+        record,
+        required_disable_flags=required_disable_flags,
+        valueless_flags=arity_valueless,
+    )
     if not record.invocation_id.strip():
         raise CliContractError("invocation_id must be a non-empty string")
     validate_context_isolation(
@@ -395,18 +422,31 @@ def validate_context_isolation(
     _reject_canary_leak(record, canaries)
 
 
-def validate_capability_disablement(record: CliInvocationRecord) -> None:
+def validate_capability_disablement(
+    record: CliInvocationRecord,
+    *,
+    required_disable_flags: Sequence[str] | None = None,
+    valueless_flags: frozenset[str] | None = None,
+) -> None:
     """Reject an invocation that enables or omits capability disablement.
 
     Tools, MCP servers, hooks, and web access must be disabled on argv
     and in the recorded environment. Enablement flags, env keys, or
     stdin fields fail even when a disable switch is also present.
+    Flag arity is enforced so a valueless switch cannot hide a later
+    enablement flag by consuming it as a value.
     """
-    _reject_capability_enablement_argv(record.argv)
+    arity = VALUELESS_FLAGS if valueless_flags is None else valueless_flags
+    required = (
+        REQUIRED_DISABLE_FLAGS
+        if required_disable_flags is None
+        else tuple(required_disable_flags)
+    )
+    _reject_capability_enablement_argv(record.argv, valueless_flags=arity)
     _reject_capability_enablement_env(record.env)
     _reject_capability_enablement_stdin(record.stdin)
-    present = _valueless_flags_in_argv(record.argv)
-    for flag in REQUIRED_DISABLE_FLAGS:
+    present = _valueless_flags_in_argv(record.argv, valueless_flags=arity)
+    for flag in required:
         if flag not in present:
             raise CliContractError(
                 f"invocation omits required disablement flag {flag}"
@@ -451,6 +491,11 @@ def validate_fresh_sequence(
     records: Sequence[CliInvocationRecord],
     *,
     documented_flags: frozenset[str] | None = None,
+    valueless_flags: frozenset[str] | None = None,
+    valued_flags: frozenset[str] | None = None,
+    required_disable_flags: Sequence[str] | None = None,
+    extra_forbidden_flags: frozenset[str] | None = None,
+    include_shared_flags: bool = True,
     repo_root: Path | None = None,
     caller_home: Path | None = None,
     canaries: Sequence[PlantedCanary] = (),
@@ -470,6 +515,11 @@ def validate_fresh_sequence(
         validate_invocation(
             record,
             documented_flags=documented_flags,
+            valueless_flags=valueless_flags,
+            valued_flags=valued_flags,
+            required_disable_flags=required_disable_flags,
+            extra_forbidden_flags=extra_forbidden_flags,
+            include_shared_flags=include_shared_flags,
             repo_root=repo_root,
             caller_home=caller_home,
             canaries=canaries,
@@ -608,13 +658,65 @@ def _reconstruct_messages(
     return tuple(reconstructed)
 
 
+def _allowed_documented_flags(
+    documented_flags: frozenset[str] | None,
+    *,
+    include_shared_flags: bool,
+) -> frozenset[str]:
+    """Return the documented flag set for this invocation."""
+    if documented_flags is None:
+        return SHARED_DOCUMENTED_FLAGS
+    if include_shared_flags:
+        return SHARED_DOCUMENTED_FLAGS | documented_flags
+    return documented_flags
+
+
+def _resolved_flag_arity(
+    documented_flags: frozenset[str],
+    *,
+    valueless_flags: frozenset[str] | None,
+    valued_flags: frozenset[str] | None,
+    include_shared_flags: bool,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return valueless and valued flag sets, requiring declared arity.
+
+    Every documented flag must have a known arity. A valueless adapter
+    flag that is omitted from ``valueless_flags`` would otherwise be
+    treated as valued and could hide the following argv token.
+    """
+    resolved_valueless = (
+        VALUELESS_FLAGS if include_shared_flags else frozenset()
+    )
+    resolved_valued = VALUED_FLAGS if include_shared_flags else frozenset()
+    if valueless_flags is not None:
+        resolved_valueless = resolved_valueless | valueless_flags
+    if valued_flags is not None:
+        resolved_valued = resolved_valued | valued_flags
+    overlap = resolved_valueless & resolved_valued
+    if overlap:
+        flag = sorted(overlap)[0]
+        raise CliContractError(f"{flag} cannot be both valued and valueless")
+    missing = documented_flags - resolved_valueless - resolved_valued
+    if missing:
+        flag = sorted(missing)[0]
+        raise CliContractError(
+            f"documented flag {flag} is missing a declared arity"
+        )
+    return resolved_valueless, resolved_valued
+
+
 def _reject_forbidden_argv(
     argv: Sequence[str],
     documented_flags: frozenset[str],
+    *,
+    valueless_flags: frozenset[str],
+    valued_flags: frozenset[str],
+    extra_forbidden_flags: frozenset[str],
 ) -> None:
     """Reject resume/session/memory flags and undocumented switches."""
     if not argv:
         raise CliContractError("argv must not be empty")
+    forbidden = FORBIDDEN_FLAGS | extra_forbidden_flags
     index = 1
     # argv[0] is the executable. A script path may follow as a
     # positional argument before the first flag.
@@ -633,17 +735,21 @@ def _reject_forbidden_argv(
             )
         flag, attached = _split_flag(token)
         lowered = flag.lower()
-        if lowered in FORBIDDEN_FLAGS or flag in FORBIDDEN_FLAGS:
+        if lowered in forbidden or flag in forbidden:
             raise CliContractError(f"invocation passes forbidden flag {flag}")
         if flag not in documented_flags:
             raise CliContractError(f"undocumented invocation flag {flag}")
-        if flag in VALUELESS_FLAGS:
+        if flag in valueless_flags:
             if attached is not None:
                 raise CliContractError(
                     f"{flag} must not take a value; disablement is the flag"
                 )
             index += 1
             continue
+        if flag not in valued_flags:
+            raise CliContractError(
+                f"documented flag {flag} is missing a declared arity"
+            )
         if attached is None:
             if index + 1 >= len(argv):
                 raise CliContractError(f"{flag} is missing its value")
@@ -726,6 +832,7 @@ def _session_ids_in_record(record: CliInvocationRecord) -> set[str]:
             "--chat-id",
             "--chat_id",
             "--resume",
+            "--conversation",
         }:
             if attached is not None:
                 found.add(attached)
@@ -798,8 +905,11 @@ def _session_ids_in_payload(payload: Any) -> set[str]:
 
 def _iter_argv_flags(
     argv: Sequence[str],
+    *,
+    valueless_flags: frozenset[str] | None = None,
 ) -> Iterator[tuple[str, str | None]]:
     """Yield option flags, skipping values that belong to valued flags."""
+    arity = VALUELESS_FLAGS if valueless_flags is None else valueless_flags
     if not argv:
         return
     index = 1
@@ -812,24 +922,35 @@ def _iter_argv_flags(
             continue
         flag, attached = _split_flag(token)
         yield flag, attached
-        if flag in VALUELESS_FLAGS or attached is not None:
+        if flag in arity or attached is not None:
             index += 1
         else:
             index += 2 if index + 1 < len(argv) else 1
 
 
-def _valueless_flags_in_argv(argv: Sequence[str]) -> set[str]:
+def _valueless_flags_in_argv(
+    argv: Sequence[str],
+    *,
+    valueless_flags: frozenset[str] | None = None,
+) -> set[str]:
     """Collect valueless documented flags present on argv."""
+    arity = VALUELESS_FLAGS if valueless_flags is None else valueless_flags
     found: set[str] = set()
-    for flag, attached in _iter_argv_flags(argv):
-        if flag in VALUELESS_FLAGS and attached is None:
+    for flag, attached in _iter_argv_flags(argv, valueless_flags=arity):
+        if flag in arity and attached is None:
             found.add(flag)
     return found
 
 
-def _reject_capability_enablement_argv(argv: Sequence[str]) -> None:
+def _reject_capability_enablement_argv(
+    argv: Sequence[str],
+    *,
+    valueless_flags: frozenset[str] | None = None,
+) -> None:
     """Reject flags that enable tools, MCP, hooks, web, or host commands."""
-    for flag, _attached in _iter_argv_flags(argv):
+    for flag, _attached in _iter_argv_flags(
+        argv, valueless_flags=valueless_flags
+    ):
         lowered = flag.lower()
         if (
             lowered in CAPABILITY_ENABLE_FLAGS

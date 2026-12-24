@@ -256,6 +256,21 @@ def test_create_api_client_google_returns_google_client(monkeypatch):
     assert isinstance(client, GoogleApiClient)
 
 
+def test_create_api_client_agy_cli_is_disabled_by_default():
+    """The default factory refuses the Antigravity CLI provider."""
+    mock_model_def = ModelDefinition(
+        id="agy-cli",
+        provider="google_agy_cli",
+        api_model_id="gemini-2.5-flash",
+        env_key_name=None,
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        create_api_client(mock_model_def)
+
+    assert "disabled by default" in str(exc_info.value)
+
+
 def test_create_api_client_unknown_provider_raises_error():
     """create_api_client raises ValueError for unknown provider."""
     mock_model_def = ModelDefinition(
