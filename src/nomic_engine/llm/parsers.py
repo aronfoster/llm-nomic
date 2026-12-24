@@ -10,6 +10,7 @@ import logging
 from typing import Any, Literal, TypedDict
 
 from ..judge_contracts import ScoreAdjustment
+from ..rng import MAX_ROLLS_PER_REQUEST, DiceError, parse_expression
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ class ParseJudgeScoreResponse(TypedDict):
 
     private_thoughts: str
     score_adjustments: list[ScoreAdjustment]
+    rolls: list[str]
 
 
 class MaintainStateResponse(TypedDict):
@@ -516,8 +518,14 @@ def parse_judge_veto_response(
 def parse_judge_score_response(
     response_text: str,
     valid_players: list[str],
+    *,
+    allow_roll_requests: bool = True,
 ) -> ParseJudgeScoreResponse:
-    """Parse and validate score adjustments from the Judge LLM."""
+    """Parse and validate score adjustments from the Judge LLM.
+
+    ``rolls`` is optional so older responses that only return
+    ``private_thoughts`` and ``score_adjustments`` still parse.
+    """
 
     cleaned_text = _extract_json_string(response_text)
 
@@ -589,11 +597,59 @@ def parse_judge_score_response(
             ScoreAdjustment(player=player, delta=delta, reason=adj_reason)
         )
 
+    typed_rolls = _parse_score_roll_requests(
+        data.get("rolls", []),
+        allow_roll_requests=allow_roll_requests,
+    )
+    if typed_rolls and typed_adjustments:
+        raise ValueError(
+            "When requesting rolls, score_adjustments must be empty. "
+            "The engine will return the roll results and ask for scores."
+        )
+
     private_thoughts_s: str = data["private_thoughts"]
     return ParseJudgeScoreResponse(
         private_thoughts=private_thoughts_s,
         score_adjustments=typed_adjustments,
+        rolls=typed_rolls,
     )
+
+
+def _parse_score_roll_requests(
+    rolls_raw: object,
+    *,
+    allow_roll_requests: bool,
+) -> list[str]:
+    """Validate optional roll-request expressions from a score reply."""
+    if rolls_raw is None:
+        rolls_raw = []
+    if not isinstance(rolls_raw, list):
+        raise ValueError("rolls must be a list of dice expressions.")
+    if len(rolls_raw) > MAX_ROLLS_PER_REQUEST:
+        raise ValueError(
+            "Too many roll expressions: "
+            f"{len(rolls_raw)} exceeds the limit of "
+            f"{MAX_ROLLS_PER_REQUEST}."
+        )
+    typed_rolls: list[str] = []
+    for idx, expr in enumerate(rolls_raw):
+        if not isinstance(expr, str):
+            raise ValueError(
+                f"Roll #{idx + 1} must be a dice expression string."
+            )
+        try:
+            parse_expression(expr)
+        except DiceError as exc:
+            raise ValueError(
+                f"Roll #{idx + 1} is not a valid dice expression: {exc}"
+            ) from exc
+        typed_rolls.append(expr.strip())
+    if typed_rolls and not allow_roll_requests:
+        raise ValueError(
+            "Do not request more rolls after the engine has already "
+            "returned roll results."
+        )
+    return typed_rolls
 
 
 def parse_revision_response(response_text: str) -> RevisionResponse:

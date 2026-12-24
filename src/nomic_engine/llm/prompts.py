@@ -92,9 +92,17 @@ it, the current rules decide whether it is already in effect for this
 scoring step. If no points should change, return an empty list for
 score_adjustments.
 
+If a scoring rule needs a random result, do not invent the number.
+Request engine rolls in "rolls" and leave "score_adjustments" empty.
+The engine will roll and ask you to score from those concrete results.
+Supported expressions include dice notation (1d6, 2d10, 3d6+2),
+inclusive ranges (randint(1, 6), range(1, 10)), and basic arithmetic
+(6 + 1d6). Omit "rolls" or use [] when no random result is needed.
+
 Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
 1. "private_thoughts" (concise reasoning for the log)
 2. "score_adjustments" (list of objects with keys: player, delta, reason)
+3. "rolls" (optional list of expression strings; omit or [] if unused)
 
 Examples:
 {{"private_thoughts": "No scoring rule applies.", "score_adjustments": []}}
@@ -102,6 +110,28 @@ Examples:
   {{"player": "Alice", "delta": 2, "reason": "Rule 202 bonus"}},
   {{"player": "Bob", "delta": -1, "reason": "Rule 204 penalty"}}
 ]}}
+{{"private_thoughts": "Rule 202 needs a d6.", "score_adjustments": [],
+  "rolls": ["1d6"]}}
+
+{json_format_enforcement}
+"""
+
+JUDGE_SCORE_AFTER_ROLLS_TEMPLATE = """Assign score changes for this move.
+
+The proposal **{proposal_outcome}** the vote.
+
+The engine rolled these results. Use the totals below. Do not invent
+different random numbers, and do not request more rolls.
+
+{roll_results}
+
+Base your decision strictly on the current rules, the provided turn
+context, and these roll results. If no points should change, return an
+empty list for score_adjustments.
+
+Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
+1. "private_thoughts" (concise reasoning for the log)
+2. "score_adjustments" (list of objects with keys: player, delta, reason)
 
 {json_format_enforcement}
 """
@@ -289,11 +319,14 @@ This is your FINAL attempt. Output ONLY a valid JSON object with these
 exact keys in order:
 1. "private_thoughts"
 2. "score_adjustments" (list of objects with keys: player, delta, reason)
+3. "rolls" (optional list of dice/range expressions)
 
 Remember:
 - score_adjustments must be a list (can be empty [])
 - Each adjustment needs: player (string), delta (integer), reason (string)
 - Player names must match valid players in the game
+- If you request rolls, score_adjustments must be empty
+- After the engine returns roll results, do not request more rolls
 
 No other text. Just the JSON object:"""
 

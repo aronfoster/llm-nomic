@@ -661,8 +661,8 @@ This is the long-term backlog and TODO scratchpad.
   * Think more about the llm model picker
     * Should we allow custom model config per game (e.g., for new/local models not in `models.yml`)?
     * Shoudl we query provider APIs to get a list of available models?
-  * Add the ability of the scoring judge to use random numbers, which would allow Suber's original rule 202 that used a D6 for scoring
-    * Would be ideal to allow arbitary random ranges and math to enable creative scoring rules (e.g. 6 points plus a random 1-6 points)
+  * ~~Add the ability of the scoring judge to use random numbers, which would allow Suber's original rule 202 that used a D6 for scoring~~ *(LN-33, [#173](https://github.com/aronfoster/llm-nomic/pull/173))*
+    * ~~Would be ideal to allow arbitary random ranges and math to enable creative scoring rules (e.g. 6 points plus a random 1-6 points)~~
   * Rule 113 asserts that players can quit. Right now we assume all players play forever. Should we remove this rule or add a way to quit the game? Need to track turns differently. Could be part of a more dynamic turn handling system.
   * Rule snapshots, memory snapshots, score snapshots for replays
 

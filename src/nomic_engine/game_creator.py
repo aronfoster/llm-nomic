@@ -424,6 +424,7 @@ def create_game_files(
     judge_type: JudgeType,
     judge_model: ModelDefinition | None,
     target_score: int | None,
+    rng_seed: int | None = None,
 ) -> None:
     """
     Generate all required game files in the game directory.
@@ -435,6 +436,8 @@ def create_game_files(
         judge_type: Whether the judge is human or LLM
         judge_model: Model definition for the judge (if LLM)
         target_score: Victory point threshold (None to disable)
+        rng_seed: Optional integer seed for reproducible judge rolls.
+            ``None`` leaves the game unseeded.
     """
     # Create the game directory
     logger.info(f"Creating game directory: {game_dir}")
@@ -448,6 +451,7 @@ def create_game_files(
         judge_type=judge_type,
         judge_model=judge_model,
         target_score=target_score,
+        rng_seed=rng_seed,
     )
     with config_path.open("w", encoding="utf-8") as f:
         # Convert to dict and then to YAML (mode='json' serializes enums)

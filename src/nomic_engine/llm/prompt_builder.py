@@ -19,6 +19,7 @@ from ..data_models import (
     Rule,
     Vote,
 )
+from ..judge_contracts import RollRecord
 from ..utils.flag_schema import (
     FlagSchemaError,
     format_current_flags,
@@ -921,6 +922,35 @@ class PromptBuilder:
         proposal_outcome = "PASSED" if proposal_passed else "FAILED"
         content = prompts.JUDGE_SCORE_TEMPLATE.format(
             proposal_outcome=proposal_outcome,
+            json_format_enforcement=prompts.JSON_FORMAT_ENFORCEMENT,
+        )
+        return ChatMessage(role="user", content=content)
+
+    def build_judge_score_after_rolls_prompt(
+        self,
+        proposal_passed: bool,
+        rolls: list[RollRecord],
+    ) -> ChatMessage:
+        """Build the follow-up score prompt after engine rolls.
+
+        Args:
+            proposal_passed: Whether the proposal passed the vote.
+            rolls: Engine-computed roll records for this scoring step.
+        """
+        proposal_outcome = "PASSED" if proposal_passed else "FAILED"
+        lines: list[str] = []
+        for index, roll in enumerate(rolls, start=1):
+            faces = ", ".join(str(value) for value in roll["values"])
+            if not faces:
+                faces = "(none)"
+            lines.append(
+                f"{index}. {roll['expression']} -> values [{faces}], "
+                f"total {roll['total']}"
+            )
+        roll_results = "\n".join(lines) if lines else "(no rolls)"
+        content = prompts.JUDGE_SCORE_AFTER_ROLLS_TEMPLATE.format(
+            proposal_outcome=proposal_outcome,
+            roll_results=roll_results,
             json_format_enforcement=prompts.JSON_FORMAT_ENFORCEMENT,
         )
         return ChatMessage(role="user", content=content)

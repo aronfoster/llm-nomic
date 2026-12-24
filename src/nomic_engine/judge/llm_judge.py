@@ -9,6 +9,7 @@ from ..data_models import ChatMessage, EngineTuningConfig, ModelDefinition
 from ..judge_contracts import (
     JudgeScoreResponse,
     JudgeVetoResponse,
+    RollRecord,
     StateUpdates,
 )
 from ..llm import (
@@ -20,6 +21,7 @@ from ..llm import (
 from ..llm import prompts as llm_prompts
 from ..llm.api_clients import BudgetedApiClient
 from ..llm.parsers import (
+    ParseJudgeScoreResponse,
     parse_judge_maintain_state_response,
     parse_judge_score_response,
     parse_judge_veto_response,
@@ -27,6 +29,7 @@ from ..llm.parsers import (
 from ..llm.prompt_input_log import PromptCall, log_prompt_input
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
+from ..rng import DiceError, rng_for_game
 from ..usage_budget import (
     LlmCallOptions,
     UsageBudgetExceeded,
@@ -361,12 +364,73 @@ class LLMJudge(BaseJudge):
 
         max_score_retries = self.tuning.max_judge_score_retries
         valid_players = list(game_manager.game_state.scores.keys())
+        data = self._request_score_assessment(
+            valid_players=valid_players,
+            max_score_retries=max_score_retries,
+            allow_roll_requests=True,
+        )
+
+        roll_records: list[RollRecord] = []
+        requested_rolls = data["rolls"]
+        if requested_rolls:
+            roll_records = self._perform_score_rolls(
+                game_manager, proposal, requested_rolls
+            )
+            follow_up = (
+                self.prompt_builder.build_judge_score_after_rolls_prompt(
+                    proposal_passed=proposal_passed,
+                    rolls=roll_records,
+                )
+            )
+            self.turn_history.append(follow_up)
+            data = self._request_score_assessment(
+                valid_players=valid_players,
+                max_score_retries=max_score_retries,
+                allow_roll_requests=False,
+            )
+
+        adjustments = data["score_adjustments"]
+        if not adjustments:
+            logger.info("LLM Judge proposed no score changes this turn.")
+            response: JudgeScoreResponse = {
+                "private_thoughts": data["private_thoughts"],
+                "score_adjustments": [],
+            }
+            if roll_records:
+                response["rolls"] = roll_records
+            return response
+
+        for adj in adjustments:
+            logger.info(
+                "LLM Judge proposed %s %+d points (%s)",
+                adj["player"],
+                adj["delta"],
+                adj["reason"],
+            )
+        scored: JudgeScoreResponse = {
+            "private_thoughts": data["private_thoughts"],
+            "score_adjustments": adjustments,
+        }
+        if roll_records:
+            scored["rolls"] = roll_records
+        return scored
+
+    def _request_score_assessment(
+        self,
+        *,
+        valid_players: list[str],
+        max_score_retries: int,
+        allow_roll_requests: bool,
+    ) -> ParseJudgeScoreResponse:
+        """Run the score retry loop and return the parsed payload."""
         try:
-            data = llm_retry_loop(
+            return llm_retry_loop(
                 history=self.turn_history,
                 api_client=self.api_client,
                 parse_fn=lambda text: parse_judge_score_response(
-                    text, valid_players=valid_players
+                    text,
+                    valid_players=valid_players,
+                    allow_roll_requests=allow_roll_requests,
                 ),
                 max_retries=max_score_retries,
                 retry_template=llm_prompts.JUDGE_SCORE_RETRY_TEMPLATE,
@@ -392,25 +456,46 @@ class LLMJudge(BaseJudge):
                 f"{max_score_retries} attempts."
             )
 
-        adjustments = data["score_adjustments"]
-        if not adjustments:
-            logger.info("LLM Judge proposed no score changes this turn.")
-            return {
-                "private_thoughts": data["private_thoughts"],
-                "score_adjustments": [],
+    def _perform_score_rolls(
+        self,
+        game_manager: "GameManager",
+        proposal: "Proposal",
+        expressions: list[str],
+    ) -> list[RollRecord]:
+        """Evaluate requested roll expressions with the game RNG."""
+        rng = rng_for_game(game_manager)
+        records: list[RollRecord] = []
+        move_number = (
+            game_manager.game_state.move_number
+            if game_manager.game_state is not None
+            else self._current_move_number
+        )
+        for expression in expressions:
+            try:
+                result = rng.roll(expression)
+            except DiceError as exc:
+                raise RuntimeError(
+                    f"Judge requested an invalid roll {expression!r}: {exc}"
+                ) from exc
+            record: RollRecord = {
+                "expression": result.expression,
+                "values": list(result.values),
+                "total": result.total,
+                "move_number": move_number,
+                "proposer": proposal.proposer_name,
             }
-
-        for adj in adjustments:
+            records.append(record)
             logger.info(
-                "LLM Judge proposed %s %+d points (%s)",
-                adj["player"],
-                adj["delta"],
-                adj["reason"],
+                "Engine rolled %s -> values %s, total %d (move %d, %s)",
+                record["expression"],
+                record["values"],
+                record["total"],
+                record["move_number"],
+                record["proposer"],
             )
-        return {
-            "private_thoughts": data["private_thoughts"],
-            "score_adjustments": adjustments,
-        }
+        if game_manager.game_state is not None:
+            game_manager.game_state.rng_state = rng.export_state()
+        return records
 
     def maintain_state(
         self,

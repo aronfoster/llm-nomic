@@ -67,6 +67,24 @@ checks that without trusting the overwritten `game_state.json`.
 **Gap.** None that blocks a review. A per-turn score file would copy
 the transcript. It is deferred.
 
+## RNG rolls
+
+**Where.** When the scoring judge requests a random result, each
+engine-computed roll is written in three places for that move:
+`### RNG Rolls` in `game_transcript.md` (expression, individual
+values, total, move number, and proposer), an `EVENT: rng_roll` line
+in `game_log.jsonl` with the same fields, and the archive copies of
+those two files. The latest RNG stream is `rng_state` in
+`game_state.json`. An optional `rng_seed` in `config.yml` makes a
+new game's rolls reproducible. Games that never request a roll omit
+the transcript section. Saved games from before this facility still
+load: missing `rng_seed` means OS entropy, and missing `rng_state`
+starts a fresh stream.
+
+**Replay.** Read `### RNG Rolls` for the move, then check that the
+score adjustments use those totals. Do not treat a judge-invented
+number as a roll; only engine-recorded results are authoritative.
+
 ## Turn order and proposer
 
 **Where.** `turn_order` and `current_player_name` in
