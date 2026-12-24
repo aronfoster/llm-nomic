@@ -179,6 +179,27 @@ def default_player_roster(count: int) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _unsafe_player_memory_name(name: str) -> bool:
+    """True when *name* cannot be a single file under ``memories/``.
+
+    ``MemoryManager`` writes ``memories/<name>_MEMORY.md`` with no extra
+    sanitizing, so a separator or ``..`` can escape that directory.
+    """
+    if name.startswith(".") or name.endswith(".") or ".." in name:
+        return True
+    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+        return True
+    if any(sep in name for sep in ("/", "\\", ":")):
+        return True
+    filename = f"{name}_MEMORY.md"
+    relative = Path("memories") / filename
+    return (
+        relative.name != filename
+        or relative.parent.as_posix() != "memories"
+        or relative.as_posix() != f"memories/{filename}"
+    )
+
+
 def _validated_player_names(names: Sequence[str]) -> tuple[str, ...] | str:
     cleaned: list[str] = []
     seen: set[str] = set()
@@ -186,6 +207,8 @@ def _validated_player_names(names: Sequence[str]) -> tuple[str, ...] | str:
         name = raw.strip()
         if not name:
             return "player names must not be empty"
+        if _unsafe_player_memory_name(name):
+            return f"player name {name!r} cannot be used as a memory filename"
         if name.lower() == "judge":
             return (
                 f"player name {name!r} is reserved; "

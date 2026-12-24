@@ -113,7 +113,10 @@ If `N` is larger than that roster, the remaining seats are `Player 9`,
 `--player-names` takes a comma-separated list, for example
 `--player-names "Ada,Grace,Alan,Katherine"`. Surrounding whitespace is
 stripped. Names must be non-empty, unique ignoring case, and must not
-be `Judge`. At least two names are required.
+be `Judge`. At least two names are required. A name also cannot contain
+path separators (`/` or `\`), `..`, `:`, or control characters, and
+cannot start or end with `.`, because each player's memory is stored as
+`memories/<name>_MEMORY.md`.
 
 `--players` and `--player-names` may be passed together only when `N`
 equals the number of names. A mismatch is refused. Passing neither flag

@@ -701,6 +701,23 @@ def test_player_flags_resolve_roster(
     assert live_run.resolve_players(args) == expected
 
 
+def test_accepted_player_names_resolve_inside_memories(tmp_path: Path) -> None:
+    from src.nomic_engine.memory.memory_manager import MemoryManager
+
+    args = live_run.build_parser().parse_args(
+        _args(tmp_path, "--player-names", "Ada Lovelace,Grace Hopper")
+    )
+    names = live_run.resolve_players(args)
+    assert names == ("Ada Lovelace", "Grace Hopper")
+    memories = tmp_path / "memories"
+    manager = MemoryManager(tmp_path, 100)
+    for name in names:
+        path = manager.get_memory_path(name)
+        assert path.parent == memories
+        assert path.name == f"{name}_MEMORY.md"
+        assert path.resolve().is_relative_to(memories.resolve())
+
+
 @pytest.mark.parametrize(
     ("flags", "snippet"),
     [
@@ -717,6 +734,42 @@ def test_player_flags_resolve_roster(
         (
             ["--player-names", "Ada,Judge"],
             "reserved",
+        ),
+        (
+            ["--player-names", "Alice/Bob,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "../escape,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", r"Alice\Bob,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", ".,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "..,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", ".Ada,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "Ada.,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "Ada\nBob,Grace"],
+            "cannot be used as a memory filename",
+        ),
+        (
+            ["--player-names", "Ada:Grace,Alan"],
+            "cannot be used as a memory filename",
         ),
         (
             ["--players", "3", "--player-names", "Ada,Grace"],
