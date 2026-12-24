@@ -104,6 +104,16 @@ def _validate_api_key(
         # No network ping and no key. The live entry point checks the
         # ChatGPT sign-in, and create_api_client refuses without it.
         return None
+    elif provider == "claude_cli":
+        return (
+            f"{entity_label}: Provider claude_cli is disabled by "
+            "default and is not on the default game path."
+        )
+    elif provider == "google_agy_cli":
+        return (
+            f"{entity_label}: Provider google_agy_cli is disabled by "
+            "default and is not on the default game path."
+        )
     else:
         return f"{entity_label}: Unknown provider '{provider}'."
 

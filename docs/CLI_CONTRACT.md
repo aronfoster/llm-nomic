@@ -151,6 +151,16 @@ refused. The child environment is an allowlist plus an isolated
 capability-disablement keys. Provider API keys are not copied. The
 real/caller `HOME` is not passed through.
 
+## Flag arity
+
+Every documented flag has a declared arity: valued or valueless.
+Contract checks skip the value of a valued flag and never skip the
+token after a valueless flag. A valueless adapter flag that is
+treated as valued would consume the next argv token and could hide
+a following `--mcp`, `--resume`, or tool flag. Adapters must declare
+arity for every documented flag they add. A documented flag with no
+declared arity fails the contract.
+
 ## P0d.1 Claude Code adapter (disabled by default)
 
 `ClaudeCliAdapter` plans one documented `claude --print` invocation
@@ -190,8 +200,8 @@ argv-token limit when the Nomic ruleset grows. The adapter writes and
 the runner reads that file as UTF-8 bytes, so `\n`, CRLF, and bare
 CR stay unchanged. The runner captures those contents on the
 invocation record before the isolated directory is removed, and
-they are compared with the API-path fixture. A remaining argv token over 100,000 bytes fails
-as a `CliContractError` instead of a raw `OSError`.
+they are compared with the API-path fixture. A launch `OSError`
+is raised as a `CliContractError`.
 
 Each call still gets a fresh isolated cwd and HOME. The child env
 sets `CLAUDE_CONFIG_DIR` under that HOME, plus documented
@@ -234,6 +244,53 @@ config directory. Each isolated call sets `HOME` and
 explicit credential handoff into that isolated directory. This
 offline packet does not copy credentials.
 
-PR #170 is still open and rewrites the same shared flag-arity and
-runner hooks. Whichever adapter merges second has to be reworked
-onto the other's design.
+This adapter uses the shared P0b flag-arity design and the
+`OfflineCliRunner` hooks `plan_invocation` and `validate_record`
+that landed with the Antigravity adapter.
+
+## Antigravity CLI adapter (P0d.2)
+
+The offline `agy` adapter is disabled by default and is not selected
+by `create_api_client` or the default game path. Tests launch
+`tests/fixtures/fake_agy.py`, bound by resolved path identity to
+that checked-in fixture. A marker string in another script is not
+enough. The runner still refuses provider binary names, including
+`agy`. An arbitrary host executable is refused before launch. They
+do not execute a real provider binary and they do not make a live
+or paid model call.
+
+Each call is one fresh headless process:
+
+```
+agy -p <api-path-json> --output-format json --input-format text
+  --model <slug> --settings <deny-tools-mcp-web>
+  --print-timeout 0s --disable-slash-commands --no-server --sandbox
+```
+
+`-p` carries the Google API-path fixture: joined
+`system_instruction` plus the remaining `contents`. Stdin is empty,
+and exactly one prompt operand is allowed. Documented headless
+invocation has no prompt-file flag, and stdin `stream-json`
+continues a session, so a prompt that exceeds the Linux argv token
+limit fails with a contract error before launch.
+`--continue`, `--conversation`, `-c`, and `--input-format
+stream-json` are refused. Isolated cwd and HOME keep `GEMINI.md`,
+`AGENTS.md`, and rules directories out of the launch directories.
+
+Tools, MCP, and web are denied with documented `--settings`
+permission rules (`command(*)`, `read_file(*)`, `write_file(*)`,
+`read_url(*)`, `execute_url(*)`, `mcp(*)`). Hooks are not loaded
+from the isolated HOME or empty cwd. Documented authentication
+routes are `agy login`, `agy login --no-browser`, and
+`agy login --status`. The adapter does not run those commands, does
+not copy credentials, and refuses `GEMINI_API_KEY`,
+`GOOGLE_API_KEY`, and `AGY_ADC_AUTH` so a missing CLI session cannot
+silently fall back to a paid API.
+
+Missing usage is unavailable, not zero, and stops the next call.
+Timeout, cancellation, output caps, and process-group cleanup reuse
+the P0b runner.
+
+These tests prove the engine-side invocation record. They do not
+prove that a live `agy` binary honors isolation, deny rules, or
+usage reporting. A live trial is an owner decision.

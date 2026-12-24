@@ -194,6 +194,11 @@ def test_default_game_path_does_not_select_claude_cli() -> None:
     )
     with pytest.raises(ValueError, match="disabled by default"):
         create_api_client(model)
+    from src.nomic_engine.startup_validation import _validate_api_key
+
+    error = _validate_api_key(model, "model")
+    assert error is not None
+    assert "disabled by default" in error
 
 
 def test_shared_harness_still_refuses_claude_binary() -> None:

@@ -714,6 +714,11 @@ def create_api_client(
             "Provider claude_cli is disabled by default and is not "
             "selected by the default game path."
         )
+    elif model_config.provider == "google_agy_cli":
+        raise ValueError(
+            "Provider google_agy_cli is disabled by default; "
+            "the Antigravity CLI adapter is not on the default game path."
+        )
     elif model_config.provider == "openai_chatgpt_plan":
         if _CHATGPT_PLAN_TOKENS is None:
             raise ValueError(

@@ -26,14 +26,15 @@ from typing import Literal
 from ..data_models import ChatMessage
 from ..usage_budget import UsageBudgetGuard
 from .cli_contract import (
+    FORBIDDEN_ENV_KEYS,
+    FORBIDDEN_FLAGS,
+    FORBIDDEN_SUBCOMMANDS,
     REQUIRED_DISABLE_ENV,
     ApiPathInput,
     CliContractError,
     CliInvocationRecord,
     api_path_input_from_messages,
-    assert_prompt_fidelity,
-    validate_fresh_sequence,
-    validate_invocation,
+    validate_context_isolation,
 )
 from .cli_isolation import IsolatedInvocation, PlantedCanary
 from .cli_runner import (
@@ -226,15 +227,13 @@ class ClaudeCliAdapter:
                 max_stdout_bytes=self._max_stdout_bytes,
                 max_stderr_bytes=self._max_stderr_bytes,
                 usage_guard=self._usage_guard,
-                invocation_planner=self._plan,
-                documented_flags=CLAUDE_DOCUMENTED_FLAGS,
-                valueless_flags=CLAUDE_VALUELESS_FLAGS,
-                valued_flags=CLAUDE_VALUED_FLAGS,
-                require_shared_disablement=False,
-                extra_validate=self._validate_claude_record,
+                refuse_provider_binaries=False,
+                plan_invocation=self._plan,
+                validate_record=self._validate_claude_record,
+                check_prompt_fidelity=self._check_claude_fidelity,
                 isolation_env=_claude_isolation_env,
                 isolation_prepare=_prepare_claude_system_prompt_file,
-                permit_explicit_provider_fake=True,
+                system_prompt_valueless_flags=CLAUDE_VALUELESS_FLAGS,
             )
             record = runner.invoke(messages, cancel_event=cancel_event)
             return _redact_credential_env(record)
@@ -252,8 +251,23 @@ class ClaudeCliAdapter:
             model_id=self._model_id,
         )
 
-    def _validate_claude_record(self, record: CliInvocationRecord) -> None:
-        validate_claude_invocation(record, auth_route=self._auth_route)
+    def _validate_claude_record(
+        self,
+        record: CliInvocationRecord,
+        canaries: Sequence[PlantedCanary],
+    ) -> None:
+        validate_claude_invocation(
+            record,
+            auth_route=self._auth_route,
+            canaries=canaries,
+        )
+
+    def _check_claude_fidelity(
+        self,
+        record: CliInvocationRecord,
+        api_input: ApiPathInput,
+    ) -> None:
+        _assert_claude_api_path(record, api_input)
 
 
 def plan_claude_invocation(
@@ -308,12 +322,13 @@ def validate_claude_invocation(
     canaries: Sequence[PlantedCanary] = (),
 ) -> None:
     """Reject a Claude record that violates the P0b adapter contract."""
-    validate_invocation(
+    if not record.invocation_id.strip():
+        raise CliContractError("invocation_id must be a non-empty string")
+    _reject_undocumented_claude_argv(record.argv)
+    _reject_forbidden_claude_env(record.env)
+    _reject_forbidden_claude_stdin(record.stdin)
+    validate_context_isolation(
         record,
-        documented_flags=CLAUDE_DOCUMENTED_FLAGS,
-        valueless_flags=CLAUDE_VALUELESS_FLAGS,
-        valued_flags=CLAUDE_VALUED_FLAGS,
-        require_shared_disablement=False,
         repo_root=repo_root,
         caller_home=caller_home,
         canaries=canaries,
@@ -346,16 +361,34 @@ def validate_claude_fresh_sequence(
     canaries: Sequence[PlantedCanary] = (),
 ) -> None:
     """Reject sequential Claude calls that share process or session state."""
-    validate_fresh_sequence(
-        records,
-        documented_flags=CLAUDE_DOCUMENTED_FLAGS,
-        valueless_flags=CLAUDE_VALUELESS_FLAGS,
-        valued_flags=CLAUDE_VALUED_FLAGS,
-        require_shared_disablement=False,
-        canaries=canaries,
-    )
+    if len(records) < 2:
+        raise CliContractError(
+            "fresh-sequence check needs at least two invocations"
+        )
+    pids: set[int] = set()
+    invocation_ids: set[str] = set()
+    cwds: set[str] = set()
+    homes: set[str] = set()
     for record in records:
         validate_claude_invocation(record, canaries=canaries)
+        if record.pid in pids:
+            raise CliContractError(
+                "sequential calls reused a process id; each call "
+                "must launch a fresh process"
+            )
+        pids.add(record.pid)
+        if record.invocation_id in invocation_ids:
+            raise CliContractError("sequential calls reused an invocation id")
+        invocation_ids.add(record.invocation_id)
+        if record.cwd in cwds:
+            raise CliContractError(
+                "sequential calls shared a working directory"
+            )
+        cwds.add(record.cwd)
+        home_value = record.env.get("HOME", "")
+        if home_value in homes:
+            raise CliContractError("sequential calls shared a HOME directory")
+        homes.add(home_value)
 
 
 def assert_claude_prompt_fidelity(
@@ -363,13 +396,7 @@ def assert_claude_prompt_fidelity(
     messages: Sequence[ChatMessage],
 ) -> None:
     """Compare a Claude invocation with the API-path fixture."""
-    api_input = api_path_input_from_messages(messages)
-    assert_prompt_fidelity(
-        record,
-        api_input,
-        valueless_flags=CLAUDE_VALUELESS_FLAGS,
-        valued_flags=CLAUDE_VALUED_FLAGS,
-    )
+    _assert_claude_api_path(record, api_path_input_from_messages(messages))
 
 
 def default_game_selects_claude_cli(provider: str) -> bool:
@@ -498,19 +525,184 @@ def _reject_claude_capability_enablement(
         )
 
 
+def _assert_claude_api_path(
+    record: CliInvocationRecord,
+    api_input: ApiPathInput,
+) -> None:
+    """Compare Claude system-file text and stdin with the API-path input."""
+    system = _claude_system_instructions(record)
+    expected_system = api_input.system_instructions or ""
+    if system != expected_system:
+        raise CliContractError(
+            "CLI system instructions do not match the API-path input"
+        )
+    try:
+        payload = json.loads(record.stdin)
+    except json.JSONDecodeError as exc:
+        raise CliContractError(
+            "CLI stdin is not the JSON prompt-message list"
+        ) from exc
+    expected_prompt = [msg.model_dump() for msg in api_input.prompt_messages]
+    if payload != expected_prompt:
+        raise CliContractError("CLI prompt does not match the API-path input")
+
+
+def _claude_system_instructions(record: CliInvocationRecord) -> str:
+    """Return Claude system text from ``--system-prompt-file`` or argv."""
+    found: str | None = None
+    found_flag: str | None = None
+    for flag, value in _claude_flags(record.argv):
+        if flag not in {"--system-prompt", "--system-prompt-file"}:
+            continue
+        if value is None:
+            raise CliContractError(f"{flag} is missing its value")
+        if found is not None:
+            raise CliContractError(
+                f"{found_flag} and {flag} cannot both set system instructions"
+            )
+        if flag == "--system-prompt-file":
+            if record.system_prompt_file_text is None:
+                raise CliContractError("system prompt file is missing")
+            found = record.system_prompt_file_text
+        else:
+            found = value
+        found_flag = flag
+    if found is None:
+        raise CliContractError(
+            "invocation is missing documented --system-prompt-file"
+        )
+    return found
+
+
+def _reject_undocumented_claude_argv(argv: Sequence[str]) -> None:
+    """Reject undocumented, forbidden, or wrongly valued Claude flags."""
+    if not argv:
+        raise CliContractError("argv must not be empty")
+    index = 1
+    while index < len(argv) and not argv[index].startswith("-"):
+        if argv[index].lower() in FORBIDDEN_SUBCOMMANDS:
+            raise CliContractError(
+                f"invocation continues a session via {argv[index]!r}"
+            )
+        index += 1
+    seen_system = False
+    while index < len(argv):
+        token = argv[index]
+        if not token.startswith("-"):
+            raise CliContractError(
+                f"undocumented positional argument {token!r}"
+            )
+        flag, attached = _split_claude_flag(token)
+        if flag.lower() in FORBIDDEN_FLAGS or flag in FORBIDDEN_FLAGS:
+            raise CliContractError(f"invocation passes forbidden flag {flag}")
+        if flag not in CLAUDE_DOCUMENTED_FLAGS:
+            raise CliContractError(f"undocumented invocation flag {flag}")
+        if flag in CLAUDE_VALUELESS_FLAGS:
+            if attached is not None:
+                raise CliContractError(f"{flag} must not take a value")
+            index += 1
+            continue
+        if flag not in CLAUDE_VALUED_FLAGS:
+            raise CliContractError(
+                f"documented flag {flag} is missing a declared arity"
+            )
+        if attached is None:
+            if index + 1 >= len(argv):
+                raise CliContractError(f"{flag} is missing its value")
+            index += 2
+        else:
+            index += 1
+        if flag in {"--system-prompt", "--system-prompt-file"}:
+            if seen_system:
+                raise CliContractError(
+                    "invocation sets system instructions more than once"
+                )
+            seen_system = True
+    if not seen_system:
+        raise CliContractError(
+            "invocation is missing documented --system-prompt-file"
+        )
+
+
+def _reject_forbidden_claude_env(env: Mapping[str, str]) -> None:
+    """Reject session or memory keys in the Claude child environment."""
+    for key, value in env.items():
+        if key.upper() in FORBIDDEN_ENV_KEYS and value:
+            raise CliContractError(
+                f"invocation passes forbidden environment key {key}"
+            )
+
+
+def _reject_forbidden_claude_stdin(stdin: str) -> None:
+    """Reject session fields smuggled through Claude stdin JSON."""
+    try:
+        payload = json.loads(stdin)
+    except json.JSONDecodeError:
+        return
+    _reject_forbidden_claude_payload(payload)
+
+
+def _reject_forbidden_claude_payload(payload: object) -> None:
+    """Walk stdin JSON for session or memory keys."""
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if isinstance(key, str) and key.lower() in {
+                "session_id",
+                "sessionid",
+                "resume",
+                "thread_id",
+                "conversation_id",
+                "chat_id",
+                "memory_file",
+                "cli_memory",
+            }:
+                raise CliContractError(f"stdin passes forbidden field {key}")
+            _reject_forbidden_claude_payload(value)
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            _reject_forbidden_claude_payload(item)
+
+
+def _split_claude_flag(token: str) -> tuple[str, str | None]:
+    """Split ``--flag=value`` into the flag and optional attached value."""
+    if token.startswith("--") and "=" in token:
+        flag, value = token.split("=", 1)
+        return flag, value
+    return token, None
+
+
 def _claude_flags(
     argv: Sequence[str],
 ) -> list[tuple[str, str | None]]:
     """Walk Claude argv using the adapter's declared flag arity."""
-    from .cli_contract import iter_cli_argv_flags
-
-    return list(
-        iter_cli_argv_flags(
-            argv,
-            valueless_flags=CLAUDE_VALUELESS_FLAGS,
-            valued_flags=CLAUDE_VALUED_FLAGS,
-        )
-    )
+    found: list[tuple[str, str | None]] = []
+    if not argv:
+        return found
+    index = 1
+    while index < len(argv) and not argv[index].startswith("-"):
+        index += 1
+    while index < len(argv):
+        token = argv[index]
+        if not token.startswith("-"):
+            index += 1
+            continue
+        flag, attached = _split_claude_flag(token)
+        if attached is not None:
+            found.append((flag, attached))
+            index += 1
+            continue
+        if flag in CLAUDE_VALUELESS_FLAGS:
+            found.append((flag, None))
+            index += 1
+            continue
+        if flag in CLAUDE_VALUED_FLAGS and index + 1 < len(argv):
+            found.append((flag, argv[index + 1]))
+            index += 2
+            continue
+        found.append((flag, None))
+        index += 1
+    return found
 
 
 def _refuse_auth_fallback(
