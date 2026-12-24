@@ -124,6 +124,19 @@ def test_expression_length_is_bounded() -> None:
         parse_expression("1+" * 120 + "1")
 
 
+def test_arithmetic_result_bounds_are_checked_without_rolling() -> None:
+    expression = "1d6 + 1000000 * 1000000"
+    with pytest.raises(DiceError, match="too large"):
+        parse_expression(expression)
+
+    rng = GameRng(seed=202)
+    before = rng.export_state()
+    with pytest.raises(DiceError, match="too large"):
+        rng.roll(expression)
+    assert rng.export_state() == before
+    assert rng.roll("1d6") == GameRng(seed=202).roll("1d6")
+
+
 def test_boolean_seed_is_rejected() -> None:
     with pytest.raises(DiceError, match="boolean"):
         GameRng(seed=True)

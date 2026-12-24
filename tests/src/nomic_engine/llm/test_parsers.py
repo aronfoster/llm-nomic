@@ -222,6 +222,16 @@ class TestParseJudgeScoreResponse:
         with pytest.raises(ValueError, match="not a valid dice expression"):
             parse_judge_score_response(response, ["Alice"])
 
+    def test_score_response_rejects_unbounded_arithmetic_roll(self):
+        """Oversized arithmetic is rejected before any roll is taken."""
+
+        response = (
+            '{"private_thoughts":"x","score_adjustments":[],'
+            '"rolls":["1d6 + 1000000 * 1000000"]}'
+        )
+        with pytest.raises(ValueError, match="too large"):
+            parse_judge_score_response(response, ["Alice"])
+
     @pytest.mark.parametrize(
         "response, expected_message",
         [

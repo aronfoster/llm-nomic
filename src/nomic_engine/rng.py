@@ -28,6 +28,7 @@ MAX_ABS_INTEGER = 1_000_000
 MAX_RANGE_SPAN = 1_000_000
 MAX_PAREN_DEPTH = 16
 MAX_ROLLS_PER_REQUEST = 16
+MAX_ABS_RESULT = MAX_ABS_INTEGER * MAX_DICE_COUNT
 
 _STATE_VERSION_KEY = "version"
 _STATE_INTERNAL_KEY = "internalstate"
@@ -59,9 +60,10 @@ def parse_expression(expression: str) -> None:
 
     Raises:
         DiceError: If the expression is malformed, unsafe, or out of
-            bounds.
+            bounds, including arithmetic whose worst-case result
+            exceeds the evaluation limit.
     """
-    _Parser(_tokenize(expression)).parse()
+    _parse_tree(expression)
 
 
 def evaluate_expression(expression: str, rng: random.Random) -> RollResult:
@@ -80,7 +82,7 @@ def evaluate_expression(expression: str, rng: random.Random) -> RollResult:
         DiceError: If the expression is malformed, unsafe, or out of
             bounds.
     """
-    tree = _Parser(_tokenize(expression)).parse()
+    tree = _parse_tree(expression)
     values: list[int] = []
     total = _eval(tree, rng, values)
     return RollResult(
@@ -177,6 +179,13 @@ def rng_for_game(holder: object) -> GameRng:
     except (AttributeError, TypeError):
         return created
     return created
+
+
+def _parse_tree(expression: str) -> _Node:
+    """Parse ``expression`` and reject unbounded arithmetic results."""
+    tree = _Parser(_tokenize(expression)).parse()
+    _validate_result_bounds(tree)
+    return tree
 
 
 def _tokenize(expression: str) -> list[_Token]:
@@ -477,7 +486,57 @@ def _eval(node: _Node, rng: random.Random, values: list[int]) -> int:
             result = left - right
         else:
             result = left * right
-        if abs(result) > MAX_ABS_INTEGER * MAX_DICE_COUNT:
+        if abs(result) > MAX_ABS_RESULT:
             raise DiceError("Expression result is too large.")
         return result
     raise DiceError("Internal parser error: unknown node.")
+
+
+def _validate_result_bounds(node: _Node) -> None:
+    """Reject expressions whose worst-case result exceeds the limit.
+
+    Bounds are computed from the AST without drawing random values, so
+    a rejected expression never advances the game RNG.
+    """
+    low, high = _bounds(node)
+    if max(abs(low), abs(high)) > MAX_ABS_RESULT:
+        raise DiceError("Expression result is too large.")
+
+
+def _bounds(node: _Node) -> tuple[int, int]:
+    """Return conservative inclusive min/max values for ``node``."""
+    if isinstance(node, _Literal):
+        return node.value, node.value
+    if isinstance(node, _Dice):
+        return node.count, node.count * node.sides
+    if isinstance(node, _RangeCall):
+        return node.low, node.high
+    if isinstance(node, _UnaryMinus):
+        low, high = _bounds(node.operand)
+        bounded = (-high, -low)
+        _reject_if_out_of_range(bounded)
+        return bounded
+    if isinstance(node, _Binary):
+        left_low, left_high = _bounds(node.left)
+        right_low, right_high = _bounds(node.right)
+        if node.op == "+":
+            bounded = (left_low + right_low, left_high + right_high)
+        elif node.op == "-":
+            bounded = (left_low - right_high, left_high - right_low)
+        else:
+            products = (
+                left_low * right_low,
+                left_low * right_high,
+                left_high * right_low,
+                left_high * right_high,
+            )
+            bounded = (min(products), max(products))
+        _reject_if_out_of_range(bounded)
+        return bounded
+    raise DiceError("Internal parser error: unknown node.")
+
+
+def _reject_if_out_of_range(bounds: tuple[int, int]) -> None:
+    low, high = bounds
+    if max(abs(low), abs(high)) > MAX_ABS_RESULT:
+        raise DiceError("Expression result is too large.")

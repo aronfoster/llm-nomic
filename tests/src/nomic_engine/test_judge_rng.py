@@ -410,6 +410,67 @@ def test_llm_judge_requests_rolls_then_scores(
     assert f"total {expected}" in follow_up
 
 
+def test_llm_judge_retries_unbounded_roll_without_consuming_rng(
+    tmp_path: Path,
+) -> None:
+    manager = GameManager(tmp_path)
+    manager.game_state = GameState(
+        scores={"Alice": 0, "Bob": 0},
+        current_player_name="Alice",
+        move_number=1,
+        turn_order=["Alice", "Bob"],
+        next_proposal_id=301,
+    )
+    manager.rules_manager = Mock()
+    manager.rules_manager.rules = [
+        Rule(
+            rule_id="202",
+            text=SUBER_RULE_202,
+            status=RuleStatus.MUTABLE,
+        )
+    ]
+    manager.rng = GameRng(seed=SEED)
+    before = manager.rng.export_state()
+
+    replies = [
+        json.dumps(
+            {
+                "private_thoughts": "Need a huge product.",
+                "score_adjustments": [],
+                "rolls": ["1d6 + 1000000 * 1000000"],
+            }
+        ),
+        json.dumps(
+            {
+                "private_thoughts": "No scoring rule applies.",
+                "score_adjustments": [],
+            }
+        ),
+    ]
+    api_client = Mock()
+    api_client.get_completion.side_effect = [
+        CompletionResult(text=text, raw_response=None, client_latency_ms=0)
+        for text in replies
+    ]
+    judge = LLMJudge(
+        SCRIPTED_MODEL,
+        prompt_builder=PromptBuilder(),
+        api_client=api_client,
+    )
+    proposal = Mock()
+    proposal.proposal_id = "301"
+    proposal.proposer_name = "Alice"
+    response = judge.assess_scores(
+        manager, [], proposal, [], [], proposal_passed=True
+    )
+    assert response["score_adjustments"] == []
+    assert "rolls" not in response
+    assert api_client.get_completion.call_count == 2
+    assert manager.rng.export_state() == before
+    retry_prompt = judge.turn_history[3].content
+    assert "too large" in retry_prompt
+
+
 def test_llm_judge_without_rolls_stays_single_call() -> None:
     manager = Mock()
     manager.game_state = GameState(
