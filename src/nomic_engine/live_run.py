@@ -5,13 +5,17 @@
     python -m src.nomic_engine.live_run openai-chatgpt-plan models
     python -m src.nomic_engine.live_run openai-chatgpt-plan --dry-run
     python -m src.nomic_engine.live_run openai-chatgpt-plan
+    python -m src.nomic_engine.live_run openai-chatgpt-plan --players 4
+    python -m src.nomic_engine.live_run openai-chatgpt-plan \\
+        --player-names "Ada,Grace,Alan,Katherine"
     python -m src.nomic_engine.live_run openai-chatgpt-plan logout
 
 ``login`` opens the browser for Sign in with ChatGPT and saves an
 owner-only credential file (default ``~/.config/llm-nomic/``). The run
-is a two-player game with an LLM judge, capped by calls, tokens, wall
-time and per-call timeout. A call whose usage is unknown stops the game
-at the next call while a token cap is set. See docs/LIVE_RUN.md.
+is a game with an LLM judge, capped by calls, tokens, wall time and
+per-call timeout. With neither ``--players`` nor ``--player-names``,
+the roster is Ada and Grace. A call whose usage is unknown stops the
+game at the next call while a token cap is set. See docs/LIVE_RUN.md.
 """
 
 from __future__ import annotations
@@ -39,7 +43,20 @@ from .llm.chatgpt_plan_client import PROVIDER
 from .utils.loaders import load_model_library
 
 MODEL_ID = "chatgpt-plan"
-PLAYER_NAMES = ("Ada", "Grace")
+# Built-in names used by --players. The first two remain the default
+# roster when neither --players nor --player-names is passed.
+DEFAULT_PLAYER_ROSTER = (
+    "Ada",
+    "Grace",
+    "Alan",
+    "Katherine",
+    "Edsger",
+    "Barbara",
+    "Donald",
+    "Margaret",
+)
+PLAYER_NAMES = DEFAULT_PLAYER_ROSTER[:2]
+MIN_PLAYERS = 2
 EXIT_REFUSED = 2
 MODELS_URL = "https://api.openai.com/v1/models"
 ACTIONS = ("run", "login", "logout", "status", "models")
@@ -52,6 +69,7 @@ class LiveRunPlan:
     config_dir: Path
     games_dir: Path
     model: ModelDefinition
+    players: tuple[str, ...]
     turns: int
     max_calls: int
     max_tokens: int | None
@@ -102,6 +120,27 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--games-dir", default="games")
+    parser.add_argument(
+        "--players",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Number of LLM players (N >= 2). Draws names from the "
+            "built-in roster (Ada, Grace, Alan, ...), then Player N. "
+            "Default without this flag or --player-names: 2 (Ada, Grace)."
+        ),
+    )
+    parser.add_argument(
+        "--player-names",
+        default=None,
+        metavar="NAMES",
+        help=(
+            "Comma-separated player names, for example "
+            '"Ada,Grace,Alan,Katherine". At least two names. May be '
+            "combined with --players only when the counts match."
+        ),
+    )
     parser.add_argument("--turns", type=int, default=2)
     parser.add_argument("--max-calls", type=int, default=40)
     parser.add_argument("--max-tokens", type=int, default=200_000)
@@ -129,6 +168,66 @@ def _library_model() -> ModelDefinition | str:
     return f"config/models.yml has no '{MODEL_ID}' entry"
 
 
+def default_player_roster(count: int) -> tuple[str, ...]:
+    """Return *count* names from the built-in roster, then ``Player N``."""
+    names: list[str] = []
+    for index in range(count):
+        if index < len(DEFAULT_PLAYER_ROSTER):
+            names.append(DEFAULT_PLAYER_ROSTER[index])
+        else:
+            names.append(f"Player {index + 1}")
+    return tuple(names)
+
+
+def _validated_player_names(names: Sequence[str]) -> tuple[str, ...] | str:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        name = raw.strip()
+        if not name:
+            return "player names must not be empty"
+        if name.lower() == "judge":
+            return (
+                f"player name {name!r} is reserved; "
+                "'Judge' cannot be used as a player name"
+            )
+        key = name.lower()
+        if key in seen:
+            return (
+                f"duplicate player name {name!r}; "
+                "names must be unique (case-insensitive)"
+            )
+        seen.add(key)
+        cleaned.append(name)
+    if len(cleaned) < MIN_PLAYERS:
+        return f"at least {MIN_PLAYERS} players are required"
+    return tuple(cleaned)
+
+
+def resolve_players(args: argparse.Namespace) -> tuple[str, ...] | str:
+    """Resolve the player roster from ``--players`` and ``--player-names``.
+
+    Neither flag keeps the historical two-player default (Ada, Grace).
+    """
+    count = args.players
+    raw_names = args.player_names
+    if count is not None and count < MIN_PLAYERS:
+        return f"--players must be at least {MIN_PLAYERS}"
+    if raw_names is None:
+        if count is None:
+            return PLAYER_NAMES
+        return default_player_roster(count)
+    parsed = _validated_player_names(raw_names.split(","))
+    if isinstance(parsed, str):
+        return parsed
+    if count is not None and count != len(parsed):
+        return (
+            f"--players {count} does not match "
+            f"{len(parsed)} names in --player-names"
+        )
+    return parsed
+
+
 def resolve_plan(
     args: argparse.Namespace, store: oauth.CredentialStore
 ) -> LiveRunPlan | str:
@@ -140,6 +239,9 @@ def resolve_plan(
         for t in (args.max_wall_seconds, args.call_timeout_seconds)
     ):
         return "time limits must be finite and positive"
+    players = resolve_players(args)
+    if isinstance(players, str):
+        return players
     model = _library_model()
     if isinstance(model, str):
         return model
@@ -147,6 +249,7 @@ def resolve_plan(
         config_dir=store.directory,
         games_dir=Path(args.games_dir),
         model=model,
+        players=players,
         turns=args.turns,
         max_calls=args.max_calls,
         max_tokens=None if args.allow_missing_usage else args.max_tokens,
@@ -176,7 +279,7 @@ def describe(plan: LiveRunPlan, cred: oauth.ChatGptCredential | None) -> str:
     who = f"yes ({cred.email or cred.subject})" if cred else "NO"
     lines = [
         "Live run plan (ChatGPT plan via Sign in with ChatGPT, no API key)",
-        f"  players        : {', '.join(PLAYER_NAMES)} + LLM judge, all "
+        f"  players        : {', '.join(plan.players)} + LLM judge, all "
         f"'{MODEL_ID}' -> model '{plan.model.api_model_id}'",
         "  endpoint       : POST https://api.openai.com/v1/responses "
         "(store=false, stream=true)",
@@ -222,14 +325,14 @@ def reserve_game_dir(games_dir: Path, stamp: str) -> Path:
 
 
 def create_live_game(plan: LiveRunPlan) -> Path:
-    """Create a bounded two-player game in a new directory under games/."""
+    """Create a bounded game in a new directory under games/."""
     stamp = time.strftime("%Y%m%d-%H%M%S")
     game_dir = reserve_game_dir(plan.games_dir, stamp)
     create_game_files(
         game_dir=game_dir,
         players=[
             PlayerConfig(name=name, model_id=MODEL_ID, personality="none")
-            for name in PLAYER_NAMES
+            for name in plan.players
         ],
         initial_rules=load_initial_rules(),
         judge_type=JudgeType.LLM,

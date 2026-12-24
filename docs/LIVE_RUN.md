@@ -90,17 +90,50 @@ python -m src.nomic_engine.live_run openai-chatgpt-plan --dry-run
 python -m src.nomic_engine.live_run openai-chatgpt-plan
 ```
 
-The dry run prints the plan and creates and calls nothing. The live run
-plays two LLM players (Ada and Grace) and an LLM judge, all on model
-`chatgpt-plan`, under these default caps:
+The dry run prints the plan and creates and calls nothing. With neither
+player flag, the live run plays two LLM players (Ada and Grace) and an
+LLM judge, all on model `chatgpt-plan`, under these default caps:
 
 | Cap | Default | Flag |
 | --- | --- | --- |
+| players | 2 (Ada, Grace) | `--players`, `--player-names` |
 | turns | 2 | `--turns` |
 | provider calls (retries count) | 40 | `--max-calls` |
 | total tokens | 200,000 | `--max-tokens` |
 | wall time | 1200 s | `--max-wall-seconds` |
 | per-call timeout | 120 s | `--call-timeout-seconds` |
+
+### Players
+
+`--players N` (`N >= 2`) draws the first `N` names from the built-in
+roster: Ada, Grace, Alan, Katherine, Edsger, Barbara, Donald, Margaret.
+If `N` is larger than that roster, the remaining seats are `Player 9`,
+`Player 10`, and so on.
+
+`--player-names` takes a comma-separated list, for example
+`--player-names "Ada,Grace,Alan,Katherine"`. Surrounding whitespace is
+stripped. Names must be non-empty, unique ignoring case, and must not
+be `Judge`. At least two names are required.
+
+`--players` and `--player-names` may be passed together only when `N`
+equals the number of names. A mismatch is refused. Passing neither flag
+keeps the historical Ada and Grace roster, so existing commands stay
+unchanged.
+
+The chosen roster is printed in the dry-run and live-run plan, written
+to `config.yml` and `game_state.json` when the game is created, and
+recorded as archive `participants` on export.
+
+A four-player, four-turn game needs a higher call cap than the default
+40, because each turn has propose, discuss, vote, and judge calls for
+every player:
+
+```sh
+python -m src.nomic_engine.live_run openai-chatgpt-plan --dry-run \
+  --players 4 --turns 4 --max-calls 200
+python -m src.nomic_engine.live_run openai-chatgpt-plan \
+  --player-names "Ada,Grace,Alan,Katherine" --turns 4 --max-calls 200
+```
 
 - The call timeout includes waiting for the credential lock, token refresh,
   the Responses stream, and any permitted resend after a 401. A timeout
