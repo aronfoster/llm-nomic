@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from .judge_contracts import (
     JudgeScoreResponse,
@@ -294,6 +300,22 @@ class GameConfig(BaseModel):
             "are unlimited and do not change existing games."
         ),
     )
+    rng_seed: Optional[int] = Field(
+        default=None,
+        description=(
+            "Optional integer seed for the scoring judge RNG. When "
+            "omitted, rolls use OS entropy. Existing games without "
+            "this field keep loading."
+        ),
+    )
+
+    @field_validator("rng_seed", mode="before")
+    @classmethod
+    def _reject_boolean_rng_seed(cls, value: object) -> object:
+        """Reject booleans, which Pydantic would otherwise treat as ints."""
+        if isinstance(value, bool):
+            raise ValueError("rng_seed must be an integer, not a boolean.")
+        return value
 
     @model_validator(mode="after")
     def _validate_player_names(self) -> "GameConfig":
@@ -359,6 +381,13 @@ class GameState(BaseModel):
         ...,
         description=(
             "The next sequential proposal ID to assign (starts at 301)."
+        ),
+    )
+    rng_state: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Serialized scoring-judge RNG state. Absent on games saved "
+            "before RNG support; those games start a fresh stream."
         ),
     )
 

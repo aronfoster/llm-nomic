@@ -24,6 +24,7 @@ from ..judge.llm_judge import LLMJudge
 from ..judge_contracts import (
     JudgeScoreResponse,
     JudgeVetoResponse,
+    RollRecord,
     StateUpdates,
 )
 from ..llm.parsers import ProposalResponse, RevisionResponse
@@ -36,6 +37,18 @@ from ..validation.validator import validate_proposal
 from .game_manager import GameManager
 
 logger = logging.getLogger(__name__)
+
+
+def _format_roll_line(roll: RollRecord) -> str:
+    """Format one RNG roll for the turn transcript."""
+    faces = ", ".join(str(value) for value in roll["values"])
+    if not faces:
+        faces = "none"
+    return (
+        f"- **{roll['expression']}:** values [{faces}], "
+        f"total {roll['total']} "
+        f"(move {roll['move_number']}, proposer {roll['proposer']})"
+    )
 
 
 class GameLoop:
@@ -965,6 +978,7 @@ class GameLoop:
             f"Judge score assessment complete: "
             f"{len(score_response.get('score_adjustments', []))} adjustments"
         )
+        self._record_score_rolls(score_response, proposal)
         self._print_score_assessment(score_response)
 
         # Calculate approval status
@@ -1305,11 +1319,45 @@ class GameLoop:
         else:
             print("\n[Judge] No veto. Proposal stands.")
 
+    def _record_score_rolls(
+        self,
+        score_response: JudgeScoreResponse,
+        proposal: Proposal,
+    ) -> None:
+        """Write each scoring roll to the structured game log."""
+        rolls = score_response.get("rolls", [])
+        if not rolls:
+            return
+        assert self.game_manager.game_state is not None
+        for roll in rolls:
+            self.game_manager.logger.log_event(
+                "rng_roll",
+                {
+                    "expression": roll["expression"],
+                    "values": roll["values"],
+                    "total": roll["total"],
+                    "move_number": roll.get(
+                        "move_number",
+                        self.game_manager.game_state.move_number,
+                    ),
+                    "proposer": roll.get("proposer", proposal.proposer_name),
+                },
+            )
+
     def _print_score_assessment(
         self, score_response: JudgeScoreResponse
     ) -> None:
         """Print score adjustments to console when assessed."""
+        rolls = score_response.get("rolls", [])
         adjustments = score_response.get("score_adjustments", [])
+        if rolls:
+            print("\nRNG rolls:")
+            for roll in rolls:
+                faces = ", ".join(str(value) for value in roll["values"])
+                print(
+                    f"  {roll['expression']}: values [{faces}], "
+                    f"total {roll['total']}"
+                )
         if not adjustments:
             return
         print("\nScoring:")
@@ -1897,6 +1945,13 @@ class GameLoop:
                 private_thoughts = judge_veto_response["private_thoughts"]
                 veto_lines.append(f"  - Private Thoughts: {private_thoughts}")
         blocks.append("\n".join(veto_lines))
+
+        rolls = judge_score_response.get("rolls", [])
+        if rolls:
+            roll_lines = ["### RNG Rolls"]
+            for roll in rolls:
+                roll_lines.append(_format_roll_line(roll))
+            blocks.append("\n".join(roll_lines))
 
         score_resp_lines = ["### Judge Score Response"]
         if judge_score_response.get("private_thoughts"):

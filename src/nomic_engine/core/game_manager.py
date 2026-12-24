@@ -24,6 +24,7 @@ from ..memory.memory_manager import (
     MemoryManager,
     build_player_memory_template,
 )
+from ..rng import GameRng
 from ..usage_budget import UsageBudgetGuard
 from ..utils.token_usage_logger import TokenUsageLogger
 from .rules_manager import RulesManager
@@ -63,6 +64,7 @@ class GameManager:
         self.memory_manager: MemoryManager | None = None
         self.token_usage_logger: TokenUsageLogger | None = None
         self.usage_guard: UsageBudgetGuard | None = None
+        self.rng: GameRng | None = None
 
     def load_game(self) -> None:
         """
@@ -101,6 +103,22 @@ class GameManager:
             self.game_state = GameState(**state_data)
             logger.info(
                 f"Loaded game state at move #{self.game_state.move_number}"
+            )
+            self.rng = GameRng(
+                seed=self.game_config.rng_seed,
+                state=self.game_state.rng_state,
+            )
+            logger.info(
+                "Initialized scoring RNG (%s)",
+                (
+                    "saved state"
+                    if self.game_state.rng_state is not None
+                    else (
+                        f"seed {self.game_config.rng_seed}"
+                        if self.game_config.rng_seed is not None
+                        else "OS entropy"
+                    )
+                ),
             )
 
             # Load rules.jsonl
@@ -161,6 +179,9 @@ class GameManager:
         """
         if self.game_state is None:
             raise ValueError("Cannot save game state: game_state is None")
+
+        if self.rng is not None:
+            self.game_state.rng_state = self.rng.export_state()
 
         logger.debug(f"Saving game state to {self.game_state_path}")
         with self.game_state_path.open("w", encoding="utf-8") as f:

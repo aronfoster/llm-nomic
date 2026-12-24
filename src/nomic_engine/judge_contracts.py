@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 
 class JudgeVetoResponse(TypedDict):
@@ -23,11 +23,22 @@ class ScoreAdjustment(TypedDict):
     reason: str
 
 
+class RollRecord(TypedDict):
+    """One engine-computed roll recorded for a scoring step."""
+
+    expression: str
+    values: list[int]
+    total: int
+    move_number: int
+    proposer: str
+
+
 class JudgeScoreResponse(TypedDict):
     """Standard structure for judge score assessments."""
 
     private_thoughts: str | None
     score_adjustments: list[ScoreAdjustment]
+    rolls: NotRequired[list[RollRecord]]
 
 
 class StateUpdates(TypedDict, total=False):

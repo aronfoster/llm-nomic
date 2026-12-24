@@ -187,6 +187,40 @@ class TestParseJudgeScoreResponse:
         assert result["score_adjustments"][0]["player"] == "Alice"
         assert result["score_adjustments"][0]["delta"] == 2
         assert result["score_adjustments"][1]["delta"] == -1
+        assert result["rolls"] == []
+
+    def test_score_response_accepts_roll_requests(self):
+        """Optional rolls are parsed when adjustments are empty."""
+
+        response = (
+            '{"private_thoughts":"need a d6","score_adjustments":[],'
+            '"rolls":["1d6","6 + 1d6"]}'
+        )
+        result = parse_judge_score_response(response, ["Alice", "Bob"])
+        assert result["rolls"] == ["1d6", "6 + 1d6"]
+
+    def test_score_response_rejects_rolls_with_adjustments(self):
+        """A judge cannot invent scores in the same reply as a roll request."""
+
+        response = (
+            '{"private_thoughts":"x","score_adjustments":['
+            '{"player":"Alice","delta":4,"reason":"made up"}],'
+            '"rolls":["1d6"]}'
+        )
+        with pytest.raises(
+            ValueError, match="score_adjustments must be empty"
+        ):
+            parse_judge_score_response(response, ["Alice"])
+
+    def test_score_response_rejects_unsafe_roll(self):
+        """Unsafe roll expressions fail parsing."""
+
+        response = (
+            '{"private_thoughts":"x","score_adjustments":[],'
+            '"rolls":["eval(1d6)"]}'
+        )
+        with pytest.raises(ValueError, match="not a valid dice expression"):
+            parse_judge_score_response(response, ["Alice"])
 
     @pytest.mark.parametrize(
         "response, expected_message",

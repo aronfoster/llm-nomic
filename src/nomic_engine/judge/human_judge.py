@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING
 from ..judge_contracts import (
     JudgeScoreResponse,
     JudgeVetoResponse,
+    RollRecord,
     ScoreAdjustment,
     StateUpdates,
 )
+from ..rng import DiceError, rng_for_game
 from ..utils.rule_filters import filter_scoring_rules
 from .base_judge import BaseJudge
 
@@ -82,18 +84,55 @@ class HumanJudge(BaseJudge):
         print()
 
         adjustments: list[ScoreAdjustment] = []
+        rolls: list[RollRecord] = []
+
+        print(
+            "Enter an integer point change, or a dice expression "
+            "such as 1d6 or 6 + 1d6."
+        )
 
         for player in players:
             while True:
+                points_input = input(
+                    f"Enter point change for {player.player_name}: "
+                ).strip()
                 try:
-                    points_input = input(
-                        f"Enter point change for {player.player_name}: "
-                    )
                     points_change = int(points_input)
+                    reason = "Manual score entry by human judge."
                     break
                 except ValueError:
-                    print("Invalid input. Please enter an integer.")
+                    pass
+                try:
+                    rng = rng_for_game(game_manager)
+                    result = rng.roll(points_input)
+                except DiceError:
+                    print(
+                        "Invalid input. Please enter an integer or a "
+                        "dice expression such as 1d6."
+                    )
                     continue
+                points_change = result.total
+                rolls.append(
+                    {
+                        "expression": result.expression,
+                        "values": list(result.values),
+                        "total": result.total,
+                        "move_number": game_manager.game_state.move_number,
+                        "proposer": proposal.proposer_name,
+                    }
+                )
+                if game_manager.game_state is not None:
+                    game_manager.game_state.rng_state = rng.export_state()
+                faces = ", ".join(str(value) for value in result.values)
+                print(
+                    f"Rolled {result.expression}: values [{faces}], "
+                    f"total {result.total}"
+                )
+                reason = (
+                    f"Manual score entry by human judge from "
+                    f"{result.expression} = {result.total}."
+                )
+                break
 
             logger.info(
                 "Human judge proposed %s %+d points",
@@ -104,14 +143,17 @@ class HumanJudge(BaseJudge):
                 {
                     "player": player.player_name,
                     "delta": points_change,
-                    "reason": "Manual score entry by human judge.",
+                    "reason": reason,
                 }
             )
 
-        return {
+        response: JudgeScoreResponse = {
             "private_thoughts": None,
             "score_adjustments": adjustments,
         }
+        if rolls:
+            response["rolls"] = rolls
+        return response
 
     def maintain_state(
         self,
