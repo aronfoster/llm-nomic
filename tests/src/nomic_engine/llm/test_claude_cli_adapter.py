@@ -490,6 +490,19 @@ def test_claude_cache_tokens_count_toward_usage() -> None:
     ) == (False, None, None)
 
 
+def test_system_prompt_file_preserves_crlf_line_endings(
+    tmp_path: Path,
+) -> None:
+    system = "line1\r\nline2\rline3"
+    messages = [
+        ChatMessage(role="system", content=system),
+        ChatMessage(role="user", content="Hello!"),
+    ]
+    record = _adapter(tmp_path).invoke(messages)
+    assert_claude_prompt_fidelity(record, messages)
+    assert record.system_prompt_file_text == system
+
+
 def test_large_system_prompt_uses_isolated_file(tmp_path: Path) -> None:
     system = "R" * 140_000
     messages = [

@@ -678,8 +678,11 @@ def read_system_prompt_file(path_value: str, *, cwd: str) -> str:
     if not resolved.is_file():
         raise CliContractError("system prompt file is missing")
     try:
-        return resolved.read_text(encoding="utf-8")
-    except OSError as exc:
+        # Decode bytes directly so CRLF and bare CR stay unchanged.
+        # Path.read_text() applies universal newlines and would make
+        # fidelity reject a prompt the API path still sends as-is.
+        return resolved.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise CliContractError("system prompt file could not be read") from exc
 
 
