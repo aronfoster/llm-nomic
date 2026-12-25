@@ -23,6 +23,7 @@ from .constants import (
     RULES_JSONL_FILE,
     RULES_MD_FILE,
     TOKEN_USAGE_FILE,
+    TURN_STRUCTURE_FILE,
 )
 from .core.rules_manager import RulesManager
 from .data_models import (
@@ -39,6 +40,7 @@ from .memory.memory_manager import (
     MemoryManager,
     build_player_memory_template,
 )
+from .turn_structure import default_turn_structure, save_turn_structure
 from .utils.flag_schema import get_flag_defaults, load_flag_schema
 from .utils.loaders import load_model_library
 from .utils.parsers import parse_rules_md
@@ -462,6 +464,11 @@ def create_game_files(
             default_flow_style=False,
             sort_keys=False,
         )
+
+    # 1b. Create turn_structure.yml with the standard default sequence
+    turn_structure_path = game_dir / TURN_STRUCTURE_FILE
+    logger.info(f"Creating {turn_structure_path}")
+    save_turn_structure(turn_structure_path, default_turn_structure())
 
     # 2. Create game_state.json
     state_path = game_dir / GAME_STATE_FILE

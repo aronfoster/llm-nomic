@@ -30,6 +30,15 @@ from ..judge_contracts import (
 from ..llm.parsers import ProposalResponse, RevisionResponse
 from ..players.base_player import BasePlayer
 from ..players.llm_player import LLMPlayer
+from ..turn_structure import (
+    TurnStep,
+    TurnStepKind,
+    TurnStructure,
+    default_turn_structure,
+    format_turn_structure,
+    parse_turn_structure,
+    turn_structure_payload,
+)
 from ..usage_budget import UsageBudgetExceeded
 from ..utils.player_label import format_player_label
 from ..validation.revision import apply_modify_revision
@@ -104,16 +113,26 @@ class GameLoop:
         self.players = players
         self.judge = judge if judge is not None else HumanJudge()
 
+    def _current_turn_structure(self) -> TurnStructure:
+        """Return the loaded turn structure, or the default sequence.
+
+        Mocked GameManager fixtures used by existing tests do not set
+        ``turn_structure``. Those games keep the historical five-step
+        order.
+        """
+        structure = getattr(self.game_manager, "turn_structure", None)
+        if isinstance(structure, TurnStructure):
+            return structure
+        return default_turn_structure()
+
     def run_turn(self) -> bool:
         """
-        Execute a complete game turn through all 5 steps.
+        Execute a complete game turn from the persisted turn structure.
 
-        This method orchestrates the entire turn process:
-        1. Get proposal from current player (with validation)
-        2. Collect discussion from all players (per Rule 111)
-        3. Allow revision (V1 stub - not implemented)
-        4. Collect votes from all players (per Rule 105)
-        5. Resolve the turn (tally, judge, apply changes, advance)
+        The default sequence is propose, discuss, revise, vote, resolve.
+        Rules can add extra discussion rounds, skip revision, or attach
+        step guidance. Withdrawal retries re-run the steps before the
+        vote.
 
         Returns:
             bool: True if the game ended by reaching the target score,
@@ -139,6 +158,16 @@ class GameLoop:
             # Print pre-turn header before any LLM calls
             self._print_turn_header(current_player)
 
+            structure = self._current_turn_structure()
+            vote_index = structure.vote_index()
+            pre_vote_steps = structure.steps[:vote_index]
+            vote_step = structure.steps[vote_index]
+            post_vote_steps = structure.steps[vote_index + 1 :]
+            logger.info(
+                "Turn steps: %s",
+                ", ".join(structure.step_kinds()),
+            )
+
             max_withdrawal_retries = 2
             withdrawal_policy = WithdrawalPolicy.FORFEIT
             if self.game_manager.game_config is not None:
@@ -156,95 +185,150 @@ class GameLoop:
 
             # Loop covers initial attempt plus configured withdrawal pivots.
             for withdrawal_attempt in range(max_withdrawal_retries + 1):
-                # Step 1: Propose (with validation)
-                proposal = self._get_and_validate_proposal(
-                    current_player,
-                    continue_turn=withdrawal_attempt > 0,
-                )
+                proposal = None
+                discussions = []
+                original_proposal_for_log = None
+                withdrawn = False
+                illegal = False
+                discuss_rounds = 0
+
+                for step in pre_vote_steps:
+                    if step.kind == TurnStepKind.PROPOSE:
+                        proposal = self._get_and_validate_proposal(
+                            current_player,
+                            continue_turn=withdrawal_attempt > 0,
+                            step_guidance=step.guidance,
+                        )
+                        if proposal is None:
+                            logger.warning(
+                                "Turn ended due to illegal proposal"
+                            )
+                            illegal = True
+                            break
+                        self._print_proposal(proposal)
+                    elif step.kind == TurnStepKind.DISCUSS:
+                        if proposal is None:
+                            raise RuntimeError(
+                                "discuss ran before a proposal existed"
+                            )
+                        round_discussions = self._collect_discussions(
+                            proposal,
+                            self.players,
+                            is_retry=withdrawal_attempt > 0
+                            and discuss_rounds == 0,
+                            withdrawal_attempt=withdrawal_attempt,
+                            max_withdrawal_retries=max_withdrawal_retries,
+                            step=step,
+                            include_proposer=discuss_rounds > 0,
+                        )
+                        discussions.extend(round_discussions)
+                        discuss_rounds += 1
+                    elif step.kind == TurnStepKind.REVISE:
+                        if proposal is None:
+                            raise RuntimeError(
+                                "revise ran before a proposal existed"
+                            )
+                        pre_revision_proposal = proposal
+                        revised_proposal = self._handle_revision(
+                            current_player,
+                            proposal,
+                            discussions,
+                            step_guidance=step.guidance,
+                        )
+                        if revised_proposal is None:
+                            withdrawn = True
+                            break
+                        if revised_proposal is not pre_revision_proposal:
+                            original_proposal_for_log = pre_revision_proposal
+                        proposal = revised_proposal
+
+                if illegal:
+                    break
+
+                if withdrawn:
+                    assert proposal is not None
+                    logger.warning(
+                        "Proposal %s withdrawn by %s",
+                        proposal.proposal_id,
+                        current_player.player_name,
+                    )
+                    self._print_withdrawal(proposal)
+
+                    retries_exhausted = (
+                        withdrawal_attempt >= max_withdrawal_retries
+                    )
+                    if (
+                        withdrawal_policy != WithdrawalPolicy.RETRY
+                        or retries_exhausted
+                    ):
+                        self._advance_turn_state()
+                        self.game_manager.save_game_state()
+                        self._update_all_memories()
+                        break
+
+                    withdrawn_entry = (
+                        self._format_withdrawn_proposal_transcript(
+                            proposal, discussions
+                        )
+                    )
+                    self.game_manager.logger.log_transcript(withdrawn_entry)
+
+                    current_player.note_withdrawal_for_retry(
+                        discussions=discussions,
+                        withdrawal_attempt=withdrawal_attempt + 1,
+                        max_withdrawal_retries=max_withdrawal_retries,
+                    )
+                    logger.info(
+                        "Retrying proposal after withdrawal: attempt %d/%d",
+                        withdrawal_attempt + 1,
+                        max_withdrawal_retries,
+                    )
+                    continue
+
                 if proposal is None:
-                    logger.warning("Turn ended due to illegal proposal")
+                    logger.warning("Turn ended without a proposal")
                     break
 
-                self._print_proposal(proposal)
-
-                # Step 2: Discuss
-                discussions = self._collect_discussions(
-                    proposal,
-                    self.players,
-                    is_retry=withdrawal_attempt > 0,
-                    withdrawal_attempt=withdrawal_attempt,
-                    max_withdrawal_retries=max_withdrawal_retries,
-                )
-
-                # Step 3: Revise
-                # Save the proposal before revision so we can detect MODIFY
-                pre_revision_proposal = proposal
-                revised_proposal = self._handle_revision(
-                    current_player, proposal, discussions
-                )
-
-                if revised_proposal is not None:
-                    # Detect if the proposer actually modified the proposal
-                    if revised_proposal is not pre_revision_proposal:
-                        # MODIFY: track original for transcript (REQ-5)
-                        original_proposal_for_log = pre_revision_proposal
-                    proposal = revised_proposal
-                    turn_ready_for_vote = True
-                    break
-
-                logger.warning(
-                    "Proposal %s withdrawn by %s",
-                    proposal.proposal_id,
-                    current_player.player_name,
-                )
-                self._print_withdrawal(proposal)
-
-                retries_exhausted = (
-                    withdrawal_attempt >= max_withdrawal_retries
-                )
-                if (
-                    withdrawal_policy != WithdrawalPolicy.RETRY
-                    or retries_exhausted
-                ):
-                    self._advance_turn_state()
-                    self.game_manager.save_game_state()
-                    self._update_all_memories()
-                    break
-
-                # Log withdrawn proposal to transcript before retry (REQ-1)
-                withdrawn_entry = self._format_withdrawn_proposal_transcript(
-                    proposal, discussions
-                )
-                self.game_manager.logger.log_transcript(withdrawn_entry)
-
-                current_player.note_withdrawal_for_retry(
-                    discussions=discussions,
-                    withdrawal_attempt=withdrawal_attempt + 1,
-                    max_withdrawal_retries=max_withdrawal_retries,
-                )
-                logger.info(
-                    "Retrying proposal after withdrawal: attempt %d/%d",
-                    withdrawal_attempt + 1,
-                    max_withdrawal_retries,
-                )
+                turn_ready_for_vote = True
+                break
 
             if not turn_ready_for_vote:
                 return False
 
             assert proposal is not None
 
-            # Step 4: Vote
-            votes = self._collect_votes(proposal, self.players)
-
-            completed_turn_number = self.game_manager.game_state.move_number
-
-            # Step 5: Resolve
-            game_over = self._resolve_turn(
+            votes = self._collect_votes(
                 proposal,
-                votes,
-                discussions,
-                original_proposal=original_proposal_for_log,
+                self.players,
+                step_guidance=vote_step.guidance,
             )
+
+            game_over = False
+            completed_turn_number = self.game_manager.game_state.move_number
+            resolved = False
+            for step in post_vote_steps:
+                if step.kind == TurnStepKind.DISCUSS:
+                    round_discussions = self._collect_discussions(
+                        proposal,
+                        self.players,
+                        is_retry=False,
+                        withdrawal_attempt=0,
+                        max_withdrawal_retries=max_withdrawal_retries,
+                        step=step,
+                        include_proposer=True,
+                    )
+                    discussions.extend(round_discussions)
+                elif step.kind == TurnStepKind.RESOLVE:
+                    game_over = self._resolve_turn(
+                        proposal,
+                        votes,
+                        discussions,
+                        original_proposal=original_proposal_for_log,
+                    )
+                    resolved = True
+
+            if not resolved:
+                raise RuntimeError("turn structure did not resolve the turn")
 
             self._update_all_memories()
 
@@ -396,6 +480,7 @@ class GameLoop:
         self,
         current_player: BasePlayer,
         continue_turn: bool = False,
+        step_guidance: str | None = None,
     ) -> Proposal | None:
         """
         Get proposal from current player and validate it.
@@ -457,12 +542,14 @@ class GameLoop:
                 rules=self.game_manager.rules_manager.rules,
                 continue_turn=continue_turn,
                 post_parse_validator=_propose_legality_validator,
+                step_guidance=step_guidance,
             )
         else:
             proposal = current_player.propose(
                 game_state=self.game_manager.game_state,
                 rules=self.game_manager.rules_manager.rules,
                 continue_turn=continue_turn,
+                step_guidance=step_guidance,
             )
 
         logger.debug(
@@ -510,6 +597,8 @@ class GameLoop:
         is_retry: bool = False,
         withdrawal_attempt: int = 0,
         max_withdrawal_retries: int = 0,
+        step: TurnStep | None = None,
+        include_proposer: bool = False,
     ) -> list[Discussion]:
         """
         Collect discussion from all players.
@@ -534,6 +623,12 @@ class GameLoop:
             max_withdrawal_retries: The maximum number of withdrawal retries
                 configured for this game. Forwarded to
                 ``on_proposal_updated``.
+            step: Optional turn step whose label and guidance apply to
+                this discussion round.
+            include_proposer: When True, the proposer also discusses
+                instead of contributing only the original rationale.
+                Used for extra discussion rounds, including after the
+                vote.
 
         Returns:
             List of Discussion objects from all players (includes abstentions)
@@ -541,7 +636,14 @@ class GameLoop:
         assert self.game_manager.game_state is not None
         assert self.game_manager.rules_manager is not None
 
-        logger.info("Step 2: Discussion phase")
+        step_label = step.label if step is not None and step.label else None
+        step_guidance = step.guidance if step is not None else None
+        if step_label:
+            logger.info("Discussion phase: %s", step_label)
+        else:
+            logger.info("Step 2: Discussion phase")
+        if step_guidance:
+            print(f"\nDiscussion guidance: {step_guidance}")
 
         retain_history = (
             is_retry
@@ -551,30 +653,36 @@ class GameLoop:
 
         discussions: list[Discussion] = []
 
-        # Create Discussion object for the proposer using their rationale
-        proposer_discussion = Discussion(
-            player_name=proposal.proposer_name,
-            text=proposal.rationale or "",
-            private_thoughts=proposal.private_thoughts,
-        )
-        discussions.append(proposer_discussion)
-
-        if proposer_discussion.text:
-            logger.debug(
-                f"{proposal.proposer_name} (proposer) - "
-                "using rationale as discussion"
+        if not include_proposer:
+            # Create Discussion object for the proposer using their rationale
+            proposer_discussion = Discussion(
+                player_name=proposal.proposer_name,
+                text=proposal.rationale or "",
+                private_thoughts=proposal.private_thoughts,
             )
-        else:
-            logger.debug(
-                f"{proposal.proposer_name} (proposer) - no rationale provided"
-            )
+            discussions.append(proposer_discussion)
 
-        # Collect discussion from all other players (excluding proposer)
+            if proposer_discussion.text:
+                logger.debug(
+                    f"{proposal.proposer_name} (proposer) - "
+                    "using rationale as discussion"
+                )
+            else:
+                logger.debug(
+                    f"{proposal.proposer_name} (proposer) - "
+                    "no rationale provided"
+                )
+
+        # Collect discussion from the other players, and from the
+        # proposer on extra rounds.
         for player in players:
-            if player.player_name == proposal.proposer_name:
-                continue  # Skip the proposer
+            if (
+                not include_proposer
+                and player.player_name == proposal.proposer_name
+            ):
+                continue  # Skip the proposer on the opening round
 
-            if retain_history:
+            if retain_history and not include_proposer:
                 # Retry round with history preservation: inject the new
                 # proposal into the player's existing context without
                 # resetting accumulated reasoning.
@@ -585,6 +693,15 @@ class GameLoop:
                     withdrawal_attempt=withdrawal_attempt,
                     max_withdrawal_retries=max_withdrawal_retries,
                 )
+            elif include_proposer:
+                # Extra rounds, including discussion after the vote,
+                # keep earlier proposal, discussion, and vote messages.
+                player.continue_discussion_turn(
+                    proposal=proposal,
+                    game_state=self.game_manager.game_state,
+                    rules=self.game_manager.rules_manager.rules,
+                    step_guidance=step_guidance,
+                )
             else:
                 # First round or retry without history preservation: reset
                 # the player's discussion context with the new proposal.
@@ -592,12 +709,14 @@ class GameLoop:
                     proposal=proposal,
                     game_state=self.game_manager.game_state,
                     rules=self.game_manager.rules_manager.rules,
+                    step_guidance=step_guidance,
                 )
 
             discussion = player.discuss(
                 proposal=proposal,
                 game_state=self.game_manager.game_state,
                 rules=self.game_manager.rules_manager.rules,
+                step_guidance=step_guidance,
             )
 
             self._print_discussion_comment(discussion)
@@ -615,6 +734,7 @@ class GameLoop:
         current_player: BasePlayer,
         proposal: Proposal,
         discussions: list[Discussion],
+        step_guidance: str | None = None,
     ) -> Proposal | None:
         """
         Allow proposer to revise based on discussion.
@@ -676,6 +796,7 @@ class GameLoop:
                 game_state=self.game_manager.game_state,
                 rules=self.game_manager.rules_manager.rules,
                 post_parse_validator=_revise_legality_validator,
+                step_guidance=step_guidance,
             )
         else:
             revised_proposal = current_player.revise(
@@ -683,6 +804,7 @@ class GameLoop:
                 discussions=discussions,
                 game_state=self.game_manager.game_state,
                 rules=self.game_manager.rules_manager.rules,
+                step_guidance=step_guidance,
             )
 
         if revised_proposal is None:
@@ -725,7 +847,10 @@ class GameLoop:
                 return proposal
 
     def _collect_votes(
-        self, proposal: Proposal, players: list[BasePlayer]
+        self,
+        proposal: Proposal,
+        players: list[BasePlayer],
+        step_guidance: str | None = None,
     ) -> list[Vote]:
         """
         Collect votes from all players.
@@ -743,6 +868,8 @@ class GameLoop:
         assert self.game_manager.rules_manager is not None
 
         logger.info("Step 4: Voting phase")
+        if step_guidance:
+            print(f"\nVoting guidance: {step_guidance}")
 
         votes: list[Vote] = []
 
@@ -761,6 +888,7 @@ class GameLoop:
                     proposal=proposal,
                     game_state=self.game_manager.game_state,
                     rules=self.game_manager.rules_manager.rules,
+                    step_guidance=step_guidance,
                 )
                 vote = normalize_vote(vote, allowance)
 
@@ -1149,6 +1277,49 @@ class GameLoop:
                         new_count,
                     )
 
+        if "turn_structure" in state_updates:
+            self._apply_turn_structure_update(state_updates["turn_structure"])
+
+    def _apply_turn_structure_update(self, raw_structure: object) -> None:
+        """Validate and persist a judge-supplied turn structure.
+
+        Invalid structures raise before any file write, so the current
+        ``turn_structure.yml`` stays intact.
+        """
+        new_structure = parse_turn_structure(raw_structure)
+        current = self._current_turn_structure()
+        if turn_structure_payload(current) == turn_structure_payload(
+            new_structure
+        ):
+            logger.info("Turn structure unchanged")
+            return
+
+        save = getattr(self.game_manager, "save_turn_structure", None)
+        if callable(save):
+            save(new_structure)
+        else:
+            self.game_manager.turn_structure = new_structure
+
+        payload = turn_structure_payload(new_structure)
+        self.game_manager.logger.log_event(
+            "turn_structure_updated",
+            {
+                "move_number": (
+                    self.game_manager.game_state.move_number
+                    if self.game_manager.game_state is not None
+                    else None
+                ),
+                "previous_steps": current.step_kinds(),
+                "steps": new_structure.step_kinds(),
+                "turn_structure": payload,
+            },
+        )
+        logger.info(
+            "Updated turn structure from %s to %s",
+            ", ".join(current.step_kinds()),
+            ", ".join(new_structure.step_kinds()),
+        )
+
     def _apply_rule_changes(self, proposal: Proposal) -> None:
         """Apply the proposal to rules and persist the updated rules."""
         assert self.game_manager.rules_manager is not None
@@ -1451,6 +1622,11 @@ class GameLoop:
         if "vote_counts" in state_updates:
             for player_name, count in state_updates["vote_counts"].items():
                 lines.append(f"Vote count updated: {player_name} = {count}")
+        if "turn_structure" in state_updates:
+            structure = parse_turn_structure(state_updates["turn_structure"])
+            lines.append(
+                "Turn structure updated: " + ", ".join(structure.step_kinds())
+            )
         if lines:
             print()
             for line in lines:
@@ -2074,7 +2250,15 @@ class GameLoop:
             has_vote_count_changes = bool(
                 state_updates and state_updates.get("vote_counts")
             )
-            if has_flag_changes or has_score_change or has_vote_count_changes:
+            has_structure_change = bool(
+                state_updates and "turn_structure" in state_updates
+            )
+            if (
+                has_flag_changes
+                or has_score_change
+                or has_vote_count_changes
+                or has_structure_change
+            ):
                 assert state_updates is not None
                 if state_updates.get("flags"):
                     for flag_name, flag_value in state_updates[
@@ -2095,6 +2279,13 @@ class GameLoop:
                         state_lines.append(
                             f"- **Vote count `{player_name}`:** {count}"
                         )
+                if "turn_structure" in state_updates:
+                    structure = parse_turn_structure(
+                        state_updates["turn_structure"]
+                    )
+                    state_lines.append("- **Turn structure:**")
+                    for line in format_turn_structure(structure).splitlines():
+                        state_lines.append(f"  {line}")
             else:
                 state_lines.append("No engine state changes.")
             blocks.append("\n".join(state_lines))

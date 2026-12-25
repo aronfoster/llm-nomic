@@ -4,6 +4,7 @@ Project-wide constants, primarily for filenames within a game instance.
 
 # --- Game Instance Filenames ---
 CONFIG_FILE = "config.yml"
+TURN_STRUCTURE_FILE = "turn_structure.yml"
 GAME_STATE_FILE = "game_state.json"
 RULES_JSONL_FILE = "rules.jsonl"
 RULES_MD_FILE = "rules.md"

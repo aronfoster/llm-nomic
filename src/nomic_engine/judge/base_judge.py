@@ -68,6 +68,6 @@ class BaseJudge(ABC):
                 REPEAL)
 
         Returns:
-            StateUpdates dict with flags and/or target_score changes, or
-            {} if no changes needed
+            StateUpdates dict with flags, target_score, and/or
+            turn_structure changes, or {} if no changes needed
         """

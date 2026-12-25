@@ -105,6 +105,7 @@ def _allowlisted(game_dir: Path) -> dict[str, bytes]:
     paths: list[Path] = []
     for name in (
         "config.yml",
+        "turn_structure.yml",
         "game_state.json",
         "rules.jsonl",
         "rules.md",

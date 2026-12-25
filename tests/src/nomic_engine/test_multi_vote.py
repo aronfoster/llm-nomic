@@ -425,10 +425,14 @@ def test_llm_player_retries_invalid_multi_vote_ballot() -> None:
         patch("src.nomic_engine.players.llm_player.PromptBuilder"),
     ):
         player = LLMPlayer("Ada", model)
-    player.prompt_builder.build_vote_instruction.return_value = Mock(
-        role="user", content="vote"
-    )
-    player.turn_history = []
+        player.prompt_builder.build_vote_instruction.return_value = Mock(
+            role="user", content="vote"
+        )
+        player.prompt_builder.build_discusser_system_message.return_value = (
+            Mock(role="system", content="sys"),
+            Mock(role="user", content="discuss"),
+        )
+        player.turn_history = []
     bad = json.dumps(
         {
             "private_thoughts": "bad",

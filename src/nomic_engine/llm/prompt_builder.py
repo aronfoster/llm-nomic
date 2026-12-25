@@ -986,6 +986,7 @@ class PromptBuilder:
         original_rule_text: str | None,
         new_rule_text: str | None,
         game_state: GameState,
+        turn_structure_text: str | None = None,
     ) -> ChatMessage:
         """Build the instructions for Judge state maintenance.
 
@@ -996,6 +997,8 @@ class PromptBuilder:
             new_rule_text: The new text being added/amended (None for
                 REPEAL)
             game_state: The current game state
+            turn_structure_text: Optional formatted current turn steps.
+                When omitted, the default sequence is shown.
         """
         # Format rule text sections
         if original_rule_text:
@@ -1016,6 +1019,16 @@ class PromptBuilder:
         except FlagSchemaError:
             supported_flags = "Flag schema unavailable."
 
+        if turn_structure_text is None:
+            from ..turn_structure import (
+                default_turn_structure,
+                format_turn_structure,
+            )
+
+            turn_structure_text = format_turn_structure(
+                default_turn_structure()
+            )
+
         content = prompts.JUDGE_MAINTAIN_STATE_TEMPLATE.format(
             proposal_type=proposal.type.value,
             original_rule_section=original_section,
@@ -1023,6 +1036,7 @@ class PromptBuilder:
             current_target_score=game_state.target_score,
             current_vote_counts=format_vote_counts(game_state),
             current_flags=current_flags,
+            current_turn_structure=turn_structure_text,
             supported_flags=supported_flags,
             json_format_enforcement=prompts.JSON_FORMAT_ENFORCEMENT,
         )

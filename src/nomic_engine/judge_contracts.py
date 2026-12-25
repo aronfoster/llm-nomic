@@ -47,3 +47,4 @@ class StateUpdates(TypedDict, total=False):
     flags: dict[str, Any]
     target_score: int | None
     vote_counts: dict[str, int]
+    turn_structure: dict[str, Any]

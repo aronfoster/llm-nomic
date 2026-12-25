@@ -35,6 +35,7 @@ from ..llm.parsers import ProposalResponse, RevisionResponse, VoteResponse
 from ..llm.prompt_input_log import PromptCall, log_prompt_input
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
+from ..turn_structure import append_step_guidance
 from ..usage_budget import (
     LlmCallOptions,
     UsageBudgetExceeded,
@@ -176,6 +177,7 @@ class LLMPlayer(BasePlayer):
         continue_turn: bool = False,
         withdrawal_attempt: int = 0,
         max_withdrawal_retries: int = 0,
+        step_guidance: str | None = None,
         post_parse_validator: Callable[[ProposalResponse], None] | None = None,
     ) -> Proposal:
         """
@@ -209,6 +211,12 @@ class LLMPlayer(BasePlayer):
                 memory_content=self._read_own_memory(),
             )
         )
+
+        if step_guidance:
+            user_msg = ChatMessage(
+                role="user",
+                content=append_step_guidance(user_msg.content, step_guidance),
+            )
 
         # Reset history for a fresh turn, unless this is a pivot retry.
         if not continue_turn:
@@ -268,6 +276,7 @@ class LLMPlayer(BasePlayer):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> None:
         """
         Initialise the discusser's conversation history for a new round.
@@ -294,13 +303,54 @@ class LLMPlayer(BasePlayer):
                 memory_content=self._read_own_memory(),
             )
         )
+        if step_guidance:
+            user_msg = ChatMessage(
+                role="user",
+                content=append_step_guidance(user_msg.content, step_guidance),
+            )
         self._reset_history(system_msg, user_msg)
+
+    def continue_discussion_turn(
+        self,
+        proposal: Proposal,
+        game_state: GameState,
+        rules: list[Rule],
+        step_guidance: str | None = None,
+    ) -> None:
+        """Append a new discussion instruction and keep prior turn history."""
+        if not self.turn_history:
+            self.begin_discussion_turn(
+                proposal=proposal,
+                game_state=game_state,
+                rules=rules,
+                step_guidance=step_guidance,
+            )
+            return
+
+        self._current_move_number = game_state.move_number
+        _system_msg, user_msg = (
+            self.prompt_builder.build_discusser_system_message(
+                proposal=proposal,
+                rules=rules,
+                game_state=game_state,
+                player_name=self.player_name,
+                personality=self.personality,
+                memory_content=self._read_own_memory(),
+            )
+        )
+        if step_guidance:
+            user_msg = ChatMessage(
+                role="user",
+                content=append_step_guidance(user_msg.content, step_guidance),
+            )
+        self.turn_history.append(user_msg)
 
     def discuss(
         self,
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Discussion:
         """
         Provide discussion/commentary on a proposal using an LLM.
@@ -363,6 +413,7 @@ class LLMPlayer(BasePlayer):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
         discussions: list[Discussion] | None = None,
     ) -> Vote:
         """
@@ -398,6 +449,21 @@ class LLMPlayer(BasePlayer):
 
         allow_abstention = game_state.flags.get("allow_abstention", False)
 
+        # Voters who never proposed or discussed still need this turn's
+        # system context: rules, scores, personality, and memory.
+        if not self.turn_history:
+            system_msg, _user_msg = (
+                self.prompt_builder.build_discusser_system_message(
+                    proposal=proposal,
+                    rules=rules,
+                    game_state=game_state,
+                    player_name=self.player_name,
+                    personality=self.personality,
+                    memory_content=self._read_own_memory(),
+                )
+            )
+            self.turn_history = [system_msg]
+
         # Build vote instruction and append to history (continues turn)
         vote_instruction = self.prompt_builder.build_vote_instruction(
             proposal=proposal,
@@ -407,6 +473,13 @@ class LLMPlayer(BasePlayer):
             personality=self.personality,
             game_state=game_state,
         )
+        if step_guidance:
+            vote_instruction = ChatMessage(
+                role="user",
+                content=append_step_guidance(
+                    vote_instruction.content, step_guidance
+                ),
+            )
         self.turn_history.append(vote_instruction)
 
         parse_fn: Callable[[str], VoteResponse]
@@ -565,6 +638,7 @@ class LLMPlayer(BasePlayer):
         discussions: list[Discussion],
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
         post_parse_validator: Callable[[RevisionResponse], None] | None = None,
     ) -> Proposal | None:
         """
@@ -595,6 +669,13 @@ class LLMPlayer(BasePlayer):
             discussions=discussions,
             personality=self.personality,
         )
+        if step_guidance:
+            revision_instruction = ChatMessage(
+                role="user",
+                content=append_step_guidance(
+                    revision_instruction.content, step_guidance
+                ),
+            )
         self.turn_history.append(revision_instruction)
 
         # Retry loop with maximum attempts
