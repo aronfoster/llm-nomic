@@ -44,6 +44,7 @@ from .constants import (
     RULES_JSONL_FILE,
     RULES_MD_FILE,
     TOKEN_USAGE_FILE,
+    TURN_STRUCTURE_FILE,
 )
 from .core.rules_manager import RulesManager
 from .data_models import (
@@ -505,7 +506,13 @@ def _is_snapshot_path(path: str) -> bool:
 
 def _is_allowlisted(path: str) -> bool:
     fixed = {f"{GAME_PREFIX}{name}" for name in FIXED_FILES}
-    return path in fixed or _is_memory_path(path) or _is_snapshot_path(path)
+    optional = {f"{GAME_PREFIX}{TURN_STRUCTURE_FILE}"}
+    return (
+        path in fixed
+        or path in optional
+        or _is_memory_path(path)
+        or _is_snapshot_path(path)
+    )
 
 
 def _keep_env_name(value: object) -> bool:
@@ -1249,7 +1256,8 @@ def _inventory(
     extras = sorted(
         path
         for path in contents
-        if path.startswith(f"{GAME_PREFIX}memories/")
+        if path == f"{GAME_PREFIX}{TURN_STRUCTURE_FILE}"
+        or path.startswith(f"{GAME_PREFIX}memories/")
         or path.startswith(f"{GAME_PREFIX}snapshots/")
     )
     for path in extras:
@@ -1631,6 +1639,12 @@ def _collect_game(
     mtimes: dict[str, str] = {}
     for name in FIXED_FILES:
         _consider(game_dir / name, f"{GAME_PREFIX}{name}", contents, mtimes)
+    _consider(
+        game_dir / TURN_STRUCTURE_FILE,
+        f"{GAME_PREFIX}{TURN_STRUCTURE_FILE}",
+        contents,
+        mtimes,
+    )
     _collect_memories(game_dir, contents, mtimes)
     _collect_snapshots(game_dir, contents, mtimes)
     for label, data in contents.items():

@@ -48,6 +48,7 @@ verified checkpoint. Resume a game only when verify prints
 ```text
 manifest.json
 game/config.yml
+game/turn_structure.yml
 game/game_state.json
 game/rules.jsonl
 game/rules.md
@@ -69,6 +70,7 @@ Only these game files are read:
 | Path | Role |
 | --- | --- |
 | `config.yml` | Players, judge, budget, and other effective settings |
+| `turn_structure.yml` | Ordered turn steps. Absent on games created before this file existed; those games use the default propose, discuss, revise, vote, resolve sequence |
 | `game_state.json` | Scores, turn, flags, vote counts |
 | `rules.jsonl` | Authoritative rules |
 | `rules.md` | Rendered rules, checked against `rules.jsonl` when present |

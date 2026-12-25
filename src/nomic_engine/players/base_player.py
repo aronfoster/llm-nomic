@@ -46,6 +46,7 @@ class BasePlayer(ABC):
         continue_turn: bool = False,
         withdrawal_attempt: int = 0,
         max_withdrawal_retries: int = 0,
+        step_guidance: str | None = None,
     ) -> Proposal:
         """
         Generate a proposal for a rule change.
@@ -59,6 +60,8 @@ class BasePlayer(ABC):
                 (0 on the first attempt, 1+ on retries).
             max_withdrawal_retries: The maximum number of withdrawal retries
                 configured for this game.
+            step_guidance: Optional player-facing instructions for this
+                propose step.
 
         Returns:
             A complete Proposal object representing the player's
@@ -72,6 +75,7 @@ class BasePlayer(ABC):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> None:
         """
         Initialise the player's discussion context for a new round.
@@ -88,6 +92,8 @@ class BasePlayer(ABC):
             proposal: The proposal being discussed.
             game_state: The current state of the game.
             rules: The current list of all rules.
+            step_guidance: Optional player-facing instructions for this
+                discussion step.
         """
         pass
 
@@ -97,6 +103,7 @@ class BasePlayer(ABC):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Discussion:
         """
         Provide discussion/commentary on a proposal.
@@ -109,6 +116,8 @@ class BasePlayer(ABC):
             proposal: The proposal being discussed.
             game_state: The current state of the game.
             rules: The current list of all rules.
+            step_guidance: Optional player-facing instructions for this
+                discussion step.
 
         Returns:
             A Discussion object containing the player's discussion.
@@ -118,7 +127,11 @@ class BasePlayer(ABC):
 
     @abstractmethod
     def vote(
-        self, proposal: Proposal, game_state: GameState, rules: list[Rule]
+        self,
+        proposal: Proposal,
+        game_state: GameState,
+        rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Vote:
         """
         Cast a vote on a proposal.
@@ -127,6 +140,8 @@ class BasePlayer(ABC):
             proposal: The proposal being voted on.
             game_state: The current state of the game.
             rules: The current list of all rules.
+            step_guidance: Optional player-facing instructions for this
+                vote step.
 
         Returns:
             A complete Vote object representing the player's vote.
@@ -177,6 +192,7 @@ class BasePlayer(ABC):
         discussions: list[Discussion],
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Proposal | None:
         """
         Allow the player to revise their proposal based on discussion.
@@ -186,6 +202,8 @@ class BasePlayer(ABC):
             discussions: A list of Discussion objects from all players.
             game_state: The current state of the game.
             rules: The current list of all rules.
+            step_guidance: Optional player-facing instructions for this
+                revise step.
 
         Returns:
             The (potentially) revised Proposal object,

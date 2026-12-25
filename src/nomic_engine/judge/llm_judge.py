@@ -522,12 +522,22 @@ class LLMJudge(BaseJudge):
 
         # Append only the maintain_state prompt. The shared prefix was
         # seeded by get_veto on this adopted-proposal path.
+        from ..turn_structure import (
+            TurnStructure,
+            default_turn_structure,
+            format_turn_structure,
+        )
+
+        structure = getattr(game_manager, "turn_structure", None)
+        if not isinstance(structure, TurnStructure):
+            structure = default_turn_structure()
         maintain_state_prompt = (
             self.prompt_builder.build_judge_maintain_state_prompt(
                 proposal=proposal,
                 original_rule_text=original_rule_text,
                 new_rule_text=new_rule_text,
                 game_state=game_manager.game_state,
+                turn_structure_text=format_turn_structure(structure),
             )
         )
         self.turn_history.append(maintain_state_prompt)
@@ -588,6 +598,9 @@ class LLMJudge(BaseJudge):
         vote_counts_val = data.get("vote_counts") or {}
         if vote_counts_val:
             state_updates["vote_counts"] = vote_counts_val
+        turn_structure_val = data.get("turn_structure")
+        if turn_structure_val is not None:
+            state_updates["turn_structure"] = turn_structure_val
 
         if state_updates:
             logger.info(

@@ -96,6 +96,7 @@ class MaintainStateResponse(TypedDict):
     flags: dict[str, Any]
     target_score: int | None
     vote_counts: dict[str, int]
+    turn_structure: dict[str, Any] | None
 
 
 def _parse_operation_type(raw: object) -> OperationName:
@@ -938,7 +939,8 @@ def parse_judge_maintain_state_response(
         "private_thoughts": "Reasoning about state changes...",
         "flags": {"vote_mode": "majority"},  # or {}
         "target_score": 100,  # or null
-        "vote_counts": {"Ada": 2}  # optional; omit or {} to leave unchanged
+        "vote_counts": {"Ada": 2},  # optional; omit or {} to leave unchanged
+        "turn_structure": null  # or {"steps": [...]}
     }
 
     Args:
@@ -946,7 +948,7 @@ def parse_judge_maintain_state_response(
 
     Returns:
         A validated MaintainStateResponse with keys: private_thoughts,
-        flags, target_score
+        flags, target_score, vote_counts, turn_structure
 
     Raises:
         ValueError: If the response is not valid JSON, missing required
@@ -966,7 +968,7 @@ def parse_judge_maintain_state_response(
         raise ValueError(
             f"Response is not valid JSON. Error: {e}. "
             f"Expected a JSON object with keys: private_thoughts, flags, "
-            f"target_score."
+            f"target_score. Optional keys: vote_counts, turn_structure."
         )
 
     # Step 3: Validate that it's a dictionary
@@ -1014,7 +1016,21 @@ def parse_judge_maintain_state_response(
         vote_counts_raw, known_players=valid_players
     )
 
-    # Step 8: Build StateUpdates and validate against schema
+    # Step 8: Optional turn_structure. Null or omitted means no change.
+    # An invalid structure raises ValueError so the judge retry loop
+    # can ask again without writing the current file.
+    turn_structure_raw = data.get("turn_structure")
+    turn_structure_m: dict[str, Any] | None = None
+    if turn_structure_raw is not None:
+        from ..turn_structure import (
+            parse_turn_structure,
+            turn_structure_payload,
+        )
+
+        parsed_structure = parse_turn_structure(turn_structure_raw)
+        turn_structure_m = turn_structure_payload(parsed_structure)
+
+    # Step 9: Build StateUpdates and validate against schema
     state_updates: dict[str, Any] = {}
     if flags:
         state_updates["flags"] = flags
@@ -1022,6 +1038,8 @@ def parse_judge_maintain_state_response(
         state_updates["target_score"] = target_score
     if vote_counts:
         state_updates["vote_counts"] = vote_counts
+    if turn_structure_m is not None:
+        state_updates["turn_structure"] = turn_structure_m
 
     # This will validate flag names and values against the schema
     validate_state_updates(state_updates)
@@ -1034,4 +1052,5 @@ def parse_judge_maintain_state_response(
         flags=flags_m,
         target_score=target_score_m,
         vote_counts=vote_counts,
+        turn_structure=turn_structure_m,
     )

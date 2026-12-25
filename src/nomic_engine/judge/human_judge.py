@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+import yaml
+
 from ..judge_contracts import (
     JudgeScoreResponse,
     JudgeVetoResponse,
@@ -193,6 +195,20 @@ class HumanJudge(BaseJudge):
 
         print(f"Vote counts: {format_vote_counts(game_manager.game_state)}")
 
+        from ..turn_structure import (
+            TurnStructure,
+            default_turn_structure,
+            format_turn_structure,
+            parse_turn_structure,
+            turn_structure_payload,
+        )
+
+        current_structure = getattr(game_manager, "turn_structure", None)
+        if not isinstance(current_structure, TurnStructure):
+            current_structure = default_turn_structure()
+        print("\n=== Current Turn Structure ===")
+        print(format_turn_structure(current_structure))
+
         # Display supported flags
         print("\n=== Supported Flags ===")
         print(format_supported_flags())
@@ -309,9 +325,9 @@ class HumanJudge(BaseJudge):
                 if not raw:
                     break
                 try:
-                    parsed = int(raw)
+                    parsed_count = int(raw)
                     validated = validate_vote_count(
-                        parsed, label=f"vote count for {player_name}"
+                        parsed_count, label=f"vote count for {player_name}"
                     )
                 except ValueError as exc:
                     print(f"Invalid input: {exc}. Try again.")
@@ -327,6 +343,35 @@ class HumanJudge(BaseJudge):
 
         if vote_count_updates:
             state_updates["vote_counts"] = vote_count_updates
+
+        print("\n--- Turn Structure ---")
+        print(
+            "Press Enter to keep the current steps. To replace them, "
+            "enter YAML with a steps list."
+        )
+        while True:
+            structure_input = input(
+                "New turn structure YAML (or Enter to skip): "
+            ).strip()
+            if not structure_input:
+                break
+            try:
+                loaded: object = yaml.safe_load(structure_input)
+                parsed = parse_turn_structure(loaded)
+            except (ValueError, yaml.YAMLError) as exc:
+                print(f"Invalid turn structure: {exc}. Try again.")
+                continue
+            if parsed.model_dump(mode="json", exclude_none=True) != (
+                current_structure.model_dump(mode="json", exclude_none=True)
+            ):
+                state_updates["turn_structure"] = turn_structure_payload(
+                    parsed
+                )
+                logger.info(
+                    "Human judge changed turn structure to %s",
+                    ", ".join(parsed.step_kinds()),
+                )
+            break
 
         if state_updates:
             print(f"\nState updates: {state_updates}")

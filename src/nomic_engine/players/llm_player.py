@@ -35,6 +35,7 @@ from ..llm.parsers import ProposalResponse, RevisionResponse, VoteResponse
 from ..llm.prompt_input_log import PromptCall, log_prompt_input
 from ..llm.retry_helper import llm_retry_loop
 from ..memory.memory_manager import MemoryManager
+from ..turn_structure import append_step_guidance
 from ..usage_budget import (
     LlmCallOptions,
     UsageBudgetExceeded,
@@ -176,6 +177,7 @@ class LLMPlayer(BasePlayer):
         continue_turn: bool = False,
         withdrawal_attempt: int = 0,
         max_withdrawal_retries: int = 0,
+        step_guidance: str | None = None,
         post_parse_validator: Callable[[ProposalResponse], None] | None = None,
     ) -> Proposal:
         """
@@ -209,6 +211,12 @@ class LLMPlayer(BasePlayer):
                 memory_content=self._read_own_memory(),
             )
         )
+
+        if step_guidance:
+            user_msg = ChatMessage(
+                role="user",
+                content=append_step_guidance(user_msg.content, step_guidance),
+            )
 
         # Reset history for a fresh turn, unless this is a pivot retry.
         if not continue_turn:
@@ -268,6 +276,7 @@ class LLMPlayer(BasePlayer):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> None:
         """
         Initialise the discusser's conversation history for a new round.
@@ -294,6 +303,11 @@ class LLMPlayer(BasePlayer):
                 memory_content=self._read_own_memory(),
             )
         )
+        if step_guidance:
+            user_msg = ChatMessage(
+                role="user",
+                content=append_step_guidance(user_msg.content, step_guidance),
+            )
         self._reset_history(system_msg, user_msg)
 
     def discuss(
@@ -301,6 +315,7 @@ class LLMPlayer(BasePlayer):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Discussion:
         """
         Provide discussion/commentary on a proposal using an LLM.
@@ -363,6 +378,7 @@ class LLMPlayer(BasePlayer):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
         discussions: list[Discussion] | None = None,
     ) -> Vote:
         """
@@ -407,6 +423,13 @@ class LLMPlayer(BasePlayer):
             personality=self.personality,
             game_state=game_state,
         )
+        if step_guidance:
+            vote_instruction = ChatMessage(
+                role="user",
+                content=append_step_guidance(
+                    vote_instruction.content, step_guidance
+                ),
+            )
         self.turn_history.append(vote_instruction)
 
         parse_fn: Callable[[str], VoteResponse]
@@ -565,6 +588,7 @@ class LLMPlayer(BasePlayer):
         discussions: list[Discussion],
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
         post_parse_validator: Callable[[RevisionResponse], None] | None = None,
     ) -> Proposal | None:
         """
@@ -595,6 +619,13 @@ class LLMPlayer(BasePlayer):
             discussions=discussions,
             personality=self.personality,
         )
+        if step_guidance:
+            revision_instruction = ChatMessage(
+                role="user",
+                content=append_step_guidance(
+                    revision_instruction.content, step_guidance
+                ),
+            )
         self.turn_history.append(revision_instruction)
 
         # Retry loop with maximum attempts

@@ -155,14 +155,26 @@ Vote counts:
 Current Flags:
 {current_flags}
 
+=== CURRENT TURN STRUCTURE ===
+{current_turn_structure}
+
 === SUPPORTED ENGINE CAPABILITIES ===
 {supported_flags}
 
+Supported turn step kinds: propose, discuss, revise, vote, resolve.
+A valid structure has exactly one propose, one vote, and one resolve;
+vote comes after propose; resolve is last and comes after vote;
+discuss and revise come after propose; revise comes before vote.
+Optional step fields: label, guidance (player-facing instructions).
+
 Your task is to determine if this rule change requires updating the engine
-configuration (flags or target_score). Consider:
+configuration (flags, target_score, or turn structure). Consider:
 - Does the new/amended rule define a winning score? Update target_score.
 - Does the rule change voting requirements? Update vote_mode flag.
 - Does the rule reference engine behavior that maps to a supported flag?
+- Does the rule add, skip, or reorder turn steps (for example an extra
+  discussion round before or after voting)? Return a full replacement
+  turn_structure.
 
 Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
 1. "private_thoughts" (your reasoning about whether state changes are needed)
@@ -170,21 +182,34 @@ Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
 3. "target_score" (integer for new target, or null to leave unchanged)
 4. "vote_counts" (optional object of player name -> integer votes held;
    omit or {{}} to leave unchanged)
+5. "turn_structure" (full replacement object with "steps", or null to
+   leave the current structure unchanged)
 
 Examples:
 {{"private_thoughts": "Rule sets winning score to 100 points.",
-  "flags": {{}}, "target_score": 100}}
+  "flags": {{}}, "target_score": 100, "turn_structure": null}}
 {{"private_thoughts": "Rule changes voting to majority.",
-  "flags": {{"vote_mode": "majority"}}, "target_score": null}}
+  "flags": {{"vote_mode": "majority"}}, "target_score": null,
+  "turn_structure": null}}
+{{"private_thoughts": "Rule adds a discussion round after voting.",
+  "flags": {{}}, "target_score": null, "turn_structure": {{"steps": [
+    {{"kind": "propose"}}, {{"kind": "discuss"}}, {{"kind": "revise"}},
+    {{"kind": "vote"}}, {{"kind": "discuss", "label": "Post-vote discussion"}},
+    {{"kind": "resolve"}}
+  ]}}}}
 {{"private_thoughts": "No engine changes needed.",
-  "flags": {{}}, "target_score": null}}
+  "flags": {{}}, "target_score": null, "vote_counts": {{}},
+  "turn_structure": null}}
 {{"private_thoughts": "Rule gives the proposer two votes.",
-  "flags": {{}}, "target_score": null, "vote_counts": {{"Ada": 2}}}}
+  "flags": {{}}, "target_score": null, "vote_counts": {{"Ada": 2}},
+  "turn_structure": null}}
 
 IMPORTANT: Only include flags that need to be CHANGED. Return {{}} for flags
 if no changes are needed. Return null for target_score if it should remain
 unchanged. Include vote_counts only for players whose allowance changes.
-Each vote count must be an integer from 0 to 100.
+Each vote count must be an integer from 0 to 100. Return null for
+turn_structure if the steps should stay as they are. An invalid
+turn_structure is rejected and you will be asked to retry.
 
 {json_format_enforcement}
 """
@@ -347,6 +372,7 @@ exact keys in order:
 2. "flags" (object with flag name -> value mappings, or {{}})
 3. "target_score" (integer or null)
 4. "vote_counts" (optional object of player name -> integer, or {{}})
+5. "turn_structure" (full replacement object with "steps", or null)
 
 Remember:
 - flags must be an object/dict (can be empty {{}})
@@ -354,6 +380,8 @@ Remember:
 - target_score must be null or a positive integer
 - Flag names and values must match the supported schema
 - vote_counts values must be integers from 0 to 100
+- turn_structure must be null or a valid steps list; an invalid
+  structure is rejected
 
 No other text. Just the JSON object:"""
 

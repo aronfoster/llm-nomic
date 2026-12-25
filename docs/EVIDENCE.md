@@ -106,6 +106,24 @@ when a vote-count change is applied. Archives copy those files.
 per player when a ballot shows a different allowance. Threshold,
 majority, and unanimity checks use those summed weights.
 
+## Turn structure
+
+**Where.** Current steps: `game/turn_structure.yml`, written at game
+creation and rewritten when the judge changes the sequence during
+state maintenance. Games created before this file existed have no
+copy; load uses the default propose, discuss, revise, vote, resolve
+sequence. Each adopted change is also recorded as
+`EVENT: turn_structure_updated` in `game_log.jsonl` (previous steps,
+new steps, and the full structure) and under `### Judge State
+Maintenance` in that move's `game_transcript.md` section. Archives
+include `game/turn_structure.yml` when the file is present.
+
+**Replay.** The structure in force for a move is the file as of the
+previous completed move, plus any `turn_structure_updated` event on
+an earlier adopted proposal. A missing file means the default
+sequence. Step `guidance` text is player-facing and appears in
+`PROMPT_INPUT` records when a model call received it.
+
 ## Turn order and proposer
 
 **Where.** `turn_order` and `current_player_name` in

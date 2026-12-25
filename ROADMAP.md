@@ -667,8 +667,9 @@ This is the long-term backlog and TODO scratchpad.
   * Rule snapshots, memory snapshots, score snapshots for replays
 
 * **Dynamic Game Structure**
-  * Create "turn structure" game file that defines each step, and can be changed by the judge (maybe players, too, by consensus?). This allows extra steps to be created, or order of steps to be changed.
-    * Therefore if rules change the turn steps (e.g an additional round of discussion after voting) it can be supported. Might need to ask the judge to define the steps and provide some guidance to the players.
+  * ~~Create "turn structure" game file that defines each step, and can be changed by the judge (maybe players, too, by consensus?). This allows extra steps to be created, or order of steps to be changed.~~ *(LN-35)*
+    * ~~Therefore if rules change the turn steps (e.g an additional round of discussion after voting) it can be supported. Might need to ask the judge to define the steps and provide some guidance to the players.~~
+    * Implemented: `turn_structure.yml` holds the ordered steps. Missing files keep the default sequence. The judge can replace the structure during `maintain_state`; invalid updates retry and do not overwrite the file. Changes are logged in `game_log.jsonl`, `game_transcript.md`, and archives. Player consensus edits are still open.
   * Explore tool calling/MCP to allow players+judge to dynamically modify turn processing.
   * Update judge prompt to have it remind itself on future turns if game state must change.
   * ~~Support for multiple votes per player~~ *(LN-36, [#174](https://github.com/aronfoster/llm-nomic/pull/174))*

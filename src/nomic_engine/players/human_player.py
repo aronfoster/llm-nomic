@@ -45,6 +45,7 @@ class HumanPlayer(BasePlayer):
         continue_turn: bool = False,
         withdrawal_attempt: int = 0,
         max_withdrawal_retries: int = 0,
+        step_guidance: str | None = None,
     ) -> Proposal:
         """
         Interactively gather a proposal from the human player.
@@ -93,6 +94,8 @@ class HumanPlayer(BasePlayer):
                 )
         else:
             print(f"\n--- {self.player_label}'s Turn: Making a Proposal ---")
+        if step_guidance:
+            print(f"Guidance: {step_guidance}")
 
         # Get proposal type
         while True:
@@ -160,6 +163,7 @@ class HumanPlayer(BasePlayer):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> None:
         """
         No-op for human players.
@@ -171,7 +175,9 @@ class HumanPlayer(BasePlayer):
             proposal: The proposal being discussed (unused).
             game_state: The current state of the game (unused).
             rules: The current list of all rules (unused).
+            step_guidance: Optional step guidance (unused; discuss prints it).
         """
+        del proposal, game_state, rules, step_guidance
 
     def on_proposal_updated(
         self,
@@ -238,6 +244,7 @@ class HumanPlayer(BasePlayer):
         proposal: Proposal,
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Discussion:
         """
         Allow the human player to discuss a proposal.
@@ -254,6 +261,8 @@ class HumanPlayer(BasePlayer):
             If the player skips, Discussion.text will be empty.
         """
         print(f"\n--- {self.player_label}'s Turn: Discussion Phase ---")
+        if step_guidance:
+            print(f"Guidance: {step_guidance}")
         print(f"Proposal by {proposal.proposer_name}:")
         print(f"  Type: {proposal.type.value}")
         if proposal.target_rule_id:
@@ -293,7 +302,11 @@ class HumanPlayer(BasePlayer):
         )
 
     def vote(
-        self, proposal: Proposal, game_state: GameState, rules: list[Rule]
+        self,
+        proposal: Proposal,
+        game_state: GameState,
+        rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Vote:
         """
         Gather a vote from the human player.
@@ -310,6 +323,8 @@ class HumanPlayer(BasePlayer):
             A Vote object representing the player's vote.
         """
         print(f"\n--- {self.player_label}'s Turn: Voting Phase ---")
+        if step_guidance:
+            print(f"Guidance: {step_guidance}")
         print(f"Proposal by {proposal.proposer_name}:")
         print(f"  Type: {proposal.type.value}")
         if proposal.target_rule_id:
@@ -445,6 +460,7 @@ class HumanPlayer(BasePlayer):
         discussions: list[Discussion],
         game_state: GameState,
         rules: list[Rule],
+        step_guidance: str | None = None,
     ) -> Proposal | None:
         """
         Allow the human player to revise their proposal based on discussion.
@@ -463,6 +479,8 @@ class HumanPlayer(BasePlayer):
             or None if the player chooses to withdraw the proposal.
         """
         print(f"\n--- {self.player_label}'s Turn: Revision Phase ---")
+        if step_guidance:
+            print(f"Guidance: {step_guidance}")
 
         # Print original proposal details
         print("\nOriginal Proposal:")

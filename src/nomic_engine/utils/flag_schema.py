@@ -269,3 +269,8 @@ def validate_state_updates(state_updates: dict[str, Any]) -> None:
         from ..votes import validate_vote_counts
 
         validate_vote_counts(state_updates["vote_counts"])
+
+    if "turn_structure" in state_updates:
+        from ..turn_structure import parse_turn_structure
+
+        parse_turn_structure(state_updates["turn_structure"])

@@ -16,6 +16,7 @@ from ..constants import (
     RULES_JSONL_FILE,
     RULES_MD_FILE,
     TOKEN_USAGE_FILE,
+    TURN_STRUCTURE_FILE,
 )
 from ..data_models import GameConfig, GameState, JudgeType
 from ..game_logger import GameLogger
@@ -25,6 +26,11 @@ from ..memory.memory_manager import (
     build_player_memory_template,
 )
 from ..rng import GameRng
+from ..turn_structure import (
+    TurnStructure,
+    load_turn_structure_or_default,
+    save_turn_structure,
+)
 from ..usage_budget import UsageBudgetGuard
 from ..utils.token_usage_logger import TokenUsageLogger
 from .rules_manager import RulesManager
@@ -49,6 +55,7 @@ class GameManager:
 
         # Define all file paths
         self.config_path = self.game_dir / CONFIG_FILE
+        self.turn_structure_path = self.game_dir / TURN_STRUCTURE_FILE
         self.game_state_path = self.game_dir / GAME_STATE_FILE
         self.rules_jsonl_path = self.game_dir / RULES_JSONL_FILE
         self.rules_md_path = self.game_dir / RULES_MD_FILE
@@ -59,6 +66,7 @@ class GameManager:
 
         # Initialize component attributes
         self.game_config: GameConfig | None = None
+        self.turn_structure: TurnStructure | None = None
         self.game_state: GameState | None = None
         self.rules_manager: RulesManager | None = None
         self.memory_manager: MemoryManager | None = None
@@ -72,6 +80,8 @@ class GameManager:
 
         Loads:
         - Game configuration from config.yml
+        - Turn structure from turn_structure.yml, or the default
+          sequence when that file is absent
         - Game state from game_state.json
         - Rules from rules.jsonl
 
@@ -87,6 +97,12 @@ class GameManager:
             with self.config_path.open("r", encoding="utf-8") as f:
                 config_data = yaml.safe_load(f)
             self.game_config = GameConfig(**config_data)
+            self.turn_structure = load_turn_structure_or_default(self.game_dir)
+            logger.info(
+                "Loaded turn structure with %d step(s): %s",
+                len(self.turn_structure.steps),
+                ", ".join(self.turn_structure.step_kinds()),
+            )
             self.usage_guard = UsageBudgetGuard(
                 self.game_config.budget,
                 log_path=self.token_usage_path,
@@ -209,3 +225,17 @@ class GameManager:
         self.rules_manager.render_to_markdown(self.rules_md_path)
 
         logger.info(f"Saved {len(self.rules_manager.rules)} rules")
+
+    def save_turn_structure(self, structure: TurnStructure) -> None:
+        """Persist a validated turn structure and keep it in memory.
+
+        The write happens only after validation, so a rejected update
+        cannot replace the current file.
+        """
+        save_turn_structure(self.turn_structure_path, structure)
+        self.turn_structure = structure
+        logger.info(
+            "Saved turn structure with %d step(s): %s",
+            len(structure.steps),
+            ", ".join(structure.step_kinds()),
+        )
