@@ -390,6 +390,36 @@ class GameState(BaseModel):
             "before RNG support; those games start a fresh stream."
         ),
     )
+    vote_counts: Dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "Votes held by each player. A missing player, or an absent "
+            "mapping on a saved game, means one vote. Zero is allowed."
+        ),
+    )
+
+    @field_validator("vote_counts", mode="before")
+    @classmethod
+    def _validate_vote_counts_before(cls, value: object) -> object:
+        """Reject coerced booleans and non-integer vote counts."""
+        if value is None:
+            return {}
+        from .votes import validate_vote_counts
+
+        return validate_vote_counts(value)
+
+    @model_validator(mode="after")
+    def _validate_vote_count_players(self) -> "GameState":
+        """Vote-count keys must name players in the turn order."""
+        unknown = [
+            name for name in self.vote_counts if name not in self.turn_order
+        ]
+        if unknown:
+            raise ValueError(
+                "vote_counts references unknown player(s): "
+                f"{', '.join(unknown)}."
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_flags(self) -> "GameState":
@@ -451,6 +481,43 @@ class Vote(BaseModel):
     vote: Literal["YES", "NO", "ABSTAIN"]
     reason: Optional[str] = None
     private_thoughts: Optional[str] = None
+    yes_votes: Optional[int] = Field(
+        default=None,
+        description=(
+            "YES votes on this ballot. Absent on legacy one-vote "
+            "records, which count as one vote in ``vote``."
+        ),
+    )
+    no_votes: Optional[int] = Field(
+        default=None,
+        description="NO votes on this ballot.",
+    )
+    abstain_votes: Optional[int] = Field(
+        default=None,
+        description="ABSTAIN votes on this ballot.",
+    )
+
+    @field_validator("yes_votes", "no_votes", "abstain_votes", mode="before")
+    @classmethod
+    def _reject_invalid_ballot_count(cls, value: object) -> object:
+        """Reject booleans and non-integers on ballot counts."""
+        if value is None:
+            return value
+        from .votes import validate_vote_count
+
+        return validate_vote_count(value, label="ballot count")
+
+    @model_validator(mode="after")
+    def _ballot_fields_are_complete(self) -> "Vote":
+        """Ballot counts are either all absent or all present."""
+        fields = (self.yes_votes, self.no_votes, self.abstain_votes)
+        present = [item is not None for item in fields]
+        if any(present) and not all(present):
+            raise ValueError(
+                "yes_votes, no_votes, and abstain_votes must all be "
+                "set together."
+            )
+        return self
 
 
 # --- Root Model Library (for models.yml) ---
@@ -511,6 +578,13 @@ class VoteResult(BaseModel):
     no_count: int = Field(..., description="Number of NO votes")
     abstain_count: int = Field(..., description="Number of ABSTAIN votes")
     total_voters: int = Field(..., description="Total number of voters")
+    total_votes: Optional[int] = Field(
+        default=None,
+        description=(
+            "Sum of vote weights cast. When omitted, equals "
+            "yes_count + no_count + abstain_count."
+        ),
+    )
     passed: bool = Field(
         ..., description="Whether the proposal passed the vote"
     )
@@ -521,6 +595,15 @@ class VoteResult(BaseModel):
             "'min_yes_votes', or 'unanimous_strict'"
         ),
     )
+
+    @model_validator(mode="after")
+    def _default_total_votes(self) -> "VoteResult":
+        """Fill total_votes from the directional counts when omitted."""
+        if self.total_votes is None:
+            self.total_votes = (
+                self.yes_count + self.no_count + self.abstain_count
+            )
+        return self
 
 
 class JudgeDecisions(BaseModel):

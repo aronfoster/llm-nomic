@@ -85,6 +85,27 @@ starts a fresh stream.
 score adjustments use those totals. Do not treat a judge-invented
 number as a roll; only engine-recorded results are authoritative.
 
+## Votes
+
+**Where.** Each completed move lists every player's ballot under
+`### Votes` in `game_transcript.md`. A player who holds one vote is
+recorded as `YES`, `NO`, or `ABSTAIN`. A player who holds more than
+one vote, or who splits a ballot, is recorded with the directional
+counts and the total, for example `YES 2 (2 votes)` or
+`YES 1, NO 1 (2 votes)`. A player who currently holds zero votes is
+recorded as `0 votes`. The same move then has a `**Vote Tally:**`
+line with YES, NO, ABSTAIN, and TOTAL vote weights. The structured
+`EVENT: vote_tally` line in `game_log.jsonl` repeats those totals and
+the per-player ballots. Current allowances live in `vote_counts` in
+`game_state.json`. A missing mapping, or a missing player, means one
+vote, so games saved before this facility still load. Judge
+`maintain_state` updates are listed under `### Judge State Maintenance`
+when a vote-count change is applied. Archives copy those files.
+
+**Replay.** Sum the recorded ballot weights. Do not count one vote
+per player when a ballot shows a different allowance. Threshold,
+majority, and unanimity checks use those summed weights.
+
 ## Turn order and proposer
 
 **Where.** `turn_order` and `current_player_name` in
@@ -94,8 +115,8 @@ proposer on `**Proposer:**`. The label is the player name, then
 personality and model in parentheses. The name is the first token.
 
 **Replay.** The engine sets `turn_order` at creation and does not
-change it. Judge state updates can change flags and `target_score`.
-They do not change `turn_order`. The proposer of move N is that
+change it. Judge state updates can change flags, `target_score`, and
+`vote_counts`. They do not change `turn_order`. The proposer of move N is that
 move's transcript line. After a non-victory save, `current_player_name`
 is the next proposer and `move_number` is the next move, because the
 turn advances before the save. On victory the turn does not advance,

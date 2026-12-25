@@ -671,7 +671,7 @@ This is the long-term backlog and TODO scratchpad.
     * Therefore if rules change the turn steps (e.g an additional round of discussion after voting) it can be supported. Might need to ask the judge to define the steps and provide some guidance to the players.
   * Explore tool calling/MCP to allow players+judge to dynamically modify turn processing.
   * Update judge prompt to have it remind itself on future turns if game state must change.
-  * Support for multiple votes per player
+  * ~~Support for multiple votes per player~~ *(LN-36)*
 
 * **Game Loop: Looping**
   * ~~Explore running more than one turn on application execution~~ *(Sprint 39)*

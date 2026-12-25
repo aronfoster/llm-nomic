@@ -43,6 +43,7 @@ from ..usage_budget import (
 )
 from ..utils.player_label import assemble_player_label
 from ..validation.revision import apply_modify_revision
+from ..votes import player_vote_count, zero_vote
 from .base_player import BasePlayer
 
 if TYPE_CHECKING:
@@ -383,6 +384,14 @@ class LLMPlayer(BasePlayer):
         """
         self._current_move_number = game_state.move_number
 
+        vote_count = player_vote_count(game_state, self.player_name)
+        if vote_count == 0:
+            logger.info(
+                "%s holds 0 votes; skipping the vote call.",
+                self.player_name,
+            )
+            return zero_vote(self.player_name)
+
         # Use empty list if discussions not provided
         if discussions is None:
             discussions = []
@@ -400,15 +409,34 @@ class LLMPlayer(BasePlayer):
         )
         self.turn_history.append(vote_instruction)
 
+        parse_fn: Callable[[str], VoteResponse]
+        if vote_count == 1:
+            parse_fn = parse_vote_response
+        else:
+
+            def parse_fn(response_text: str) -> VoteResponse:
+                return parse_vote_response(
+                    response_text, vote_count=vote_count
+                )
+
         # When ABSTAIN is forbidden, validate parsed votes against it
         abstain_validator: Callable[[VoteResponse], None] | None = None
         if not allow_abstention:
 
             def abstain_validator(parsed: VoteResponse) -> None:
-                if parsed.get("vote") == "ABSTAIN":
+                if parsed.get("vote") == "ABSTAIN" or parsed.get(
+                    "abstain_votes", 0
+                ):
                     raise ValueError(
                         "ABSTAIN is not permitted; you must vote YES or NO."
                     )
+
+        retry_template = prompts.VOTE_RETRY_TEMPLATE
+        if vote_count > 1:
+            retry_template = prompts.VOTE_MULTI_RETRY_TEMPLATE.format(
+                validation_error="{validation_error}",
+                vote_count=vote_count,
+            )
 
         # Retry loop with maximum attempts
         max_vote_retries = self.tuning.max_vote_retries
@@ -416,9 +444,9 @@ class LLMPlayer(BasePlayer):
             data = llm_retry_loop(
                 history=self.turn_history,
                 api_client=self.api_client,
-                parse_fn=parse_vote_response,
+                parse_fn=parse_fn,
                 max_retries=max_vote_retries,
-                retry_template=prompts.VOTE_RETRY_TEMPLATE,
+                retry_template=retry_template,
                 actor_label=self.player_label,
                 action_description="thinking...",
                 log_usage=lambda result: self._log_usage(result, "vote"),
@@ -433,9 +461,8 @@ class LLMPlayer(BasePlayer):
                 ),
             )
         except RuntimeError:
-            # All retries exhausted
+            fallback_reason = "LLM Error: Failed to generate valid vote."
             if not allow_abstention:
-                # ABSTAIN is forbidden — fall back to NO to avoid crashing
                 logger.error(
                     f"{self.player_name}: Failed to generate valid vote after "
                     f"{max_vote_retries} attempts. Defaulting to NO "
@@ -444,7 +471,10 @@ class LLMPlayer(BasePlayer):
                 return Vote(
                     player_name=self.player_name,
                     vote="NO",
-                    reason="LLM Error: Failed to generate valid vote.",
+                    reason=fallback_reason,
+                    yes_votes=0,
+                    no_votes=vote_count,
+                    abstain_votes=0,
                 )
             logger.error(
                 f"{self.player_name}: Failed to generate valid vote after "
@@ -453,14 +483,28 @@ class LLMPlayer(BasePlayer):
             return Vote(
                 player_name=self.player_name,
                 vote="ABSTAIN",
-                reason="LLM Error: Failed to generate valid vote.",
+                reason=fallback_reason,
+                yes_votes=0,
+                no_votes=0,
+                abstain_votes=vote_count,
             )
+
+        yes_votes = data.get("yes_votes")
+        no_votes = data.get("no_votes")
+        abstain_votes = data.get("abstain_votes")
+        if yes_votes is None or no_votes is None or abstain_votes is None:
+            yes_votes = vote_count if data["vote"] == "YES" else 0
+            no_votes = vote_count if data["vote"] == "NO" else 0
+            abstain_votes = vote_count if data["vote"] == "ABSTAIN" else 0
 
         return Vote(
             player_name=self.player_name,
             vote=data["vote"],
             reason=data["public_reason"],
             private_thoughts=data["private_thoughts"],
+            yes_votes=yes_votes,
+            no_votes=no_votes,
+            abstain_votes=abstain_votes,
         )
 
     def note_withdrawal_for_retry(

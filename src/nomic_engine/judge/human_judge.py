@@ -189,6 +189,9 @@ class HumanJudge(BaseJudge):
         print("\n=== Current Game State ===")
         print(f"Target score: {game_manager.game_state.target_score}")
         print(f"Flags: {game_manager.game_state.flags}")
+        from ..votes import format_vote_counts, player_vote_count
+
+        print(f"Vote counts: {format_vote_counts(game_manager.game_state)}")
 
         # Display supported flags
         print("\n=== Supported Flags ===")
@@ -285,6 +288,45 @@ class HumanJudge(BaseJudge):
 
         if flag_updates:
             state_updates["flags"] = flag_updates
+
+        print("\n--- Vote Counts ---")
+        print(
+            "Press Enter to keep a player's vote count unchanged. "
+            "Counts must be integers from 0 to 100."
+        )
+        vote_count_updates: dict[str, int] = {}
+        from ..votes import validate_vote_count
+
+        for player_name in game_manager.game_state.turn_order:
+            current_votes = player_vote_count(
+                game_manager.game_state, player_name
+            )
+            while True:
+                raw = input(
+                    f"New vote count for {player_name} "
+                    f"(current: {current_votes}): "
+                ).strip()
+                if not raw:
+                    break
+                try:
+                    parsed = int(raw)
+                    validated = validate_vote_count(
+                        parsed, label=f"vote count for {player_name}"
+                    )
+                except ValueError as exc:
+                    print(f"Invalid input: {exc}. Try again.")
+                    continue
+                if validated != current_votes:
+                    vote_count_updates[player_name] = validated
+                    logger.info(
+                        "Human judge changed vote count for %s to %d",
+                        player_name,
+                        validated,
+                    )
+                break
+
+        if vote_count_updates:
+            state_updates["vote_counts"] = vote_count_updates
 
         if state_updates:
             print(f"\nState updates: {state_updates}")

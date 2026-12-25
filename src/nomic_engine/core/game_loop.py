@@ -34,6 +34,14 @@ from ..usage_budget import UsageBudgetExceeded
 from ..utils.player_label import format_player_label
 from ..validation.revision import apply_modify_revision
 from ..validation.validator import validate_proposal
+from ..votes import (
+    ballot_counts,
+    ballot_record,
+    format_ballot_line,
+    normalize_vote,
+    player_vote_count,
+    zero_vote,
+)
 from .game_manager import GameManager
 
 logger = logging.getLogger(__name__)
@@ -743,24 +751,40 @@ class GameLoop:
         )
 
         for player in players:
-            vote = player.vote(
-                proposal=proposal,
-                game_state=self.game_manager.game_state,
-                rules=self.game_manager.rules_manager.rules,
+            allowance = player_vote_count(
+                self.game_manager.game_state, player.player_name
             )
-
-            if not allow_abstention and vote.vote == "ABSTAIN":
-                logger.warning(
-                    "Player '%s' returned an ABSTAIN vote but "
-                    "allow_abstention is false. This should have been "
-                    "caught inside vote(); accepting the vote to avoid "
-                    "crashing the turn.",
-                    player.player_name,
+            if allowance == 0:
+                vote = zero_vote(player.player_name)
+            else:
+                vote = player.vote(
+                    proposal=proposal,
+                    game_state=self.game_manager.game_state,
+                    rules=self.game_manager.rules_manager.rules,
                 )
+                vote = normalize_vote(vote, allowance)
+
+            if not allow_abstention and (
+                vote.vote == "ABSTAIN" or (vote.abstain_votes or 0) > 0
+            ):
+                if allowance == 0:
+                    pass
+                else:
+                    logger.warning(
+                        "Player '%s' returned an ABSTAIN vote but "
+                        "allow_abstention is false. This should have been "
+                        "caught inside vote(); accepting the vote to avoid "
+                        "crashing the turn.",
+                        player.player_name,
+                    )
 
             self._print_vote_cast(vote)
             votes.append(vote)
-            logger.debug(f"{player.player_name} voted: {vote.vote}")
+            logger.debug(
+                "%s voted: %s",
+                player.player_name,
+                format_ballot_line(vote),
+            )
 
         logger.info(f"Collected {len(votes)} votes")
         return votes
@@ -836,11 +860,20 @@ class GameLoop:
 
         logger.debug(f"Entering _tally_vote_results with {len(votes)} votes")
 
-        # Count votes by type
-        yes_count = sum(1 for v in votes if v.vote == "YES")
-        no_count = sum(1 for v in votes if v.vote == "NO")
-        abstain_count = sum(1 for v in votes if v.vote == "ABSTAIN")
+        # Count actual vote weights, not one vote per player.
+        yes_count = 0
+        no_count = 0
+        abstain_count = 0
+        for vote in votes:
+            allowance = player_vote_count(
+                self.game_manager.game_state, vote.player_name
+            )
+            yes_votes, no_votes, abstain_votes = ballot_counts(vote, allowance)
+            yes_count += yes_votes
+            no_count += no_votes
+            abstain_count += abstain_votes
         total_voters = len(votes)
+        total_votes = yes_count + no_count + abstain_count
 
         # Get vote_mode: use override when provided, otherwise read from flags
         flags = self.game_manager.game_state.flags
@@ -883,12 +916,13 @@ class GameLoop:
                 f"Threshold={min_yes_votes_threshold}, Passed={passed}"
             )
         elif vote_mode == "unanimous_strict":
-            # Unanimous strict mode: every voter must vote YES
-            passed = yes_count == total_voters
+            # Unanimous strict mode: every cast vote must be YES.
+            # Zero-vote players contribute nothing and do not fail it.
+            passed = no_count == 0 and abstain_count == 0
             logger.debug(
                 f"Vote tally (unanimous_strict mode): YES={yes_count}, "
                 f"NO={no_count}, ABSTAIN={abstain_count}, "
-                f"Total={total_voters}, Passed={passed}"
+                f"Total votes={total_votes}, Passed={passed}"
             )
         else:
             # Unanimous mode (default): Proposal passes if nobody voted NO
@@ -910,6 +944,7 @@ class GameLoop:
             no_count=no_count,
             abstain_count=abstain_count,
             total_voters=total_voters,
+            total_votes=total_votes,
             passed=passed,
             vote_mode=vote_mode,
         )
@@ -1091,6 +1126,28 @@ class GameLoop:
                     current_score,
                     new_score,
                 )
+
+        if "vote_counts" in state_updates:
+            from ..votes import validate_vote_counts
+
+            updates = validate_vote_counts(
+                state_updates["vote_counts"],
+                known_players=self.game_manager.game_state.turn_order,
+            )
+            for player_name, new_count in updates.items():
+                current_count = player_vote_count(
+                    self.game_manager.game_state, player_name
+                )
+                if current_count != new_count:
+                    self.game_manager.game_state.vote_counts[player_name] = (
+                        new_count
+                    )
+                    logger.info(
+                        "Updated vote count for %s from %s to %s",
+                        player_name,
+                        current_count,
+                        new_count,
+                    )
 
     def _apply_rule_changes(self, proposal: Proposal) -> None:
         """Apply the proposal to rules and persist the updated rules."""
@@ -1291,10 +1348,11 @@ class GameLoop:
         )
         icons = {"YES": "[Y]", "NO": "[N]", "ABSTAIN": "[A]"}
         icon = icons.get(vote.vote, "[?]")
+        ballot = format_ballot_line(vote)
         if vote.reason:
-            print(f"  {icon} {player_label}: {vote.vote} -- {vote.reason}")
+            print(f"  {icon} {player_label}: {ballot} -- {vote.reason}")
         else:
-            print(f"  {icon} {player_label}: {vote.vote}")
+            print(f"  {icon} {player_label}: {ballot}")
 
     def _print_vote_tally(self, vote_result: VoteResult) -> None:
         """Print final vote tally to console."""
@@ -1390,6 +1448,9 @@ class GameLoop:
             lines.append(
                 f"Target score updated: {state_updates['target_score']}"
             )
+        if "vote_counts" in state_updates:
+            for player_name, count in state_updates["vote_counts"].items():
+                lines.append(f"Vote count updated: {player_name} = {count}")
         if lines:
             print()
             for line in lines:
@@ -1708,6 +1769,21 @@ class GameLoop:
         vote_result = self._tally_vote_results(votes, vote_mode_override)
 
         self._print_vote_tally(vote_result)
+        self.game_manager.logger.log_event(
+            "vote_tally",
+            {
+                "move_number": proposal.move_number,
+                "proposal_id": proposal.proposal_id,
+                "vote_mode": vote_result.vote_mode,
+                "yes_count": vote_result.yes_count,
+                "no_count": vote_result.no_count,
+                "abstain_count": vote_result.abstain_count,
+                "total_voters": vote_result.total_voters,
+                "total_votes": vote_result.total_votes,
+                "passed": vote_result.passed,
+                "ballots": [ballot_record(vote) for vote in votes],
+            },
+        )
 
         # Phase 2: Get judge decisions (veto and scoring)
         logger.info("Phase 2: Consulting judge")
@@ -1908,7 +1984,9 @@ class GameLoop:
             vote_label = format_player_label(
                 vote.player_name, self.game_manager.game_config
             )
-            vote_lines.append(f"- **{vote_label}:** {vote.vote}")
+            vote_lines.append(
+                f"- **{vote_label}:** {format_ballot_line(vote)}"
+            )
             if vote.reason:
                 vote_lines.append(f"  - Public Reason: {vote.reason}")
             if vote.private_thoughts:
@@ -1916,6 +1994,23 @@ class GameLoop:
                     f"  - Private Thoughts: {vote.private_thoughts}"
                 )
         blocks.append("\n".join(vote_lines))
+
+        yes_total = 0
+        no_total = 0
+        abstain_total = 0
+        for vote in votes:
+            allowance = player_vote_count(
+                self.game_manager.game_state, vote.player_name
+            )
+            yes_votes, no_votes, abstain_votes = ballot_counts(vote, allowance)
+            yes_total += yes_votes
+            no_total += no_votes
+            abstain_total += abstain_votes
+        blocks.append(
+            "**Vote Tally:** "
+            f"YES={yes_total} NO={no_total} ABSTAIN={abstain_total} "
+            f"TOTAL={yes_total + no_total + abstain_total}"
+        )
 
         blocks.append(
             f"**Vote Result:** {'PASSED' if proposal_passed else 'FAILED'}"
@@ -1976,7 +2071,10 @@ class GameLoop:
             has_score_change = bool(
                 state_updates and "target_score" in state_updates
             )
-            if has_flag_changes or has_score_change:
+            has_vote_count_changes = bool(
+                state_updates and state_updates.get("vote_counts")
+            )
+            if has_flag_changes or has_score_change or has_vote_count_changes:
                 assert state_updates is not None
                 if state_updates.get("flags"):
                     for flag_name, flag_value in state_updates[
@@ -1990,6 +2088,13 @@ class GameLoop:
                         f"- **`target_score`:** "
                         f"{state_updates['target_score']}"
                     )
+                if state_updates.get("vote_counts"):
+                    for player_name, count in state_updates[
+                        "vote_counts"
+                    ].items():
+                        state_lines.append(
+                            f"- **Vote count `{player_name}`:** {count}"
+                        )
             else:
                 state_lines.append("No engine state changes.")
             blocks.append("\n".join(state_lines))

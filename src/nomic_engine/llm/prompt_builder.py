@@ -25,6 +25,7 @@ from ..utils.flag_schema import (
     format_current_flags,
     format_supported_flags,
 )
+from ..votes import format_ballot_line, format_vote_counts, player_vote_count
 from . import prompts
 from .personality_loader import load_personality, parse_section_fields
 
@@ -326,12 +327,18 @@ class PromptBuilder:
             game_state, player_name
         )
 
-        return prompts.GAME_STATE_BLOCK.format(
+        block = prompts.GAME_STATE_BLOCK.format(
             move_number=game_state.move_number,
             scores_text=scores_text,
             player_position=player_position,
             turn_order=turn_order_str,
             leaderboard_context=leaderboard_context,
+        )
+        vote_counts_text = format_vote_counts(game_state)
+        own_votes = player_vote_count(game_state, player_name)
+        return (
+            f"{block}\nVote counts: {vote_counts_text}\n"
+            f"Your votes: {own_votes}"
         )
 
     def _build_propose_examples(self, personality: str) -> str:
@@ -775,12 +782,14 @@ class PromptBuilder:
         allow_abstention: bool = False
         vote_mode: str = "unanimous"
         min_yes_votes: int | None = None
+        vote_count = 1
         if game_state is not None:
             allow_abstention = bool(
                 game_state.flags.get("allow_abstention", False)
             )
             vote_mode = str(game_state.flags.get("vote_mode", "unanimous"))
             min_yes_votes = game_state.flags.get("min_yes_votes")
+            vote_count = player_vote_count(game_state, player_name)
 
         # Build vote mode explanation
         if vote_mode == "majority":
@@ -811,21 +820,36 @@ class PromptBuilder:
             discussions_text=discussions_text
         )
 
-        # Select the appropriate vote instruction template
-        vote_template = (
-            prompts.INSTRUCTION_VOTE_WITH_ABSTAIN
-            if allow_abstention
-            else prompts.INSTRUCTION_VOTE
-        )
-
-        # Format instruction block with personality-specific examples
-        instruction_block = vote_template.format(
-            json_format_enforcement=prompts.JSON_FORMAT_ENFORCEMENT,
-            vote_mode_explanation=vote_mode_explanation,
-            personality_examples=self._build_vote_examples(
-                personality, allow_abstention=allow_abstention
-            ),
-        )
+        # Select the appropriate vote instruction template.
+        # One-vote players keep the historical single-vote wording.
+        if vote_count > 1:
+            vote_template = (
+                prompts.INSTRUCTION_VOTE_MULTI_WITH_ABSTAIN
+                if allow_abstention
+                else prompts.INSTRUCTION_VOTE_MULTI
+            )
+            instruction_block = vote_template.format(
+                vote_count=vote_count,
+                vote_count_minus_one=vote_count - 1,
+                json_format_enforcement=prompts.JSON_FORMAT_ENFORCEMENT,
+                vote_mode_explanation=vote_mode_explanation,
+                personality_examples=self._build_vote_examples(
+                    personality, allow_abstention=allow_abstention
+                ),
+            )
+        else:
+            vote_template = (
+                prompts.INSTRUCTION_VOTE_WITH_ABSTAIN
+                if allow_abstention
+                else prompts.INSTRUCTION_VOTE
+            )
+            instruction_block = vote_template.format(
+                json_format_enforcement=prompts.JSON_FORMAT_ENFORCEMENT,
+                vote_mode_explanation=vote_mode_explanation,
+                personality_examples=self._build_vote_examples(
+                    personality, allow_abstention=allow_abstention
+                ),
+            )
 
         # Assemble the full user message
         content = "\n\n".join(
@@ -866,7 +890,8 @@ class PromptBuilder:
             for vote in votes:
                 reason = vote.reason or "No public reason provided."
                 vote_lines.append(
-                    f"- {vote.player_name}: {vote.vote} | Reason: {reason}"
+                    f"- {vote.player_name}: {format_ballot_line(vote)} | "
+                    f"Reason: {reason}"
                 )
             votes_block = "\n".join(vote_lines)
         else:
@@ -996,6 +1021,7 @@ class PromptBuilder:
             original_rule_section=original_section,
             new_rule_section=new_section,
             current_target_score=game_state.target_score,
+            current_vote_counts=format_vote_counts(game_state),
             current_flags=current_flags,
             supported_flags=supported_flags,
             json_format_enforcement=prompts.JSON_FORMAT_ENFORCEMENT,
