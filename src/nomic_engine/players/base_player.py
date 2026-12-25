@@ -97,6 +97,26 @@ class BasePlayer(ABC):
         """
         pass
 
+    def continue_discussion_turn(
+        self,
+        proposal: Proposal,
+        game_state: GameState,
+        rules: list[Rule],
+        step_guidance: str | None = None,
+    ) -> None:
+        """Start another discussion round without dropping prior context.
+
+        Extra rounds, including discussion after the vote, should keep
+        the player's earlier proposal, discussion, and vote messages.
+        The default implementation starts a fresh discussion context.
+        """
+        self.begin_discussion_turn(
+            proposal=proposal,
+            game_state=game_state,
+            rules=rules,
+            step_guidance=step_guidance,
+        )
+
     @abstractmethod
     def discuss(
         self,

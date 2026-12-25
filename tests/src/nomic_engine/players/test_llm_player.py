@@ -2928,3 +2928,65 @@ class TestLLMPlayerMemory:
 
         mock_manager.read.assert_called_once_with("Alice")
         assert result == "# Alice's Memory\n\nSome notes."
+
+
+@patch("src.nomic_engine.players.llm_player.create_api_client")
+def test_vote_seeds_context_when_discussion_was_skipped(
+    mock_create_api_client: MagicMock,
+    model_config: ModelDefinition,
+    game_state: GameState,
+    proposal: Proposal,
+    rules: list[Rule],
+) -> None:
+    """A voter with empty history still receives this turn's system context."""
+    mock_api = MagicMock()
+    mock_create_api_client.return_value = mock_api
+    mock_api.get_completion.return_value = CompletionResult(
+        text=(
+            '{"private_thoughts": "ok", "public_reason": "fine", '
+            '"vote": "YES"}'
+        ),
+        raw_response=None,
+        client_latency_ms=0,
+    )
+    player = LLMPlayer("Bob", model_config)
+    assert player.turn_history == []
+
+    vote = player.vote(proposal, game_state, rules)
+
+    assert vote.vote == "YES"
+    sent = mock_api.get_completion.call_args[0][0]
+    assert sent[0].role == "system"
+    assert "ALL CURRENT RULES" in sent[0].content
+    assert any(message.role == "user" for message in sent)
+
+
+@patch("src.nomic_engine.players.llm_player.create_api_client")
+def test_continue_discussion_keeps_prior_vote_history(
+    mock_create_api_client: MagicMock,
+    model_config: ModelDefinition,
+    game_state: GameState,
+    proposal: Proposal,
+    rules: list[Rule],
+) -> None:
+    """An extra discussion round appends instead of wiping the vote."""
+    mock_create_api_client.return_value = MagicMock()
+    player = LLMPlayer("Bob", model_config)
+    player.turn_history = [
+        ChatMessage(role="system", content="System prompt from discuss"),
+        ChatMessage(role="user", content="Vote instruction"),
+        ChatMessage(role="assistant", content='{"vote": "YES"}'),
+    ]
+
+    player.continue_discussion_turn(
+        proposal,
+        game_state,
+        rules,
+        step_guidance="Discuss the vote outcome.",
+    )
+
+    assert player.turn_history[0].content == "System prompt from discuss"
+    assert player.turn_history[1].content == "Vote instruction"
+    assert player.turn_history[2].content == '{"vote": "YES"}'
+    assert player.turn_history[-1].role == "user"
+    assert "Discuss the vote outcome." in player.turn_history[-1].content

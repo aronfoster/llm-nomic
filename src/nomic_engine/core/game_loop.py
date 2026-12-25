@@ -693,6 +693,15 @@ class GameLoop:
                     withdrawal_attempt=withdrawal_attempt,
                     max_withdrawal_retries=max_withdrawal_retries,
                 )
+            elif include_proposer:
+                # Extra rounds, including discussion after the vote,
+                # keep earlier proposal, discussion, and vote messages.
+                player.continue_discussion_turn(
+                    proposal=proposal,
+                    game_state=self.game_manager.game_state,
+                    rules=self.game_manager.rules_manager.rules,
+                    step_guidance=step_guidance,
+                )
             else:
                 # First round or retry without history preservation: reset
                 # the player's discussion context with the new proposal.

@@ -310,6 +310,41 @@ class LLMPlayer(BasePlayer):
             )
         self._reset_history(system_msg, user_msg)
 
+    def continue_discussion_turn(
+        self,
+        proposal: Proposal,
+        game_state: GameState,
+        rules: list[Rule],
+        step_guidance: str | None = None,
+    ) -> None:
+        """Append a new discussion instruction and keep prior turn history."""
+        if not self.turn_history:
+            self.begin_discussion_turn(
+                proposal=proposal,
+                game_state=game_state,
+                rules=rules,
+                step_guidance=step_guidance,
+            )
+            return
+
+        self._current_move_number = game_state.move_number
+        _system_msg, user_msg = (
+            self.prompt_builder.build_discusser_system_message(
+                proposal=proposal,
+                rules=rules,
+                game_state=game_state,
+                player_name=self.player_name,
+                personality=self.personality,
+                memory_content=self._read_own_memory(),
+            )
+        )
+        if step_guidance:
+            user_msg = ChatMessage(
+                role="user",
+                content=append_step_guidance(user_msg.content, step_guidance),
+            )
+        self.turn_history.append(user_msg)
+
     def discuss(
         self,
         proposal: Proposal,
@@ -413,6 +448,21 @@ class LLMPlayer(BasePlayer):
             discussions = []
 
         allow_abstention = game_state.flags.get("allow_abstention", False)
+
+        # Voters who never proposed or discussed still need this turn's
+        # system context: rules, scores, personality, and memory.
+        if not self.turn_history:
+            system_msg, _user_msg = (
+                self.prompt_builder.build_discusser_system_message(
+                    proposal=proposal,
+                    rules=rules,
+                    game_state=game_state,
+                    player_name=self.player_name,
+                    personality=self.personality,
+                    memory_content=self._read_own_memory(),
+                )
+            )
+            self.turn_history = [system_msg]
 
         # Build vote instruction and append to history (continues turn)
         vote_instruction = self.prompt_builder.build_vote_instruction(

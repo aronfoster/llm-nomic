@@ -280,10 +280,15 @@ def test_post_vote_discussion_round_runs_after_vote(tmp_path: Path) -> None:
         )
 
     players[0].discuss = Mock(side_effect=alice_discuss)
+    players[0].continue_discussion_turn = Mock()
+    players[1].continue_discussion_turn = Mock()
     loop = GameLoop(manager, players, _judge())
     loop.run_turn()
     assert players[0].discuss.call_count == 1
     assert players[1].discuss.call_count == 2
+    players[0].continue_discussion_turn.assert_called_once()
+    players[1].continue_discussion_turn.assert_called_once()
+    players[1].begin_discussion_turn.assert_called_once()
     assert call_order.index("vote") < call_order.index("discuss")
     guidance_calls = [
         call.kwargs.get("step_guidance")
