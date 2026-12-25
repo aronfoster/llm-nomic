@@ -38,6 +38,14 @@ defects. No new competitive features are needed for this loop.
   pending Aron's go-ahead. LN-27 context-isolation follow-ups and
   LN-32 Claude adapter cleanup are merged in
   [#176](https://github.com/aronfoster/llm-nomic/pull/176).
+- **LN-42 / LN-43 (this packet).** A clean `--turns` stop now records
+  `stop_reason: turn_limit` on `game_state.json`, and archive export
+  reports that reason while the checkpoint stays resumable. Older
+  games without the field still export `stop_reason: missing`.
+  `live_run` accepts `--personalities` for a single name, a per-player
+  list, or `random`. See
+  [LN-42](https://foster.youtrack.cloud/issue/LN-42) and
+  [LN-43](https://foster.youtrack.cloud/issue/LN-43).
 - **LN-25 / LN-29.** Offline CLI runner safety boundary and pre-set
   cancellation. Launch is bound to verified fixture bytes and a
   private copy. `_refuse_provider_argv` splits shell-wrapper tokens.

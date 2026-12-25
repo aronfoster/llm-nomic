@@ -10,12 +10,14 @@ socket, sign-in or paid call is involved.
 from __future__ import annotations
 
 import json
+import random
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import yaml
 
 from src.nomic_engine import live_run
 from src.nomic_engine.data_models import ChatMessage, GameState
@@ -124,6 +126,7 @@ def test_dry_run_creates_nothing(
     assert "signed in      : NO" in out
     assert "store=false, stream=true" in out
     assert "players        : Ada, Grace + LLM judge" in out
+    assert "personalities  : Ada=none, Grace=none" in out
     assert not (tmp_path / "games").exists()
     assert not responses.bodies
 
@@ -885,3 +888,212 @@ def test_four_player_four_turn_custom_names(
         if participant.role == "player"
     ]
     assert players == ["Ada", "Grace", "Alan", "Katherine"]
+    assert manifest.status.status == "capped"
+    assert manifest.status.stop_reason == "turn_limit"
+    assert manifest.checkpoint.kind == "resumable"
+
+
+def _player_personalities(game_dir: Path) -> list[str]:
+    loaded = yaml.safe_load(
+        (game_dir / "config.yml").read_text(encoding="utf-8")
+    )
+    return [player["personality"] for player in loaded["players"]]
+
+
+def test_omitted_personalities_default_to_none(
+    tmp_path: Path, responses: FakeResponses
+) -> None:
+    _signed_in(tmp_path / "cfg")
+    code = live_run.main(_args(tmp_path, "--turns", "1", "--max-calls", "200"))
+    assert code == 0
+    games = _game_dirs(tmp_path)
+    assert _player_personalities(games[0]) == ["none", "none"]
+
+
+def test_single_personality_applies_to_every_player(
+    tmp_path: Path, responses: FakeResponses
+) -> None:
+    _signed_in(tmp_path / "cfg")
+    code = live_run.main(
+        _args(
+            tmp_path,
+            "--players",
+            "3",
+            "--personalities",
+            "storyteller",
+            "--turns",
+            "1",
+            "--max-calls",
+            "200",
+        )
+    )
+    assert code == 0
+    games = _game_dirs(tmp_path)
+    assert _player_personalities(games[0]) == [
+        "storyteller",
+        "storyteller",
+        "storyteller",
+    ]
+
+
+def test_per_player_personalities_are_saved(
+    tmp_path: Path, responses: FakeResponses
+) -> None:
+    _signed_in(tmp_path / "cfg")
+    code = live_run.main(
+        _args(
+            tmp_path,
+            "--player-names",
+            "Ada,Grace,Alan,Katherine",
+            "--personalities",
+            "machiavellian,friendly,storyteller,none",
+            "--turns",
+            "1",
+            "--max-calls",
+            "300",
+        )
+    )
+    assert code == 0
+    games = _game_dirs(tmp_path)
+    assert _player_personalities(games[0]) == [
+        "machiavellian",
+        "friendly",
+        "storyteller",
+        "none",
+    ]
+
+
+def test_resolve_personalities_random_prefers_distinct() -> None:
+    available = ("friendly", "machiavellian", "none", "storyteller")
+    resolved = live_run.resolve_personalities(
+        "random",
+        4,
+        available=available,
+        rng=random.Random(7),
+    )
+    assert isinstance(resolved, tuple)
+    assert len(resolved) == 4
+    assert "none" not in resolved
+    assert set(resolved) == {"friendly", "machiavellian", "storyteller"}
+    counts = {name: resolved.count(name) for name in set(resolved)}
+    assert sorted(counts.values()) == [1, 1, 2]
+
+
+def test_resolve_personalities_mixed_random_slots() -> None:
+    available = ("friendly", "machiavellian", "none", "storyteller")
+    resolved = live_run.resolve_personalities(
+        "machiavellian,random,random,friendly",
+        4,
+        available=available,
+        rng=random.Random(3),
+    )
+    assert isinstance(resolved, tuple)
+    assert resolved[0] == "machiavellian"
+    assert resolved[3] == "friendly"
+    assert resolved[1] != "none"
+    assert resolved[2] != "none"
+    assert resolved[1] != resolved[2]
+
+
+def test_resolve_personalities_random_uses_none_only_when_alone() -> None:
+    resolved = live_run.resolve_personalities(
+        "random",
+        2,
+        available=("none",),
+        rng=random.Random(1),
+    )
+    assert resolved == ("none", "none")
+
+
+def test_dry_run_prints_resolved_personalities(
+    tmp_path: Path,
+    responses: FakeResponses,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = live_run.main(
+        _args(
+            tmp_path,
+            "--dry-run",
+            "--players",
+            "4",
+            "--personalities",
+            "machiavellian,friendly,storyteller,none",
+        )
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert (
+        "personalities  : Ada=machiavellian, Grace=friendly, "
+        "Alan=storyteller, Katherine=none"
+    ) in out
+    assert "Dry run: nothing was created" in out
+    assert _game_dirs(tmp_path) == []
+    assert not responses.bodies
+
+
+def test_dry_run_resolves_random_personalities(
+    tmp_path: Path,
+    responses: FakeResponses,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = live_run.main(
+        _args(
+            tmp_path,
+            "--dry-run",
+            "--players",
+            "3",
+            "--personalities",
+            "random",
+        )
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "personalities  :" in out
+    assert "=none" not in out.split("personalities  :", 1)[1].splitlines()[0]
+    assert _game_dirs(tmp_path) == []
+    assert not responses.bodies
+
+
+@pytest.mark.parametrize(
+    ("flags", "snippet"),
+    [
+        (
+            ["--personalities", "chaotic"],
+            "unknown personality 'chaotic'",
+        ),
+        (
+            ["--personalities", "friendly,chaotic"],
+            "unknown personality 'chaotic'",
+        ),
+        (
+            ["--players", "3", "--personalities", "friendly,none"],
+            "--personalities lists 2 names but there are 3 players",
+        ),
+        (
+            ["--personalities", ""],
+            "--personalities must not be empty",
+        ),
+        (
+            ["--personalities", "friendly,"],
+            "personality names must not be empty",
+        ),
+    ],
+)
+def test_personality_flag_validation_errors(
+    tmp_path: Path,
+    flags: list[str],
+    snippet: str,
+    capsys: pytest.CaptureFixture[str],
+    responses: FakeResponses,
+) -> None:
+    assert live_run.main(_args(tmp_path, *flags)) == live_run.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert snippet in err
+    assert err.startswith("refused:")
+    if "unknown personality" in snippet:
+        assert "valid choices:" in err
+        assert "random" in err
+        assert "friendly" in err
+        assert "none" in err
+    assert _game_dirs(tmp_path) == []
+    assert not responses.bodies

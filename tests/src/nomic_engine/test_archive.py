@@ -578,6 +578,96 @@ def test_log_phrases_set_status_without_inventing_a_stop(
     assert manifest.checkpoint.completed_turn == 1
 
 
+def test_clean_turns_completion_records_turn_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    game_dir = tmp_path / "turn-limit-game"
+    _make_game(game_dir)
+    _run_scripted(game_dir, max_turns=2)
+    state = _load_state(game_dir)
+    assert state.stop_reason == "turn_limit"
+    assert state.move_number == 3
+
+    archive = export_game(game_dir, tmp_path / "turn-limit.lnomic.zip")
+    manifest = verify_archive(archive)
+    assert manifest.checkpoint.kind == "resumable"
+    assert manifest.checkpoint.verified is True
+    assert manifest.checkpoint.completed_turn == 2
+    assert manifest.status.status == "capped"
+    assert manifest.status.stop_reason == "turn_limit"
+    assert manifest.status.stop_reason_source == "derived_from_game_state"
+
+    assert main(["verify", str(archive)]) == 0
+    printed = capsys.readouterr().out
+    assert "status: capped" in printed
+    assert "stop_reason: turn_limit" in printed
+    assert "stop_reason_source: derived_from_game_state" in printed
+    assert "resumable: yes" in printed
+
+
+def test_legacy_game_without_stop_reason_stays_missing(
+    tmp_path: Path,
+) -> None:
+    game_dir = tmp_path / "legacy-game"
+    _make_game(game_dir)
+    state = json.loads(
+        (game_dir / "game_state.json").read_text(encoding="utf-8")
+    )
+    state.pop("stop_reason", None)
+    (game_dir / "game_state.json").write_text(
+        json.dumps(state), encoding="utf-8"
+    )
+    manifest = verify_archive(
+        export_game(game_dir, tmp_path / "legacy.lnomic.zip")
+    )
+    assert manifest.status.status == "in_progress"
+    assert manifest.status.stop_reason is None
+    assert manifest.status.stop_reason_source == "missing"
+    assert manifest.checkpoint.kind == "resumable"
+
+
+def test_victory_overrides_recorded_turn_limit(tmp_path: Path) -> None:
+    game_dir = tmp_path / "won-after-cap"
+    _make_game(game_dir, target_score=4)
+    state = json.loads(
+        (game_dir / "game_state.json").read_text(encoding="utf-8")
+    )
+    state["scores"]["Ada"] = 4
+    state["stop_reason"] = "turn_limit"
+    (game_dir / "game_state.json").write_text(
+        json.dumps(state), encoding="utf-8"
+    )
+    manifest = verify_archive(
+        export_game(game_dir, tmp_path / "won-after-cap.lnomic.zip")
+    )
+    assert manifest.status.status == "completed"
+    assert manifest.status.stop_reason == "target_score_reached"
+    assert manifest.status.stop_reason_source == "derived_from_game_state"
+
+
+def test_resume_after_turn_limit_clears_then_rerecords(
+    tmp_path: Path,
+) -> None:
+    game_dir = tmp_path / "resume-turn-limit"
+    _make_game(game_dir, target_score=100)
+    _run_scripted(game_dir, max_turns=1)
+    assert _load_state(game_dir).stop_reason == "turn_limit"
+
+    archive = export_game(game_dir, tmp_path / "resume-limit.lnomic.zip")
+    parent = tmp_path / "imported-limit"
+    parent.mkdir()
+    restored = import_archive(archive, parent)
+    _run_scripted(restored, max_turns=1)
+    resumed = _load_state(restored)
+    assert resumed.stop_reason == "turn_limit"
+    assert resumed.move_number == 3
+    manifest = verify_archive(
+        export_game(restored, tmp_path / "resumed-limit.lnomic.zip")
+    )
+    assert manifest.checkpoint.kind == "resumable"
+    assert manifest.status.stop_reason == "turn_limit"
+
+
 def test_symlink_game_file_is_refused(tmp_path: Path) -> None:
     game_dir = tmp_path / "link-game"
     _make_game(game_dir)

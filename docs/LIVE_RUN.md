@@ -97,6 +97,7 @@ LLM judge, all on model `chatgpt-plan`, under these default caps:
 | Cap | Default | Flag |
 | --- | --- | --- |
 | players | 2 (Ada, Grace) | `--players`, `--player-names` |
+| personalities | `none` for every player | `--personalities` |
 | turns | 2 | `--turns` |
 | provider calls (retries count) | 40 | `--max-calls` |
 | total tokens | 200,000 | `--max-tokens` |
@@ -127,6 +128,36 @@ The chosen roster is printed in the dry-run and live-run plan, written
 to `config.yml` and `game_state.json` when the game is created, and
 recorded as archive `participants` on export.
 
+### Personalities
+
+`--personalities` assigns a persona from `personalities/*.md` to each
+player. Omit the flag to keep the historical default of `none` for
+every player.
+
+A single name applies to the whole roster, for example
+`--personalities storyteller`. A comma-separated list must match the
+player count, for example
+`--personalities machiavellian,friendly,storyteller,none`. Surrounding
+whitespace is stripped and names are matched in lowercase.
+
+`random` is accepted as the whole value or in individual slots, for
+example `--personalities random` or
+`--personalities machiavellian,random,random,friendly`. Random draws
+come from the personality files, excluding `none` unless `none` is the
+only file. When several seats are random, distinct non-`none`
+personalities are preferred before any name is repeated.
+
+Unknown names are refused before any game directory is created or any
+model is called. The error lists the valid personality files plus
+`random`. The dry-run plan prints each player's resolved personality,
+including the names chosen for `random`. Those resolved names are
+saved on each player in `config.yml`.
+
+A clean stop at `--turns` records `stop_reason: turn_limit` in
+`game_state.json`. Archive export then reports that reason. The
+checkpoint stays resumable. Older game directories without a recorded
+stop reason still export `stop_reason: missing`.
+
 A four-player, four-turn game needs a higher call cap than the default
 40, because each turn has propose, discuss, vote, and judge calls for
 every player:
@@ -136,6 +167,8 @@ python -m src.nomic_engine.live_run openai-chatgpt-plan --dry-run \
   --players 4 --turns 4 --max-calls 200
 python -m src.nomic_engine.live_run openai-chatgpt-plan \
   --player-names "Ada,Grace,Alan,Katherine" --turns 4 --max-calls 200
+python -m src.nomic_engine.live_run openai-chatgpt-plan --dry-run \
+  --players 4 --personalities random --turns 4 --max-calls 200
 ```
 
 - The call timeout includes waiting for the credential lock, token refresh,

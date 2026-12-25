@@ -8,6 +8,8 @@
     python -m src.nomic_engine.live_run openai-chatgpt-plan --players 4
     python -m src.nomic_engine.live_run openai-chatgpt-plan \\
         --player-names "Ada,Grace,Alan,Katherine"
+    python -m src.nomic_engine.live_run openai-chatgpt-plan \\
+        --personalities random
     python -m src.nomic_engine.live_run openai-chatgpt-plan logout
 
 ``login`` opens the browser for Sign in with ChatGPT and saves an
@@ -23,6 +25,7 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import random
 import sys
 import time
 from collections.abc import Sequence
@@ -60,6 +63,9 @@ MIN_PLAYERS = 2
 EXIT_REFUSED = 2
 MODELS_URL = "https://api.openai.com/v1/models"
 ACTIONS = ("run", "login", "logout", "status", "models")
+DEFAULT_PERSONALITY = "none"
+RANDOM_PERSONALITY = "random"
+_PERSONALITIES_DIR = Path(__file__).resolve().parents[2] / "personalities"
 
 
 @dataclass(frozen=True)
@@ -70,6 +76,7 @@ class LiveRunPlan:
     games_dir: Path
     model: ModelDefinition
     players: tuple[str, ...]
+    personalities: tuple[str, ...]
     turns: int
     max_calls: int
     max_tokens: int | None
@@ -139,6 +146,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Comma-separated player names, for example "
             '"Ada,Grace,Alan,Katherine". At least two names. May be '
             "combined with --players only when the counts match."
+        ),
+    )
+    parser.add_argument(
+        "--personalities",
+        default=None,
+        metavar="NAMES",
+        help=(
+            "Personality for every player, or a comma-separated list "
+            "matching the roster. Use a personalities/*.md stem, or "
+            "'random'. Default without this flag: none for every player."
         ),
     )
     parser.add_argument("--turns", type=int, default=2)
@@ -251,6 +268,126 @@ def resolve_players(args: argparse.Namespace) -> tuple[str, ...] | str:
     return parsed
 
 
+def available_personalities() -> tuple[str, ...]:
+    """Return sorted personality stems from ``personalities/*.md``."""
+    if not _PERSONALITIES_DIR.is_dir():
+        return ()
+    names = sorted(
+        path.stem.lower()
+        for path in _PERSONALITIES_DIR.glob("*.md")
+        if path.is_file() and not path.is_symlink()
+    )
+    return tuple(names)
+
+
+def _personality_choice_list(available: Sequence[str]) -> str:
+    choices = list(available)
+    if RANDOM_PERSONALITY not in choices:
+        choices.append(RANDOM_PERSONALITY)
+    return ", ".join(choices)
+
+
+def _random_personality_pool(available: Sequence[str]) -> tuple[str, ...]:
+    """Personalities eligible for ``random``.
+
+    ``none`` is excluded unless it is the only personality file.
+    """
+    named = tuple(name for name in available if name != DEFAULT_PERSONALITY)
+    if named:
+        return named
+    return tuple(available)
+
+
+def _draw_random_personalities(
+    count: int,
+    pool: Sequence[str],
+    rng: random.Random,
+    reserved: set[str],
+) -> list[str]:
+    """Pick *count* names, preferring unused pool members first."""
+    unused = [name for name in pool if name not in reserved]
+    rng.shuffle(unused)
+    drawn: list[str] = []
+    while len(drawn) < count:
+        if not unused:
+            unused = list(pool)
+            rng.shuffle(unused)
+        drawn.append(unused.pop())
+    return drawn
+
+
+def resolve_personalities(
+    raw: str | None,
+    player_count: int,
+    *,
+    available: Sequence[str] | None = None,
+    rng: random.Random | None = None,
+) -> tuple[str, ...] | str:
+    """Resolve ``--personalities`` for *player_count* seats.
+
+    ``None`` keeps the historical default of ``none`` for every player.
+    A single token applies to every player. A comma-separated list must
+    match the roster length. ``random`` draws from the available
+    personality files.
+    """
+    names = (
+        tuple(available)
+        if available is not None
+        else available_personalities()
+    )
+    if raw is None:
+        return tuple(DEFAULT_PERSONALITY for _ in range(player_count))
+    text = raw.strip()
+    if not text:
+        return "--personalities must not be empty"
+    if "," in text:
+        tokens = [part.strip().lower() for part in text.split(",")]
+        if any(not token for token in tokens):
+            return "personality names must not be empty"
+        if len(tokens) != player_count:
+            return (
+                f"--personalities lists {len(tokens)} names but there "
+                f"are {player_count} players"
+            )
+    else:
+        tokens = [text.lower()] * player_count
+
+    allowed = set(names)
+    for token in tokens:
+        if token == RANDOM_PERSONALITY:
+            continue
+        if token not in allowed:
+            return (
+                f"unknown personality {token!r}; valid choices: "
+                f"{_personality_choice_list(names)}"
+            )
+
+    pool = _random_personality_pool(names)
+    if any(token == RANDOM_PERSONALITY for token in tokens) and not pool:
+        return (
+            "no personality files found in personalities/; "
+            f"valid choices: {_personality_choice_list(names)}"
+        )
+
+    picker = rng if rng is not None else random.Random()
+    reserved = {token for token in tokens if token != RANDOM_PERSONALITY}
+    random_slots = sum(1 for token in tokens if token == RANDOM_PERSONALITY)
+    drawn = (
+        _draw_random_personalities(random_slots, pool, picker, reserved)
+        if random_slots
+        else []
+    )
+    resolved: list[str] = []
+    draw_index = 0
+    for token in tokens:
+        if token == RANDOM_PERSONALITY:
+            resolved.append(drawn[draw_index])
+            draw_index += 1
+        else:
+            resolved.append(token)
+    return tuple(resolved)
+
+
 def resolve_plan(
     args: argparse.Namespace, store: oauth.CredentialStore
 ) -> LiveRunPlan | str:
@@ -265,6 +402,9 @@ def resolve_plan(
     players = resolve_players(args)
     if isinstance(players, str):
         return players
+    personalities = resolve_personalities(args.personalities, len(players))
+    if isinstance(personalities, str):
+        return personalities
     model = _library_model()
     if isinstance(model, str):
         return model
@@ -273,6 +413,7 @@ def resolve_plan(
         games_dir=Path(args.games_dir),
         model=model,
         players=players,
+        personalities=personalities,
         turns=args.turns,
         max_calls=args.max_calls,
         max_tokens=None if args.allow_missing_usage else args.max_tokens,
@@ -304,6 +445,13 @@ def describe(plan: LiveRunPlan, cred: oauth.ChatGptCredential | None) -> str:
         "Live run plan (ChatGPT plan via Sign in with ChatGPT, no API key)",
         f"  players        : {', '.join(plan.players)} + LLM judge, all "
         f"'{MODEL_ID}' -> model '{plan.model.api_model_id}'",
+        "  personalities  : "
+        + ", ".join(
+            f"{name}={personality}"
+            for name, personality in zip(
+                plan.players, plan.personalities, strict=True
+            )
+        ),
         "  endpoint       : POST https://api.openai.com/v1/responses "
         "(store=false, stream=true)",
         f"  turns          : {plan.turns}",
@@ -354,8 +502,14 @@ def create_live_game(plan: LiveRunPlan) -> Path:
     create_game_files(
         game_dir=game_dir,
         players=[
-            PlayerConfig(name=name, model_id=MODEL_ID, personality="none")
-            for name in plan.players
+            PlayerConfig(
+                name=name,
+                model_id=MODEL_ID,
+                personality=personality,
+            )
+            for name, personality in zip(
+                plan.players, plan.personalities, strict=True
+            )
         ],
         initial_rules=load_initial_rules(),
         judge_type=JudgeType.LLM,

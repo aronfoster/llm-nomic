@@ -43,6 +43,9 @@ active sprint. Acceptance criteria match
   are merged. Live CLI trials remain deferred pending Aron's
   go-ahead. LN-27 and LN-32 isolation/adapter follow-ups are
   implemented in this packet.
+- LN-42 records `turn_limit` when a run stops cleanly at `--turns`,
+  and LN-43 adds `--personalities` (including `random`) to
+  `live_run`. Both are implemented offline in this packet.
 
 ## Not this sprint
 

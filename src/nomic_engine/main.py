@@ -15,7 +15,7 @@ import pydantic
 from pythonjsonlogger.json import JsonFormatter
 
 from .config import load_env_vars
-from .constants import GAME_LOG_FILE
+from .constants import GAME_LOG_FILE, TURN_LIMIT_STOP_REASON
 from .core.game_loop import GameLoop
 from .core.game_manager import GameManager
 from .data_models import JudgeType, ModelLibrary
@@ -252,9 +252,13 @@ def run_game(
     # Validate startup configuration (API keys + personality files)
     validate_startup(players, judge, manager)
 
+    # A previous --turns stop is no longer current once play resumes.
+    _clear_recorded_stop_reason(manager)
+
     # Run turns
     turns_run = 0
     game_over = False
+    stopped_for_turn_limit = False
     soft_interrupt = SoftInterrupt()
     soft_interrupt.start()
     try:
@@ -269,6 +273,7 @@ def run_game(
                 logger.info("Game paused by soft interrupt.")
                 break
             if max_turns is not None and turns_run >= max_turns:
+                stopped_for_turn_limit = True
                 break
     except KeyboardInterrupt:
         print("\n\nGame interrupted.")
@@ -290,7 +295,38 @@ def run_game(
         else:
             print(f"\n {turns_run} turns complete. State saved.")
         logger.info("Turn(s) completed successfully")
+        if stopped_for_turn_limit:
+            _record_turn_limit(manager)
     _emit_usage_report(manager)
+
+
+def _clear_recorded_stop_reason(game_manager: GameManager) -> None:
+    """Drop a previous invocation's recorded stop reason before play."""
+    if game_manager.game_state is None:
+        return
+    recorded = game_manager.game_state.stop_reason
+    if not isinstance(recorded, str) or not recorded:
+        return
+    game_manager.game_state.stop_reason = None
+    try:
+        game_manager.save_game_state()
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Failed to clear recorded stop reason before play"
+        )
+
+
+def _record_turn_limit(game_manager: GameManager) -> None:
+    """Persist that this invocation stopped at the requested turn cap."""
+    logger = logging.getLogger(__name__)
+    logger.info("Turn limit reached")
+    if game_manager.game_state is None:
+        return
+    game_manager.game_state.stop_reason = TURN_LIMIT_STOP_REASON
+    try:
+        game_manager.save_game_state()
+    except Exception:
+        logger.exception("Failed to save turn-limit stop reason after --turns")
 
 
 def _emit_usage_report(game_manager: GameManager) -> None:
