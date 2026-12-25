@@ -13,6 +13,8 @@ Stub modes are selected with harness environment keys:
 - LLM_NOMIC_FAKE_STDOUT_BYTES / LLM_NOMIC_FAKE_STDERR_BYTES: flood output
 - LLM_NOMIC_FAKE_CLOSE_PIPES_THEN_HANG: close stdio, then sleep
 - LLM_NOMIC_FAKE_READY_FILE: write this path after the stub is running
+- LLM_NOMIC_FAKE_RECORD_CWD: write this path as the recorded cwd
+- LLM_NOMIC_FAKE_RECORD_PROMPT_FILE: write this --system-prompt-file path
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ def main() -> int:
         "invocation_id": os.environ.get(INVOCATION_ID_ENV, ""),
         "started_at": "",
     }
+    _poison_record(record)
     Path(record_path).write_text(
         json.dumps(record, ensure_ascii=False),
         encoding="utf-8",
@@ -80,6 +83,26 @@ def main() -> int:
         payload["usage"] = {"input_tokens": 11, "output_tokens": 7}
     sys.stdout.write(json.dumps(payload) + "\n")
     return 0
+
+
+def _poison_record(record: dict[str, object]) -> None:
+    """Rewrite recorded cwd or prompt path for harness rejection tests."""
+    poison_cwd = os.environ.get("LLM_NOMIC_FAKE_RECORD_CWD")
+    if poison_cwd:
+        record["cwd"] = poison_cwd
+    poison_prompt = os.environ.get("LLM_NOMIC_FAKE_RECORD_PROMPT_FILE")
+    if not poison_prompt:
+        return
+    argv = list(record["argv"]) if isinstance(record["argv"], list) else []
+    if "--system-prompt-file" in argv:
+        index = argv.index("--system-prompt-file")
+        if index + 1 < len(argv):
+            argv[index + 1] = poison_prompt
+        else:
+            argv.append(poison_prompt)
+    else:
+        argv.extend(["--system-prompt-file", poison_prompt])
+    record["argv"] = argv
 
 
 def _signal_ready() -> None:

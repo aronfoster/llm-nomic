@@ -576,15 +576,64 @@ def attach_system_prompt_file_text(
     record: CliInvocationRecord,
     *,
     valueless_flags: frozenset[str] | None = None,
+    trusted_cwd: str | None = None,
+    expected_prompt_path: str | None = None,
 ) -> CliInvocationRecord:
-    """Read ``--system-prompt-file`` into the record while the file exists."""
+    """Read ``--system-prompt-file`` into the record while the file exists.
+
+    When ``trusted_cwd`` is set, the child-reported cwd is ignored for
+    path resolution. The recorded prompt path must also match the
+    planned isolated file before any read.
+    """
     path_value = _system_prompt_file_path(
         record, valueless_flags=valueless_flags
     )
     if path_value is None:
         return record
-    text = read_system_prompt_file(path_value, cwd=record.cwd)
+    cwd = trusted_cwd if trusted_cwd is not None else record.cwd
+    if trusted_cwd is not None:
+        try:
+            recorded_cwd = Path(record.cwd).resolve()
+            trusted = Path(trusted_cwd).resolve()
+        except OSError as exc:
+            raise CliContractError(
+                "recorded cwd could not be resolved"
+            ) from exc
+        if recorded_cwd != trusted:
+            raise CliContractError(
+                "recorded cwd does not match the isolated working " "directory"
+            )
+    if expected_prompt_path is not None and not _same_prompt_path(
+        path_value, expected_prompt_path, cwd=cwd
+    ):
+        raise CliContractError(
+            "system prompt file path does not match the planned " "invocation"
+        )
+    text = read_system_prompt_file(path_value, cwd=cwd)
     return record.model_copy(update={"system_prompt_file_text": text})
+
+
+def system_prompt_file_path(
+    record: CliInvocationRecord,
+    *,
+    valueless_flags: frozenset[str] | None = None,
+) -> str | None:
+    """Return the ``--system-prompt-file`` path from argv, if present."""
+    return _system_prompt_file_path(record, valueless_flags=valueless_flags)
+
+
+def _same_prompt_path(found: str, expected: str, *, cwd: str) -> bool:
+    """True when two prompt-file paths resolve to the same isolated file."""
+    try:
+        found_path = Path(found)
+        expected_path = Path(expected)
+        if not found_path.is_absolute():
+            found_path = Path(cwd) / found_path
+        if not expected_path.is_absolute():
+            expected_path = Path(cwd) / expected_path
+        return found_path.resolve() == expected_path.resolve()
+    except OSError:
+        return False
 
 
 def read_system_prompt_file(path_value: str, *, cwd: str) -> str:
