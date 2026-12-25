@@ -661,7 +661,11 @@ class TestLLMJudgeUpdateMemory:
     def test_skips_when_judge_turn_responses_empty(
         self, caplog: pytest.LogCaptureFixture
     ):
-        """Skips and logs a WARNING when _judge_turn_responses is empty."""
+        """Skips cleanly when _judge_turn_responses is empty.
+
+        A withdrawal never calls the judge, so an empty cache is the
+        designed path. The skip is a debug log, not a warning (LN-40).
+        """
         mm = Mock()
         mm.max_characters = 5000
         judge = _make_llm_judge(memory_manager=mm)
@@ -670,12 +674,18 @@ class TestLLMJudgeUpdateMemory:
             ChatMessage(role="system", content="sys"),
         ]
 
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(logging.DEBUG):
             judge.update_memory()
 
         mm.write.assert_not_called()
         judge.api_client.get_completion.assert_not_called()
-        assert "no turn responses cached" in caplog.text.lower()
+        assert "skipping memory update" in caplog.text.lower()
+        assert "no turn responses cached" not in caplog.text.lower()
+        assert not any(
+            record.levelno >= logging.WARNING
+            and "skipping memory update" in record.getMessage()
+            for record in caplog.records
+        )
 
     def test_writes_with_judge_key(self):
         """update_memory() persists memory using the key 'Judge'."""

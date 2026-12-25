@@ -1346,8 +1346,18 @@ def test_run_turn_forfeits_and_advances_if_proposal_withdrawn(
     assert mock_game_state.move_number == 2
     mock_game_manager.save_game_state.assert_called_once()
 
-    # Transcript should not be logged for withdrawn proposals
-    mock_game_manager.logger.log_transcript.assert_not_called()
+    # Withdrawn ID 301 is consumed so the next turn cannot reuse it.
+    assert mock_game_state.next_proposal_id == 302
+
+    # LN-40: a forfeited withdrawal is still a completed turn and must
+    # appear in the transcript with MOVE #N, the proposal, and scores.
+    mock_game_manager.logger.log_transcript.assert_called_once()
+    transcript = mock_game_manager.logger.log_transcript.call_args[0][0]
+    assert "## MOVE #1" in transcript
+    assert "**Proposal ID:** 301" in transcript
+    assert "**Result:** WITHDRAWN" in transcript
+    assert "**Outcome:** Turn forfeited" in transcript
+    assert "### Scores" in transcript
 
 
 @patch(
@@ -1399,6 +1409,11 @@ def test_run_turn_retries_withdrawal_when_policy_retry(
     mock_players[1].vote.assert_called_once()
     mock_players[2].vote.assert_called_once()
 
+    # LN-41: the withdrawn first proposal consumed 301, so the retry
+    # and the completed turn leave next_proposal_id at 303.
+    assert first.proposal_id == "301"
+    assert second.proposal_id == "302"
+
 
 def test_run_turn_advances_when_retry_budget_exhausted(
     game_loop: GameLoop,
@@ -1443,6 +1458,16 @@ def test_run_turn_advances_when_retry_budget_exhausted(
     assert mock_game_state.current_player_name == "Bob"
     assert mock_game_state.move_number == 2
     mock_game_manager.save_game_state.assert_called_once()
+    # Two withdrawn proposals consume 301 and 302.
+    assert mock_game_state.next_proposal_id == 303
+    # Both withdrawals are logged; the last one records the forfeit.
+    assert mock_game_manager.logger.log_transcript.call_count == 2
+    last_entry = mock_game_manager.logger.log_transcript.call_args_list[1][0][
+        0
+    ]
+    assert "## MOVE #1" in last_entry
+    assert "**Proposal ID:** 302" in last_entry
+    assert "**Outcome:** Turn forfeited" in last_entry
 
 
 # --- Tests for Transcript Formatting ---
@@ -1717,10 +1742,43 @@ def test_format_withdrawn_proposal_transcript_includes_all_fields(
     assert "*(Abstained)*" in entry
     # Result marker
     assert "**Result:** WITHDRAWN" in entry
-    # Should NOT show voting, judge, or scores sections
+    # Retry withdrawals are mid-turn, so scores are not final yet.
     assert "### Votes" not in entry
     assert "### Judge" not in entry
     assert "### Scores" not in entry
+    assert "**Outcome:** Turn forfeited" not in entry
+
+
+def test_format_withdrawn_proposal_transcript_forfeit_includes_scores(
+    game_loop: GameLoop, mock_game_state: GameState
+) -> None:
+    """A turn-ending withdrawal records the forfeit outcome and scores."""
+    proposal = Proposal(
+        proposer_name="Alice",
+        move_number=2,
+        type=ProposalType.REPEAL,
+        proposal_id="302",
+        target_rule_id="201",
+        rationale="Repeal this.",
+    )
+    discussions = [
+        Discussion(
+            player_name="Bob", text="Please keep it.", private_thoughts=None
+        ),
+    ]
+
+    entry = game_loop._format_withdrawn_proposal_transcript(
+        proposal, discussions, turn_forfeited=True
+    )
+
+    assert "## MOVE #2 (Withdrawn Proposal)" in entry
+    assert "**Proposal ID:** 302" in entry
+    assert "Please keep it." in entry
+    assert "**Result:** WITHDRAWN" in entry
+    assert "**Outcome:** Turn forfeited" in entry
+    assert "### Scores" in entry
+    for name, score in mock_game_state.scores.items():
+        assert f"- **{name}:** {score}" in entry
 
 
 @patch(
@@ -1775,14 +1833,18 @@ def test_run_turn_logs_withdrawn_proposals_before_retry(
     assert "First proposal" in first_call_text
 
 
-def test_run_turn_forfeit_policy_does_not_log_withdrawn_transcript(
+def test_run_turn_forfeit_policy_logs_withdrawn_transcript(
     game_loop: GameLoop,
     mock_players: list[Mock],
     mock_game_manager: Mock,
     mock_game_state: GameState,
 ) -> None:
-    """
-    FORFEIT policy must not log any transcript — existing behaviour preserved.
+    """FORFEIT policy logs the withdrawn turn so MOVE #N is not omitted.
+
+    The previous assertion required no transcript on forfeit. That left
+    a gap in ``game_transcript.md`` (LN-40): a withdrawn turn jumped
+    from the prior MOVE heading to the next one. The forfeit entry now
+    records the proposal, discussions, withdrawal, and scores.
     """
     alice = mock_players[0]
     # Default policy is FORFEIT in fixture
@@ -1790,7 +1852,16 @@ def test_run_turn_forfeit_policy_does_not_log_withdrawn_transcript(
 
     game_loop.run_turn()
 
-    mock_game_manager.logger.log_transcript.assert_not_called()
+    mock_game_manager.logger.log_transcript.assert_called_once()
+    transcript = mock_game_manager.logger.log_transcript.call_args[0][0]
+    assert "## MOVE #1 (Withdrawn Proposal)" in transcript
+    assert "Alice" in transcript
+    assert "New rule text." in transcript
+    assert "Bob's discussion" in transcript
+    assert "**Result:** WITHDRAWN" in transcript
+    assert "**Outcome:** Turn forfeited" in transcript
+    assert "### Scores" in transcript
+    assert mock_game_state.next_proposal_id == 302
 
 
 def test_format_transcript_judge_state_maintenance_no_changes(

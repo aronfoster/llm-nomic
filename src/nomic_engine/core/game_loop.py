@@ -254,24 +254,33 @@ class GameLoop:
                     )
                     self._print_withdrawal(proposal)
 
+                    # A withdrawn proposal has already been assigned an ID.
+                    # Consume it so a retry, or the next turn, cannot reuse it.
+                    self._increment_proposal_counter()
+
                     retries_exhausted = (
                         withdrawal_attempt >= max_withdrawal_retries
                     )
-                    if (
+                    turn_forfeited = (
                         withdrawal_policy != WithdrawalPolicy.RETRY
                         or retries_exhausted
-                    ):
+                    )
+                    # Record every withdrawal, including the forfeit that
+                    # ends the turn, so game_transcript.md stays contiguous.
+                    withdrawn_entry = (
+                        self._format_withdrawn_proposal_transcript(
+                            proposal,
+                            discussions,
+                            turn_forfeited=turn_forfeited,
+                        )
+                    )
+                    self.game_manager.logger.log_transcript(withdrawn_entry)
+
+                    if turn_forfeited:
                         self._advance_turn_state()
                         self.game_manager.save_game_state()
                         self._update_all_memories()
                         break
-
-                    withdrawn_entry = (
-                        self._format_withdrawn_proposal_transcript(
-                            proposal, discussions
-                        )
-                    )
-                    self.game_manager.logger.log_transcript(withdrawn_entry)
 
                     current_player.note_withdrawal_for_retry(
                         discussions=discussions,
@@ -427,6 +436,8 @@ class GameLoop:
         self,
         proposal: Proposal,
         discussions: list[Discussion],
+        *,
+        turn_forfeited: bool = False,
     ) -> str:
         """
         Format a withdrawn proposal entry for the transcript.
@@ -434,6 +445,9 @@ class GameLoop:
         Args:
             proposal: The proposal that was withdrawn
             discussions: Discussion comments received before withdrawal
+            turn_forfeited: True when this withdrawal ends the turn.
+                The entry then includes the forfeit outcome and the
+                scores that remain after the turn.
 
         Returns:
             Formatted markdown string for the transcript
@@ -473,6 +487,12 @@ class GameLoop:
         blocks.append("\n".join(discussion_lines))
 
         blocks.append("**Result:** WITHDRAWN")
+        if turn_forfeited:
+            blocks.append("**Outcome:** Turn forfeited")
+            score_display_lines = ["### Scores"]
+            for p_name, score in self.game_manager.game_state.scores.items():
+                score_display_lines.append(f"- **{p_name}:** {score}")
+            blocks.append("\n".join(score_display_lines))
 
         return "\n\n".join(blocks)
 

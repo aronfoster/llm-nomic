@@ -259,7 +259,9 @@ is the prefix seeded by the first judge call this turn (`get_veto`, or
 `assess_scores` when the vote failed). A withdrawn proposal never
 reaches those calls. `update_memory` still runs when the turn ends, and
 returns before any provider call because the judge recorded no
-responses, so `Judge_MEMORY.md` is not rewritten.
+responses, so `Judge_MEMORY.md` is not rewritten. That empty cache is
+expected on a withdrawal, so the skip is a debug log rather than a
+warning.
 
 ### Turn reset
 
