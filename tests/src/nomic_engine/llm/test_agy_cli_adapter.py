@@ -424,6 +424,19 @@ def test_arbitrary_absolute_executable_is_refused_without_launch(
         AgyCliAdapter(named_link, enabled=True)
 
 
+def test_agy_checked_in_fixture_modified_after_construction_is_refused() -> (
+    None
+):
+    original = _FAKE_AGY.read_bytes()
+    adapter = AgyCliAdapter(_offline_fake_agy(), enabled=True)
+    try:
+        _FAKE_AGY.write_bytes(original + b"\n# mutated checked-in fixture\n")
+        with pytest.raises(CliContractError, match="offline fake fixture"):
+            adapter.invoke(_messages())
+    finally:
+        _FAKE_AGY.write_bytes(original)
+
+
 def test_agy_launch_uses_private_verified_copy(tmp_path: Path) -> None:
     record = _adapter(tmp_path).invoke(_messages())
     launched = Path(record.argv[0]).resolve()

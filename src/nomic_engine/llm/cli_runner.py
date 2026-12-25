@@ -150,7 +150,11 @@ class OfflineCliRunner:
         )
         if refuse_provider_binaries:
             _refuse_provider_argv(self._source_argv)
-        _identify_verified_fixture(self._source_argv)
+        kind, source, _index = _identify_verified_fixture(self._source_argv)
+        self._pinned_fixture_kind = kind
+        self._pinned_fixture_bytes = _checked_in_fixture_bytes(kind)
+        if _read_fixture_bytes(source) != self._pinned_fixture_bytes:
+            raise CliContractError(_VERIFIED_FIXTURE_ERROR)
         self._executable_argv = self._source_argv
         self._extra_env = dict(extra_env or {})
         self._timeout_seconds = timeout_seconds
@@ -217,9 +221,7 @@ class OfflineCliRunner:
         fixture_root: Path | None = None
         try:
             isolation = create_isolated_invocation()
-            launch_argv, fixture_root = _materialize_launch_argv(
-                self._source_argv
-            )
+            launch_argv, fixture_root = self._materialize_launch_argv()
             argv, stdin = self._plan_invocation(api_input, launch_argv)
             if self._isolation_prepare is not None:
                 argv = self._isolation_prepare(argv, isolation)
@@ -333,6 +335,14 @@ class OfflineCliRunner:
                 isolation.cleanup()
             if fixture_root is not None:
                 shutil.rmtree(fixture_root, ignore_errors=True)
+
+    def _materialize_launch_argv(self) -> tuple[tuple[str, ...], Path]:
+        """Re-check pinned fixture bytes and copy a private launch path."""
+        return _materialize_launch_argv(
+            self._source_argv,
+            pinned_kind=self._pinned_fixture_kind,
+            pinned_bytes=self._pinned_fixture_bytes,
+        )
 
 
 def _plan_shared(
@@ -478,16 +488,25 @@ def _read_fixture_bytes(path: Path) -> bytes:
     return data
 
 
-def _match_verified_fixture(path: Path) -> tuple[str, bytes]:
-    """Return the fixture kind whose checked-in bytes match ``path``."""
-    data = _read_fixture_bytes(path)
-    for kind, expected_path in _offline_fixture_catalog():
+def _checked_in_fixture_bytes(kind: str) -> bytes:
+    """Return the current checked-in bytes for one offline fixture kind."""
+    for catalog_kind, expected_path in _offline_fixture_catalog():
+        if catalog_kind != kind:
+            continue
         try:
-            expected = expected_path.read_bytes()
+            return expected_path.read_bytes()
         except OSError as exc:
             raise CliContractError(
                 "checked-in offline fixture could not be read"
             ) from exc
+    raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+
+
+def _match_verified_fixture(path: Path) -> tuple[str, bytes]:
+    """Return the fixture kind whose checked-in bytes match ``path``."""
+    data = _read_fixture_bytes(path)
+    for kind, _expected_path in _offline_fixture_catalog():
+        expected = _checked_in_fixture_bytes(kind)
         if data == expected:
             return kind, expected
     raise CliContractError(_VERIFIED_FIXTURE_ERROR)
@@ -504,10 +523,10 @@ def _is_current_interpreter(token: str) -> bool:
     return False
 
 
-def _identify_verified_fixture(
+def _identify_fixture_source(
     executable_argv: Sequence[str],
 ) -> tuple[str, Path, int]:
-    """Return fixture kind, source path, and argv index of that source."""
+    """Return fixture kind, source path, and argv index without pinning."""
     if not executable_argv:
         raise CliContractError("executable argv must not be empty")
     if _is_current_interpreter(executable_argv[0]):
@@ -523,20 +542,33 @@ def _identify_verified_fixture(
     return kind, source, 0
 
 
+def _identify_verified_fixture(
+    executable_argv: Sequence[str],
+) -> tuple[str, Path, int]:
+    """Return fixture kind, source path, and argv index of that source."""
+    return _identify_fixture_source(executable_argv)
+
+
 def _materialize_launch_argv(
     source_argv: Sequence[str],
+    *,
+    pinned_kind: str,
+    pinned_bytes: bytes,
 ) -> tuple[tuple[str, ...], Path]:
-    """Re-verify fixture bytes and copy them to a private launch path."""
-    kind, source, index = _identify_verified_fixture(source_argv)
-    _kind, expected = _match_verified_fixture(source)
-    if _kind != kind:
+    """Re-check the source against pinned bytes and copy a private path."""
+    kind, source, index = _identify_fixture_source(source_argv)
+    if kind != pinned_kind:
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    if _read_fixture_bytes(source) != pinned_bytes:
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    if _checked_in_fixture_bytes(pinned_kind) != pinned_bytes:
         raise CliContractError(_VERIFIED_FIXTURE_ERROR)
     root = Path(tempfile.mkdtemp(prefix="llm-nomic-offline-fixture-"))
     destination = root / source.name
-    destination.write_bytes(expected)
+    destination.write_bytes(pinned_bytes)
     destination.chmod(0o755)
     copied = destination.read_bytes()
-    if copied != expected:
+    if copied != pinned_bytes:
         shutil.rmtree(root, ignore_errors=True)
         raise CliContractError(_VERIFIED_FIXTURE_ERROR)
     rewritten = list(source_argv)

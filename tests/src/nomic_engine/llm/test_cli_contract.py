@@ -783,6 +783,35 @@ def test_fixture_modified_after_construction_is_refused_before_launch(
     assert popen_calls == []
 
 
+def test_checked_in_fixture_modified_after_construction_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = _FAKE_CLI.read_bytes()
+    runner = OfflineCliRunner(fake_cli_argv(_FAKE_CLI))
+    popen_calls: list[object] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args: object, **kwargs: object) -> object:
+        popen_calls.append(args)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.nomic_engine.llm.cli_runner.subprocess.Popen", _tracking_popen
+    )
+    try:
+        _FAKE_CLI.write_bytes(original + b"\n# mutated checked-in fixture\n")
+        with pytest.raises(CliContractError, match="verified offline fixture"):
+            runner.invoke(
+                [
+                    ChatMessage(role="system", content="You are helpful."),
+                    ChatMessage(role="user", content="Hello!"),
+                ]
+            )
+    finally:
+        _FAKE_CLI.write_bytes(original)
+    assert popen_calls == []
+
+
 def _plan_with_system_prompt_placeholder(
     api_input: ApiPathInput, executable_argv: Sequence[str]
 ) -> tuple[list[str], str]:
