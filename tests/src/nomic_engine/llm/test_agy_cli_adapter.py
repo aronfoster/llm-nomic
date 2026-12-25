@@ -424,6 +424,27 @@ def test_arbitrary_absolute_executable_is_refused_without_launch(
         AgyCliAdapter(named_link, enabled=True)
 
 
+def test_agy_checked_in_fixture_modified_after_construction_is_refused() -> (
+    None
+):
+    original = _FAKE_AGY.read_bytes()
+    adapter = AgyCliAdapter(_offline_fake_agy(), enabled=True)
+    try:
+        _FAKE_AGY.write_bytes(original + b"\n# mutated checked-in fixture\n")
+        with pytest.raises(CliContractError, match="offline fake fixture"):
+            adapter.invoke(_messages())
+    finally:
+        _FAKE_AGY.write_bytes(original)
+
+
+def test_agy_launch_uses_private_verified_copy(tmp_path: Path) -> None:
+    record = _adapter(tmp_path).invoke(_messages())
+    launched = Path(record.argv[0]).resolve()
+    assert launched.name == "fake_agy.py"
+    assert launched != _FAKE_AGY.resolve()
+    assert not launched.exists()
+
+
 def test_timeout_reaps_fake_agy_process_group(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     adapter = _adapter(
@@ -457,7 +478,9 @@ def _pid_is_gone(pid: int) -> bool:
     for line in text.splitlines():
         if line.startswith("State:"):
             state = line.split()[1]
-            return False if state in {"R", "S", "D", "T", "Z"} else True
+            # A zombie is already dead. Reaping that orphan depends on
+            # the host PID 1 reaper, so leftover Z is not treated as live.
+            return False if state in {"R", "S", "D", "T"} else True
     return False
 
 

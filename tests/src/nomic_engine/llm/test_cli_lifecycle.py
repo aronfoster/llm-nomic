@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -65,7 +67,9 @@ def _pid_is_gone(pid: int) -> bool:
     for line in text.splitlines():
         if line.startswith("State:"):
             state = line.split()[1]
-            return False if state in {"R", "S", "D", "T", "Z"} else True
+            # A zombie is already dead. Reaping that orphan depends on
+            # the host PID 1 reaper, so leftover Z is not treated as live.
+            return False if state in {"R", "S", "D", "T"} else True
     return False
 
 
@@ -259,19 +263,85 @@ def test_cancel_after_child_closes_pipes(tmp_path: Path) -> None:
     assert "cancelled" in str(error[0])
 
 
-def test_prelaunch_failure_does_not_charge_the_budget() -> None:
+def test_prelaunch_failure_does_not_charge_the_budget(tmp_path: Path) -> None:
     guard = UsageBudgetGuard(
         UsageBudget(max_calls_per_game=1, max_total_tokens_per_game=1000)
     )
-    runner = _runner(
-        extra_env={"MCP_SERVERS": "demo"},
+    copied = tmp_path / "fake_cli_contract.py"
+    shutil.copy(_FAKE_CLI, copied)
+    runner = OfflineCliRunner(
+        fake_cli_argv(copied),
         usage_guard=guard,
     )
-    with pytest.raises(CliContractError, match="enables a tool"):
+    copied.write_text(
+        copied.read_text(encoding="utf-8") + "\n# modified\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CliContractError, match="verified offline fixture"):
         runner.invoke(_messages())
     assert guard.calls == 0
     assert guard.unavailable_calls == 0
     clean = _runner(usage_guard=guard)
     record = clean.invoke(_messages())
+    assert record.usage_available is True
+    assert guard.calls == 1
+
+
+def test_child_env_is_synthetic_and_cannot_override_harness_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DUMMY_PARENT_SECRET", "parent-secret-value")
+    runner = _runner(
+        extra_env={
+            "DUMMY_EXTRA_SECRET": "extra-secret-value",
+            "HOME": "/tmp/attacker-home",
+            "PATH": "/tmp/attacker-bin",
+            "LLM_NOMIC_CLI_RECORD_PATH": "/tmp/attacker-record.json",
+            "LLM_NOMIC_CLI_TOOLS": "enabled",
+            "LLM_NOMIC_FAKE_ZERO_USAGE": "1",
+        }
+    )
+    record = runner.invoke(_messages())
+    assert "DUMMY_PARENT_SECRET" not in record.env
+    assert "DUMMY_EXTRA_SECRET" not in record.env
+    assert "parent-secret-value" not in record.env.values()
+    assert "extra-secret-value" not in record.env.values()
+    assert record.env["HOME"] != "/tmp/attacker-home"
+    assert record.env.get("PATH") != "/tmp/attacker-bin"
+    assert record.env["LLM_NOMIC_CLI_RECORD_PATH"] != (
+        "/tmp/attacker-record.json"
+    )
+    assert record.env["LLM_NOMIC_CLI_TOOLS"] == "disabled"
+    assert record.env["LLM_NOMIC_FAKE_ZERO_USAGE"] == "1"
+    assert record.usage_available is True
+    assert record.input_tokens == 0
+    assert record.output_tokens == 0
+
+
+def test_preset_cancellation_does_not_launch_or_charge_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launches: list[object] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args: object, **kwargs: object) -> object:
+        launches.append(args)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.nomic_engine.llm.cli_runner.subprocess.Popen", _tracking_popen
+    )
+    guard = UsageBudgetGuard(
+        UsageBudget(max_calls_per_game=1, max_total_tokens_per_game=1000)
+    )
+    runner = _runner(usage_guard=guard)
+    cancel_event = threading.Event()
+    cancel_event.set()
+    with pytest.raises(CliContractError, match="cancelled"):
+        runner.invoke(_messages(), cancel_event=cancel_event)
+    assert launches == []
+    assert guard.calls == 0
+    assert guard.unavailable_calls == 0
+    record = runner.invoke(_messages())
     assert record.usage_available is True
     assert guard.calls == 1

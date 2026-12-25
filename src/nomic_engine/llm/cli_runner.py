@@ -6,8 +6,10 @@ and enforces the contract. Each call gets a fresh isolated cwd and
 HOME (P0b.2). Tools, MCP servers, hooks, and web access are disabled
 on the recorded invocation (P0b.3). Usage is reported to the existing
 ``UsageBudgetGuard``. Timeout, cancellation, and stdout/stderr caps
-reap the child process group. The runner refuses known provider
-binary names and never performs a live or paid model call.
+reap the child process group. Launch is bound to verified offline
+fixture bytes copied to a private path. Known provider binary names
+are refused, including names hidden inside a shell-wrapper token.
+The runner never performs a live or paid model call.
 """
 
 from __future__ import annotations
@@ -15,10 +17,12 @@ from __future__ import annotations
 import json
 import os
 import selectors
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -41,6 +45,7 @@ from .cli_contract import (
     attach_system_prompt_file_text,
     parse_cli_usage,
     plan_shared_invocation,
+    system_prompt_file_path,
     validate_invocation,
 )
 from .cli_isolation import (
@@ -74,6 +79,26 @@ _HARNESS_ENV_ALLOWLIST: tuple[str, ...] = (
     "TEMP",
     "SYSTEMROOT",
     "WINDIR",
+)
+
+# Stub-mode keys the offline fakes read. Caller extra_env may add
+# only these synthetic inputs.
+_SYNTHETIC_EXTRA_ENV_PREFIX = "LLM_NOMIC_FAKE_"
+
+# Adapter isolation keys that may be added beside the synthetic
+# stub modes. They still cannot override harness-owned fields.
+_ISOLATION_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_SKIP_PROMPT_HISTORY",
+    }
+)
+
+_VERIFIED_FIXTURE_ERROR = (
+    "offline CLI runner requires a verified offline fixture; "
+    "a caller-selected executable is refused"
 )
 
 _DEFAULT_OUTPUT_CAP_BYTES = 1_048_576
@@ -120,11 +145,17 @@ class OfflineCliRunner:
             raise CliContractError("output caps must be positive")
         if refuse_provider_binaries:
             _refuse_provider_argv(executable_argv)
-        self._executable_argv = tuple(
+        self._source_argv = tuple(
             _absolute_if_exists(token) for token in executable_argv
         )
         if refuse_provider_binaries:
-            _refuse_provider_argv(self._executable_argv)
+            _refuse_provider_argv(self._source_argv)
+        kind, source, _index = _identify_verified_fixture(self._source_argv)
+        self._pinned_fixture_kind = kind
+        self._pinned_fixture_bytes = _checked_in_fixture_bytes(kind)
+        if _read_fixture_bytes(source) != self._pinned_fixture_bytes:
+            raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+        self._executable_argv = self._source_argv
         self._extra_env = dict(extra_env or {})
         self._timeout_seconds = timeout_seconds
         self._max_stdout_bytes = max_stdout_bytes
@@ -146,6 +177,8 @@ class OfflineCliRunner:
         cancel_event: threading.Event | None = None,
     ) -> CliInvocationRecord:
         """Run one fresh process for these engine messages."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise CliContractError("offline CLI stub was cancelled")
         guard = self._usage_guard
         if guard is not None:
             guard.before_call()
@@ -181,19 +214,24 @@ class OfflineCliRunner:
     ) -> CliInvocationRecord:
         """Launch, record, and validate one isolated stub process."""
         api_input = api_path_input_from_messages(messages)
-        argv, stdin = self._plan_invocation(api_input, self._executable_argv)
-        isolation = create_isolated_invocation()
+        isolation: IsolatedInvocation | None = None
         record_path: Path | None = None
         process: subprocess.Popen[bytes] | None = None
         pgid: int | None = None
+        fixture_root: Path | None = None
         try:
+            isolation = create_isolated_invocation()
+            launch_argv, fixture_root = self._materialize_launch_argv()
+            argv, stdin = self._plan_invocation(api_input, launch_argv)
             if self._isolation_prepare is not None:
                 argv = self._isolation_prepare(argv, isolation)
             invocation_id = uuid.uuid4().hex
             record_path = isolation.cwd / f"cli-record-{invocation_id}.json"
-            extra_env = dict(self._extra_env)
+            extra_env = _approved_synthetic_env(self._extra_env)
             if self._isolation_env is not None:
-                extra_env.update(self._isolation_env(isolation))
+                extra_env.update(
+                    _approved_isolation_env(self._isolation_env(isolation))
+                )
             env = _harness_env(
                 record_path=record_path,
                 invocation_id=invocation_id,
@@ -212,10 +250,16 @@ class OfflineCliRunner:
                     started_at=started_at,
                 ),
                 valueless_flags=self._system_prompt_valueless_flags,
+                trusted_cwd=str(isolation.cwd),
             )
             self._validate_record(planned, isolation.canaries)
             assert_isolated_directories_clean(isolation.cwd, isolation.home)
+            expected_prompt_path = _planned_system_prompt_path(
+                planned, self._system_prompt_valueless_flags
+            )
 
+            if cancel_event is not None and cancel_event.is_set():
+                raise CliContractError("offline CLI stub was cancelled")
             try:
                 process = subprocess.Popen(
                     argv,
@@ -249,29 +293,24 @@ class OfflineCliRunner:
                     "offline CLI stub exited "
                     f"{process.returncode}: {stderr.strip()}"
                 )
-            record = attach_system_prompt_file_text(
-                _load_child_record(
-                    record_path,
-                    fallback_pid=process.pid,
-                    invocation_id=invocation_id,
-                    started_at=started_at,
-                ),
-                valueless_flags=self._system_prompt_valueless_flags,
+            record = _load_child_record(
+                record_path,
+                fallback_pid=process.pid,
+                invocation_id=invocation_id,
+                started_at=started_at,
             )
-            if record.pid != process.pid:
-                raise CliContractError(
-                    "recorded pid does not match the launched process"
-                )
-            if Path(record.cwd).resolve() != isolation.cwd.resolve():
-                raise CliContractError(
-                    "recorded cwd does not match the isolated working "
-                    "directory"
-                )
-            recorded_home = record.env.get("HOME", "")
-            if Path(recorded_home).resolve() != isolation.home.resolve():
-                raise CliContractError(
-                    "recorded HOME does not match the isolated HOME"
-                )
+            _assert_recorded_isolation(
+                record,
+                launched_pid=process.pid,
+                isolation_cwd=isolation.cwd,
+                isolation_home=isolation.home,
+            )
+            record = attach_system_prompt_file_text(
+                record,
+                valueless_flags=self._system_prompt_valueless_flags,
+                trusted_cwd=str(isolation.cwd),
+                expected_prompt_path=expected_prompt_path,
+            )
             usage_available, input_tokens, output_tokens = parse_cli_usage(
                 stdout
             )
@@ -292,7 +331,18 @@ class OfflineCliRunner:
                 _reap_process_group(process, pgid)
             if record_path is not None:
                 record_path.unlink(missing_ok=True)
-            isolation.cleanup()
+            if isolation is not None:
+                isolation.cleanup()
+            if fixture_root is not None:
+                shutil.rmtree(fixture_root, ignore_errors=True)
+
+    def _materialize_launch_argv(self) -> tuple[tuple[str, ...], Path]:
+        """Re-check pinned fixture bytes and copy a private launch path."""
+        return _materialize_launch_argv(
+            self._source_argv,
+            pinned_kind=self._pinned_fixture_kind,
+            pinned_bytes=self._pinned_fixture_bytes,
+        )
 
 
 def _plan_shared(
@@ -320,20 +370,38 @@ def _absolute_if_exists(token: str) -> str:
 def _refuse_provider_argv(executable_argv: Sequence[str]) -> None:
     """Refuse a provider CLI named by any argv token or resolved path."""
     for token in executable_argv:
-        _refuse_provider_binary(token)
-        path = Path(token)
-        if path.exists() or path.is_symlink():
-            _refuse_provider_binary(str(path.resolve()))
-            if path.is_symlink():
-                _refuse_provider_binary(os.readlink(path))
-            continue
-        if os.sep not in token and (
-            os.altsep is None or os.altsep not in token
-        ):
-            found = shutil.which(token)
-            if found is not None:
-                _refuse_provider_binary(found)
-                _refuse_provider_binary(str(Path(found).resolve()))
+        for piece in _provider_match_tokens(token):
+            _refuse_provider_binary(piece)
+            path = Path(piece)
+            if path.exists() or path.is_symlink():
+                _refuse_provider_binary(str(path.resolve()))
+                if path.is_symlink():
+                    _refuse_provider_binary(os.readlink(path))
+                continue
+            if os.sep not in piece and (
+                os.altsep is None or os.altsep not in piece
+            ):
+                found = shutil.which(piece)
+                if found is not None:
+                    _refuse_provider_binary(found)
+                    _refuse_provider_binary(str(Path(found).resolve()))
+
+
+def _provider_match_tokens(token: str) -> tuple[str, ...]:
+    """Return the raw token plus whitespace and shell-style splits."""
+    pieces: list[str] = [token]
+    pieces.extend(part for part in token.split() if part)
+    try:
+        pieces.extend(part for part in shlex.split(token) if part)
+    except ValueError:
+        pass
+    seen: set[str] = set()
+    unique: list[str] = []
+    for piece in pieces:
+        if piece not in seen:
+            seen.add(piece)
+            unique.append(piece)
+    return tuple(unique)
 
 
 def checked_in_fake_claude_path() -> Path:
@@ -376,8 +444,6 @@ def materialize_verified_fake_claude(
     source: str | Path,
 ) -> tuple[Path, Path]:
     """Copy the verified fixture to a private executable for one launch."""
-    import tempfile
-
     require_offline_fake_claude(source)
     expected = checked_in_fake_claude_path().read_bytes()
     root = Path(tempfile.mkdtemp(prefix="llm-nomic-fake-claude-"))
@@ -386,6 +452,167 @@ def materialize_verified_fake_claude(
     destination.chmod(0o755)
     require_offline_fake_claude(destination)
     return root, destination
+
+
+def checked_in_fake_cli_contract_path() -> Path:
+    """Return the checked-in shared-harness fixture path."""
+    from .cli_isolation import repository_root
+
+    return repository_root() / "tests" / "fixtures" / "fake_cli_contract.py"
+
+
+def checked_in_fake_agy_path() -> Path:
+    """Return the checked-in offline agy fixture path."""
+    from .cli_isolation import repository_root
+
+    return repository_root() / "tests" / "fixtures" / "fake_agy.py"
+
+
+def _offline_fixture_catalog() -> tuple[tuple[str, Path], ...]:
+    """Return the verified offline fixtures the runner may launch."""
+    return (
+        ("cli_contract", checked_in_fake_cli_contract_path()),
+        ("claude", checked_in_fake_claude_path()),
+        ("agy", checked_in_fake_agy_path()),
+    )
+
+
+def _read_fixture_bytes(path: Path) -> bytes:
+    """Read candidate fixture bytes, refusing unreadable files."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR) from exc
+    if data.startswith(b"\x7fELF") or data.startswith(b"MZ"):
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    return data
+
+
+def _checked_in_fixture_bytes(kind: str) -> bytes:
+    """Return the current checked-in bytes for one offline fixture kind."""
+    for catalog_kind, expected_path in _offline_fixture_catalog():
+        if catalog_kind != kind:
+            continue
+        try:
+            return expected_path.read_bytes()
+        except OSError as exc:
+            raise CliContractError(
+                "checked-in offline fixture could not be read"
+            ) from exc
+    raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+
+
+def _match_verified_fixture(path: Path) -> tuple[str, bytes]:
+    """Return the fixture kind whose checked-in bytes match ``path``."""
+    data = _read_fixture_bytes(path)
+    for kind, _expected_path in _offline_fixture_catalog():
+        expected = _checked_in_fixture_bytes(kind)
+        if data == expected:
+            return kind, expected
+    raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+
+
+def _is_current_interpreter(token: str) -> bool:
+    """True when ``token`` is this process's Python interpreter."""
+    path = Path(token)
+    try:
+        if path.exists():
+            return path.resolve() == Path(sys.executable).resolve()
+    except OSError:
+        return False
+    return False
+
+
+def _identify_fixture_source(
+    executable_argv: Sequence[str],
+) -> tuple[str, Path, int]:
+    """Return fixture kind, source path, and argv index without pinning."""
+    if not executable_argv:
+        raise CliContractError("executable argv must not be empty")
+    if _is_current_interpreter(executable_argv[0]):
+        if len(executable_argv) < 2:
+            raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+        source = Path(executable_argv[1])
+        kind, _expected = _match_verified_fixture(source)
+        return kind, source, 1
+    source = Path(executable_argv[0])
+    kind, _expected = _match_verified_fixture(source)
+    if len(executable_argv) != 1:
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    return kind, source, 0
+
+
+def _identify_verified_fixture(
+    executable_argv: Sequence[str],
+) -> tuple[str, Path, int]:
+    """Return fixture kind, source path, and argv index of that source."""
+    return _identify_fixture_source(executable_argv)
+
+
+def _materialize_launch_argv(
+    source_argv: Sequence[str],
+    *,
+    pinned_kind: str,
+    pinned_bytes: bytes,
+) -> tuple[tuple[str, ...], Path]:
+    """Re-check the source against pinned bytes and copy a private path."""
+    kind, source, index = _identify_fixture_source(source_argv)
+    if kind != pinned_kind:
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    if _read_fixture_bytes(source) != pinned_bytes:
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    if _checked_in_fixture_bytes(pinned_kind) != pinned_bytes:
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    root = Path(tempfile.mkdtemp(prefix="llm-nomic-offline-fixture-"))
+    destination = root / source.name
+    destination.write_bytes(pinned_bytes)
+    destination.chmod(0o755)
+    copied = destination.read_bytes()
+    if copied != pinned_bytes:
+        shutil.rmtree(root, ignore_errors=True)
+        raise CliContractError(_VERIFIED_FIXTURE_ERROR)
+    rewritten = list(source_argv)
+    rewritten[index] = str(destination)
+    if index == 1:
+        rewritten[0] = sys.executable
+    return tuple(rewritten), root
+
+
+def _assert_recorded_isolation(
+    record: CliInvocationRecord,
+    *,
+    launched_pid: int,
+    isolation_cwd: Path,
+    isolation_home: Path,
+) -> None:
+    """Reject a child record that does not match the trusted launch."""
+    if record.pid != launched_pid:
+        raise CliContractError(
+            "recorded pid does not match the launched process"
+        )
+    try:
+        recorded_cwd = Path(record.cwd).resolve()
+        recorded_home = Path(record.env.get("HOME", "")).resolve()
+    except OSError as exc:
+        raise CliContractError(
+            "recorded cwd or HOME could not be resolved"
+        ) from exc
+    if recorded_cwd != isolation_cwd.resolve():
+        raise CliContractError(
+            "recorded cwd does not match the isolated working directory"
+        )
+    if recorded_home != isolation_home.resolve():
+        raise CliContractError(
+            "recorded HOME does not match the isolated HOME"
+        )
+
+
+def _planned_system_prompt_path(
+    record: CliInvocationRecord,
+    valueless_flags: frozenset[str] | None,
+) -> str | None:
+    """Return the planned ``--system-prompt-file`` path, if any."""
+    return system_prompt_file_path(record, valueless_flags=valueless_flags)
 
 
 def _refuse_provider_binary(executable: str) -> None:
@@ -405,6 +632,42 @@ def _refuse_provider_binary(executable: str) -> None:
         raise CliContractError(f"refusing to execute provider binary {name}")
 
 
+def _approved_synthetic_env(extra_env: Mapping[str, str]) -> dict[str, str]:
+    """Keep only approved synthetic stub-mode inputs from ``extra_env``."""
+    approved: dict[str, str] = {}
+    for key, value in extra_env.items():
+        if key.startswith(_SYNTHETIC_EXTRA_ENV_PREFIX):
+            approved[key] = value
+    return approved
+
+
+def _approved_isolation_env(
+    isolation_env: Mapping[str, str],
+) -> dict[str, str]:
+    """Keep only adapter isolation keys that the harness owns."""
+    approved: dict[str, str] = {}
+    for key, value in isolation_env.items():
+        if key in _ISOLATION_ENV_ALLOWLIST:
+            approved[key] = value
+    return approved
+
+
+def _harness_owned_env_keys() -> frozenset[str]:
+    """Return environment keys the harness sets and callers cannot override."""
+    return frozenset(
+        {
+            *_HARNESS_ENV_ALLOWLIST,
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            RECORD_PATH_ENV,
+            INVOCATION_ID_ENV,
+            *REQUIRED_DISABLE_ENV,
+        }
+    )
+
+
 def _harness_env(
     *,
     record_path: Path,
@@ -418,7 +681,11 @@ def _harness_env(
         value = os.environ.get(key)
         if value is not None:
             env[key] = value
-    env.update(extra_env)
+    owned = _harness_owned_env_keys()
+    for key, value in extra_env.items():
+        if key in owned:
+            continue
+        env[key] = value
     home = str(isolated_home)
     env["HOME"] = home
     env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")

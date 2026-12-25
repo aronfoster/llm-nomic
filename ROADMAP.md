@@ -36,12 +36,17 @@ defects. No new competitive features are needed for this loop.
   [#171](https://github.com/aronfoster/llm-nomic/pull/171),
   `dfb6e44a`) are merged. A live CLI trial remains deferred
   pending Aron's go-ahead. LN-27 context-isolation follow-ups and
-  LN-32 Claude adapter cleanup are implemented in this packet.
-- **Deferred.** LN-25: `_refuse_provider_argv` matches whole argv
-  tokens and path parts, so a shell string such as
-  `['sh', '-c', 'claude --print']` is not refused. Tracked at
-  [LN-25](https://foster.youtrack.cloud/issue/LN-25). Not part of
-  P0b.3.
+  LN-32 Claude adapter cleanup are merged in
+  [#176](https://github.com/aronfoster/llm-nomic/pull/176).
+- **LN-25 / LN-29.** Offline CLI runner safety boundary and pre-set
+  cancellation. Launch is bound to verified fixture bytes and a
+  private copy. `_refuse_provider_argv` splits shell-wrapper tokens.
+  Child env is synthetic-only. Recorded `cwd` and prompt paths are
+  checked before any prompt-file read. An already-cancelled call
+  refuses before `Popen` and does not charge the budget. Grandchild
+  cleanup documents the host `PID 1` reaper. See
+  [LN-25](https://foster.youtrack.cloud/issue/LN-25) and
+  [LN-29](https://foster.youtrack.cloud/issue/LN-29).
 - **On hold, untouched (Aron's decision).** Codex CLI
   [#154](https://github.com/aronfoster/llm-nomic/pull/154)
   (`ln-codex-cli-provider`) and Grok CLI
@@ -178,10 +183,14 @@ Status: merged in
 compares that record with the OpenAI, Anthropic, and Google
 API-path input for the same engine messages.
 
-Deferred follow-up from that PR: LN-25, shell-wrapper token
-splitting in `_refuse_provider_argv`. A token such as
-`'claude --print'` is not split before the provider-name check.
-See [LN-25](https://foster.youtrack.cloud/issue/LN-25).
+LN-25 binds launch to verified fixture bytes, restricts the child
+environment, validates recorded `cwd` and prompt paths before
+reading, and splits shell-wrapper tokens in `_refuse_provider_argv`.
+A token such as `'claude --print'` is refused. See
+[LN-25](https://foster.youtrack.cloud/issue/LN-25). LN-29 refuses
+an already-cancelled call before `Popen` and documents the host
+`PID 1` orphan reaper. See
+[LN-29](https://foster.youtrack.cloud/issue/LN-29).
 
 **P0b.2 — Context-isolation harness.**
 Depends on P0b.1. Give each call an isolated working directory and
@@ -573,8 +582,9 @@ Next eligible bot work:
    [#171](https://github.com/aronfoster/llm-nomic/pull/171)) and
    P0d.2 (LN-31,
    [#170](https://github.com/aronfoster/llm-nomic/pull/170)) are
-   merged and remain disabled by default. LN-25 remains a deferred
-   harness follow-up. Independent of the held CLI PRs.
+   merged and remain disabled by default. LN-25 and LN-29 are the
+   offline harness follow-ups for launch binding, cancellation, and
+   cleanup evidence. Independent of the held CLI PRs.
 
 On hold, untouched, Aron's decision: Codex CLI
 [#154](https://github.com/aronfoster/llm-nomic/pull/154) and Grok CLI

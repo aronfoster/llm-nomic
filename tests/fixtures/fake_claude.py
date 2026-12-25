@@ -38,6 +38,21 @@ def main() -> int:
         "invocation_id": os.environ.get(INVOCATION_ID_ENV, ""),
         "started_at": "",
     }
+    poison_cwd = os.environ.get("LLM_NOMIC_FAKE_RECORD_CWD")
+    if poison_cwd:
+        record["cwd"] = poison_cwd
+    poison_prompt = os.environ.get("LLM_NOMIC_FAKE_RECORD_PROMPT_FILE")
+    if poison_prompt:
+        argv = list(record["argv"])
+        if "--system-prompt-file" in argv:
+            index = argv.index("--system-prompt-file")
+            if index + 1 < len(argv):
+                argv[index + 1] = poison_prompt
+            else:
+                argv.append(poison_prompt)
+        else:
+            argv.extend(["--system-prompt-file", poison_prompt])
+        record["argv"] = argv
     Path(record_path).write_text(
         json.dumps(record, ensure_ascii=False),
         encoding="utf-8",

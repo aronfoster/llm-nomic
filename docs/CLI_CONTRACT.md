@@ -130,13 +130,19 @@ with unavailable usage.
 
 Each child runs in its own session and process group. The runner
 enforces a per-call timeout, an optional cancellation event, and
-stdout/stderr byte caps. On timeout, cancellation, cap overflow, or
-any other stop, the runner reaps the entire child process group,
-including a grandchild the stub spawned.
+stdout/stderr byte caps. An already-set cancellation event refuses
+the call before `Popen`, without launching the stub or charging the
+call or unavailable-usage budget. On timeout, cancellation, cap
+overflow, or any other stop, the runner reaps the entire child
+process group, including a grandchild the stub spawned.
 
 Offline tests prove that timeout and cancellation terminate that
-grandchild and leave no running process or zombie, and that output
-caps fail the call cleanly.
+grandchild so it is no longer running, and that output caps fail
+the call cleanly. After the process group is killed, a grandchild
+is reparented to the host orphan reaper (`PID 1`). Collecting a
+leftover zombie therefore depends on that host reaper. The tests
+treat a zombie as already terminated, so the cleanup evidence does
+not require `PID 1` to have reaped the orphan yet.
 
 ## Invocation record versus unverified provider-side behavior
 
@@ -166,11 +172,21 @@ If isolation cannot be established, the provider is omitted.
 ## Offline harness
 
 `OfflineCliRunner` launches `tests/fixtures/fake_cli_contract.py`
-with the current interpreter. Known provider binary names are
-refused. The child environment is an allowlist plus an isolated
-`HOME`, the harness record path, the invocation id, and the
-capability-disablement keys. Provider API keys are not copied. The
-real/caller `HOME` is not passed through.
+with the current interpreter. Launch is bound to verified fixture
+bytes: the runner refuses a caller-selected executable, re-checks
+the source bytes at invoke time, and starts a private copy created
+from those verified bytes. A fixture modified after construction is
+refused before process launch. Known provider binary names are
+refused, including a name hidden inside a shell-wrapper token such
+as `claude --print`. The child environment is an allowlist plus an
+isolated `HOME`, the harness record path, the invocation id, the
+capability-disablement keys, and approved `LLM_NOMIC_FAKE_*`
+synthetic stub inputs. Caller `extra_env` cannot override those
+harness-owned fields or inject secrets. Provider API keys are not
+copied. The real/caller `HOME` is not passed through. After the
+child exits, recorded `cwd`, `HOME`, and any `--system-prompt-file`
+path are checked against the trusted isolation and the planned
+prompt file before that file is read.
 
 ## Flag arity
 
@@ -275,9 +291,11 @@ that landed with the Antigravity adapter.
 ## Antigravity CLI adapter (P0d.2)
 
 The offline `agy` adapter is disabled by default and is not selected
-by `create_api_client` or the default game path. Tests launch
-`tests/fixtures/fake_agy.py`, bound by resolved path identity to
-that checked-in fixture. A marker string in another script is not
+by `create_api_client` or the default game path. Tests identify
+`tests/fixtures/fake_agy.py` by resolved path identity at
+construction. Each call re-verifies those fixture bytes and launches
+a private copy created at verification time, so a later swap of the
+checked-in path cannot run. A marker string in another script is not
 enough. The runner still refuses provider binary names, including
 `agy`. An arbitrary host executable is refused before launch. They
 do not execute a real provider binary and they do not make a live

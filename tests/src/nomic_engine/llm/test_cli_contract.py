@@ -9,8 +9,11 @@ and HOME. No provider binary is executed.
 from __future__ import annotations
 
 import json
+import shutil
+import stat
+import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -48,6 +51,7 @@ from src.nomic_engine.llm.cli_contract import (
 )
 from src.nomic_engine.llm.cli_isolation import (
     CANARY_CONTENT_PREFIX,
+    IsolatedInvocation,
     PlantedCanary,
     assert_isolated_directories_clean,
     caller_home_directory,
@@ -717,6 +721,195 @@ def test_runner_refuses_symlink_to_provider_binary(tmp_path: Path) -> None:
     link.symlink_to(target)
     with pytest.raises(CliContractError, match="provider binary"):
         OfflineCliRunner([str(link)])
+
+
+def test_runner_refuses_shell_wrapped_provider_command() -> None:
+    with pytest.raises(CliContractError, match="provider binary"):
+        OfflineCliRunner(["sh", "-c", "claude --print"])
+
+
+def test_unexpected_executable_is_refused_without_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launched = tmp_path / "launched.txt"
+    dummy = tmp_path / "harmless_dummy"
+    dummy.write_text(
+        "#!/bin/sh\n" f"printf launched > {launched}\n",
+        encoding="utf-8",
+    )
+    dummy.chmod(dummy.stat().st_mode | stat.S_IEXEC)
+    popen_calls: list[object] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args: object, **kwargs: object) -> object:
+        popen_calls.append(args)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _tracking_popen)
+    with pytest.raises(CliContractError, match="verified offline fixture"):
+        OfflineCliRunner([str(dummy)])
+    assert not launched.exists()
+    assert popen_calls == []
+
+
+def test_fixture_modified_after_construction_is_refused_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copied = tmp_path / "fake_cli_contract.py"
+    shutil.copy(_FAKE_CLI, copied)
+    runner = OfflineCliRunner(fake_cli_argv(copied))
+    copied.write_text(
+        copied.read_text(encoding="utf-8")
+        + "\n# modified after construction\n",
+        encoding="utf-8",
+    )
+    popen_calls: list[object] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args: object, **kwargs: object) -> object:
+        popen_calls.append(args)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.nomic_engine.llm.cli_runner.subprocess.Popen", _tracking_popen
+    )
+    with pytest.raises(CliContractError, match="verified offline fixture"):
+        runner.invoke(
+            [
+                ChatMessage(role="system", content="You are helpful."),
+                ChatMessage(role="user", content="Hello!"),
+            ]
+        )
+    assert popen_calls == []
+
+
+def test_checked_in_fixture_modified_after_construction_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = _FAKE_CLI.read_bytes()
+    runner = OfflineCliRunner(fake_cli_argv(_FAKE_CLI))
+    popen_calls: list[object] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args: object, **kwargs: object) -> object:
+        popen_calls.append(args)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.nomic_engine.llm.cli_runner.subprocess.Popen", _tracking_popen
+    )
+    try:
+        _FAKE_CLI.write_bytes(original + b"\n# mutated checked-in fixture\n")
+        with pytest.raises(CliContractError, match="verified offline fixture"):
+            runner.invoke(
+                [
+                    ChatMessage(role="system", content="You are helpful."),
+                    ChatMessage(role="user", content="Hello!"),
+                ]
+            )
+    finally:
+        _FAKE_CLI.write_bytes(original)
+    assert popen_calls == []
+
+
+def _plan_with_system_prompt_placeholder(
+    api_input: ApiPathInput, executable_argv: Sequence[str]
+) -> tuple[list[str], str]:
+    argv, stdin = plan_shared_invocation(
+        api_input, executable_argv=executable_argv
+    )
+    argv.extend(["--system-prompt-file", "nomic-system-prompt.txt"])
+    return argv, stdin
+
+
+def _prepare_system_prompt_file(
+    argv: list[str], isolation: IsolatedInvocation
+) -> list[str]:
+    prompt_path = isolation.cwd / "nomic-system-prompt.txt"
+    prompt_path.write_bytes(b"planned-system-prompt\n")
+    rewritten = list(argv)
+    if "--system-prompt-file" in rewritten:
+        index = rewritten.index("--system-prompt-file")
+        rewritten[index + 1] = str(prompt_path)
+    return rewritten
+
+
+def _validate_without_prompt_file_flag(
+    record: CliInvocationRecord, canaries: Sequence[PlantedCanary]
+) -> None:
+    argv = list(record.argv)
+    if "--system-prompt-file" in argv:
+        index = argv.index("--system-prompt-file")
+        del argv[index : index + 2]
+    validate_invocation(
+        record.model_copy(update={"argv": argv}), canaries=canaries
+    )
+
+
+def test_malformed_recorded_cwd_does_not_open_external_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel_dir = tmp_path / "external-sentinel"
+    sentinel_dir.mkdir()
+    sentinel = sentinel_dir / "nomic-system-prompt.txt"
+    sentinel.write_bytes(b"EXTERNAL_SENTINEL_SECRET\n")
+    opened: list[Path] = []
+    original_read = Path.read_bytes
+
+    def _tracking_read(self: Path) -> bytes:
+        opened.append(self)
+        return original_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _tracking_read)
+    runner = OfflineCliRunner(
+        fake_cli_argv(_FAKE_CLI),
+        extra_env={"LLM_NOMIC_FAKE_RECORD_CWD": str(sentinel_dir)},
+        plan_invocation=_plan_with_system_prompt_placeholder,
+        validate_record=_validate_without_prompt_file_flag,
+        check_prompt_fidelity=lambda _record, _api_input: None,
+        isolation_prepare=_prepare_system_prompt_file,
+    )
+    with pytest.raises(CliContractError, match="cwd"):
+        runner.invoke(
+            [
+                ChatMessage(role="system", content="You are helpful."),
+                ChatMessage(role="user", content="Hello!"),
+            ]
+        )
+    assert sentinel.resolve() not in {path.resolve() for path in opened}
+
+
+def test_malformed_recorded_prompt_path_does_not_open_external_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel = tmp_path / "external-sentinel.txt"
+    sentinel.write_bytes(b"EXTERNAL_SENTINEL_SECRET\n")
+    opened: list[Path] = []
+    original_read = Path.read_bytes
+
+    def _tracking_read(self: Path) -> bytes:
+        opened.append(self)
+        return original_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _tracking_read)
+    runner = OfflineCliRunner(
+        fake_cli_argv(_FAKE_CLI),
+        extra_env={"LLM_NOMIC_FAKE_RECORD_PROMPT_FILE": str(sentinel)},
+        plan_invocation=_plan_with_system_prompt_placeholder,
+        validate_record=_validate_without_prompt_file_flag,
+        check_prompt_fidelity=lambda _record, _api_input: None,
+        isolation_prepare=_prepare_system_prompt_file,
+    )
+    with pytest.raises(
+        CliContractError, match="planned invocation|isolated cwd"
+    ):
+        runner.invoke(
+            [
+                ChatMessage(role="system", content="You are helpful."),
+                ChatMessage(role="user", content="Hello!"),
+            ]
+        )
+    assert sentinel.resolve() not in {path.resolve() for path in opened}
 
 
 def test_invoke_removes_the_record_file() -> None:

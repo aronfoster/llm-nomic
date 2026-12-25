@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -146,19 +148,17 @@ class AgyCliAdapter:
         if not path.is_file():
             raise CliContractError(f"agy executable does not exist: {path}")
         require_offline_fake_agy(path)
+        if path.name.lower() == "agy" or path.stem.lower() == "agy":
+            raise CliContractError("refusing to execute provider binary agy")
         _refuse_paid_fallback_env(extra_env or {})
+        self._source_executable = path.resolve()
+        self._pinned_fixture_bytes = offline_fake_agy_path().read_bytes()
         self._model = model
-        self._runner = OfflineCliRunner(
-            (str(path),),
-            extra_env=extra_env,
-            timeout_seconds=timeout_seconds,
-            max_stdout_bytes=max_stdout_bytes,
-            max_stderr_bytes=max_stderr_bytes,
-            usage_guard=usage_guard,
-            plan_invocation=self._plan,
-            validate_record=self._validate_record,
-            check_prompt_fidelity=assert_agy_prompt_fidelity,
-        )
+        self._extra_env = dict(extra_env or {})
+        self._timeout_seconds = timeout_seconds
+        self._max_stdout_bytes = max_stdout_bytes
+        self._max_stderr_bytes = max_stderr_bytes
+        self._usage_guard = usage_guard
 
     def invoke(
         self,
@@ -167,7 +167,38 @@ class AgyCliAdapter:
         cancel_event: threading.Event | None = None,
     ) -> CliInvocationRecord:
         """Run one fresh fake or configured `agy` process."""
-        return self._runner.invoke(messages, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise CliContractError("offline CLI stub was cancelled")
+        require_offline_fake_agy(self._source_executable)
+        if self._source_executable.read_bytes() != self._pinned_fixture_bytes:
+            raise CliContractError(
+                "agy adapter requires the offline fake fixture; "
+                "a real provider binary or host executable is refused"
+            )
+        if offline_fake_agy_path().read_bytes() != self._pinned_fixture_bytes:
+            raise CliContractError(
+                "agy adapter requires the offline fake fixture; "
+                "a real provider binary or host executable is refused"
+            )
+        root, verified = materialize_verified_fake_agy(
+            self._source_executable,
+            pinned_bytes=self._pinned_fixture_bytes,
+        )
+        try:
+            runner = OfflineCliRunner(
+                (str(verified),),
+                extra_env=self._extra_env,
+                timeout_seconds=self._timeout_seconds,
+                max_stdout_bytes=self._max_stdout_bytes,
+                max_stderr_bytes=self._max_stderr_bytes,
+                usage_guard=self._usage_guard,
+                plan_invocation=self._plan,
+                validate_record=self._validate_record,
+                check_prompt_fidelity=assert_agy_prompt_fidelity,
+            )
+            return runner.invoke(messages, cancel_event=cancel_event)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def _plan(
         self, api_input: ApiPathInput, executable_argv: Sequence[str]
@@ -450,6 +481,46 @@ def require_offline_fake_agy(executable: str | Path) -> None:
             "agy adapter requires the offline fake fixture; "
             "a real provider binary or host executable is refused"
         )
+
+
+def materialize_verified_fake_agy(
+    source: str | Path,
+    *,
+    pinned_bytes: bytes | None = None,
+) -> tuple[Path, Path]:
+    """Copy the verified agy fixture to a private path for one launch."""
+    require_offline_fake_agy(source)
+    expected = (
+        pinned_bytes
+        if pinned_bytes is not None
+        else offline_fake_agy_path().read_bytes()
+    )
+    if Path(source).read_bytes() != expected:
+        raise CliContractError(
+            "agy adapter requires the offline fake fixture; "
+            "a real provider binary or host executable is refused"
+        )
+    if offline_fake_agy_path().read_bytes() != expected:
+        raise CliContractError(
+            "agy adapter requires the offline fake fixture; "
+            "a real provider binary or host executable is refused"
+        )
+    root = Path(tempfile.mkdtemp(prefix="llm-nomic-fake-agy-"))
+    destination = root / "fake_agy.py"
+    destination.write_bytes(expected)
+    destination.chmod(0o755)
+    try:
+        copied = destination.read_bytes()
+    except OSError as exc:
+        shutil.rmtree(root, ignore_errors=True)
+        raise CliContractError("agy executable could not be read") from exc
+    if copied != expected:
+        shutil.rmtree(root, ignore_errors=True)
+        raise CliContractError(
+            "agy adapter requires the offline fake fixture; "
+            "a real provider binary or host executable is refused"
+        )
+    return root, destination
 
 
 def _refuse_oversized_argv(argv: Sequence[str]) -> None:
