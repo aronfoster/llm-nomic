@@ -44,6 +44,7 @@ from .constants import (
     RULES_JSONL_FILE,
     RULES_MD_FILE,
     TOKEN_USAGE_FILE,
+    TURN_LIMIT_STOP_REASON,
     TURN_STRUCTURE_FILE,
 )
 from .core.rules_manager import RulesManager
@@ -178,7 +179,11 @@ class CheckpointRecord(BaseModel):
 
 
 class GameStatusRecord(BaseModel):
-    """Outcome derived from game_state or a recognized game-log phrase."""
+    """Outcome derived from game_state or a recognized game-log phrase.
+
+    A clean ``--turns`` stop is recorded on ``game_state.stop_reason``
+    as ``turn_limit``. Older games omit that field.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -214,6 +219,13 @@ class GameStatusRecord(BaseModel):
             raise ValueError("in-progress game has no recorded stop reason")
         if self.status == "unknown" and self.stop_reason is not None:
             raise ValueError("unknown status")
+        if (
+            self.status == "capped"
+            and self.stop_reason == TURN_LIMIT_STOP_REASON
+        ):
+            if self.stop_reason_source != "derived_from_game_state":
+                raise ValueError("turn-limit status")
+            return self
         if self.status in {"capped", "failed", "interrupted"}:
             allowed = {
                 phrase
@@ -1050,6 +1062,12 @@ def _status_record(
         return GameStatusRecord(
             status="completed",
             stop_reason="target_score_reached",
+            stop_reason_source="derived_from_game_state",
+        )
+    if state is not None and state.stop_reason == TURN_LIMIT_STOP_REASON:
+        return GameStatusRecord(
+            status="capped",
+            stop_reason=TURN_LIMIT_STOP_REASON,
             stop_reason_source="derived_from_game_state",
         )
     log_bytes = contents.get(f"{GAME_PREFIX}{GAME_LOG_FILE}")

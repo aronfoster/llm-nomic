@@ -397,6 +397,14 @@ class GameState(BaseModel):
             "mapping on a saved game, means one vote. Zero is allowed."
         ),
     )
+    stop_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why the last invocation stopped, when that reason is "
+            "recorded. ``turn_limit`` means the run reached ``--turns`` "
+            "without a victory. Absent on older games."
+        ),
+    )
 
     @field_validator("vote_counts", mode="before")
     @classmethod

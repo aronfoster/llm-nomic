@@ -193,18 +193,26 @@ the start.
 
 ### Status and stop reason
 
-Status is derived. It is not a value the engine stores on its own.
+Status is derived from `game_state.json` and recognized game-log
+phrases. A clean `--turns` stop is the exception that the engine
+records: when a run reaches the requested turn cap without a victory,
+it writes `stop_reason: turn_limit` on `game_state.json`. Older game
+directories omit that field.
 
 | `status` | When | `stop_reason` | `stop_reason_source` |
 | --- | --- | --- | --- |
 | `completed` | Some score is greater than or equal to `target_score` | `target_score_reached` | `derived_from_game_state` |
+| `capped` | `game_state.stop_reason` is `turn_limit` and the game is not complete | `turn_limit` | `derived_from_game_state` |
 | `capped` | The game log contains `Usage budget exceeded` and the game is not complete | that phrase | `game_log` |
 | `interrupted` | The log contains `Game interrupted by user` or `Game paused by soft interrupt.` | the phrase that occurs last | `game_log` |
 | `failed` | The log contains `Error during game execution` or `Error during turn execution` | the phrase that occurs last | `game_log` |
-| `in_progress` | State parses, the target is not met, and none of those phrases appear | null | `missing` |
+| `in_progress` | State parses, the target is not met, no turn-limit stop is recorded, and none of those phrases appear | null | `missing` |
 | `unknown` | State does not parse and none of those phrases appear | null | `missing` |
 
-A completed score overrides log phrases. A capped, failed, or
+A completed score overrides a recorded turn limit and log phrases. A
+recorded `turn_limit` overrides older log phrases from a previous
+invocation. Resuming play clears `game_state.stop_reason` so a later
+interrupt or budget stop is not hidden. A capped, failed, or
 interrupted game can still be a resumable checkpoint when the files
 above agree. The status says why the process stopped. The checkpoint
 says whether the bytes are a safe boundary.

@@ -11,6 +11,7 @@ RULES_MD_FILE = "rules.md"
 GAME_LOG_FILE = "game_log.jsonl"
 GAME_TRANSCRIPT_FILE = "game_transcript.md"
 TOKEN_USAGE_FILE = "token_usage.jsonl"
+TURN_LIMIT_STOP_REASON = "turn_limit"
 
 # --- Root Files ---
 INITIAL_RULES_FILE = "docs/rulesets/Nomic_Initial_Ruleset_v1.md"
