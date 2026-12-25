@@ -53,11 +53,31 @@ satisfy the contract.
 Each call receives its own empty `cwd` and `HOME`. Two sequential
 calls must not share those directories.
 
-Canary files are planted where a CLI would auto-load project or user
-instructions: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and a rules
-directory, in a bait project tree and a bait home tree. The
-repository `AGENTS.md` is also treated as a project instruction file
-that must not be copied into the isolated directories.
+The runner plants bait canaries in two temporary trees that are
+neither the isolated `cwd`/`HOME` nor the live repository: a bait
+project tree and a bait home tree. Those bait files sit at auto-load
+locations a CLI would read (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
+and a rules directory). Offline tests that need repository-style
+auto-load bait plant the same names into a temporary directory that
+stands in for a checkout. They do not write `CLAUDE.md`, `GEMINI.md`,
+`rules/canary.md`, or `.cursor/rules/ln26-canary.mdc` into the real
+repository root, so a hard-killed test process cannot leave those
+files behind. The live repository `AGENTS.md` is still treated as a
+project instruction file that must not be copied into the isolated
+directories.
+
+Canary file contents are synthetic multiline markers. They do not
+include an instruction filename. Contract validation fails when that
+decoded marker appears in `argv`, `env`, or `stdin`. A gameplay
+message that merely names `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`
+does not fail.
+
+After a call, the isolated directories are checked again. An adapter
+may declare its own provider state directory under the isolated
+`HOME` (for example `.claude-config`). That declared directory is
+allowed, and it is still scanned for canary content and instruction
+files. Undeclared or foreign provider directories such as `.claude`
+or `.gemini` remain forbidden.
 
 Contract validation and the offline tests fail when:
 
@@ -67,7 +87,8 @@ Contract validation and the offline tests fail when:
 - a canary path or canary content appears in `argv`, `env`, or
   `stdin`
 - a canary or other project file is present in the isolated `cwd` or
-  `HOME`
+  `HOME`, other than an adapter-declared provider state directory
+  under `HOME` that itself contains no canary content
 
 ## Capability disablement
 
@@ -204,11 +225,14 @@ they are compared with the API-path fixture. A launch `OSError`
 is raised as a `CliContractError`.
 
 Each call still gets a fresh isolated cwd and HOME. The child env
-sets `CLAUDE_CONFIG_DIR` under that HOME, plus documented
-`CLAUDE_CODE_DISABLE_CLAUDE_MDS`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`,
-and `CLAUDE_CODE_SKIP_PROMPT_HISTORY`. Isolated directories start
-empty, so `CLAUDE.md`, `AGENTS.md`, and rules directories are not
-present to load.
+sets `CLAUDE_CONFIG_DIR` to `.claude-config` under that HOME, plus
+documented `CLAUDE_CODE_DISABLE_CLAUDE_MDS`,
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY`, and
+`CLAUDE_CODE_SKIP_PROMPT_HISTORY`. Isolated directories start empty,
+so `CLAUDE.md`, `AGENTS.md`, and rules directories are not present
+to load. The adapter declares `.claude-config` as its own HOME state
+directory; undeclared `.claude` or `.gemini` trees still fail the
+cleanliness check.
 
 Documented authentication routes, chosen explicitly, never mixed:
 

@@ -13,7 +13,7 @@ active sprint. Acceptance criteria match
   Antigravity CLI (`agy`, Gemini).
 - No live or paid model call. Any live CLI trial is Aron's decision.
 
-## Current status (2026-12-23)
+## Current status (2026-12-25)
 
 - P0a is done. The first native `openai-chatgpt-plan` game ran on the
   Grok Bot VM on 2026-12-09 (`live-20261209-144151`).
@@ -35,8 +35,14 @@ active sprint. Acceptance criteria match
   [#167](https://github.com/aronfoster/llm-nomic/pull/167)
   (`8f559576`), LN-26
   [#168](https://github.com/aronfoster/llm-nomic/pull/168)
-  (`198f3a91`). P0b.1 and P0b.2 are merged. P0b.3 is implemented
-  in this packet. Next is P0d.1 / P0d.2 after P0b.3 merges.
+  (`198f3a91`), LN-28
+  [#169](https://github.com/aronfoster/llm-nomic/pull/169), LN-31
+  [#170](https://github.com/aronfoster/llm-nomic/pull/170), LN-30
+  [#171](https://github.com/aronfoster/llm-nomic/pull/171)
+  (`dfb6e44a`). P0b.1–P0b.3 and the offline P0d.1 / P0d.2 adapters
+  are merged. Live CLI trials remain deferred pending Aron's
+  go-ahead. LN-27 and LN-32 isolation/adapter follow-ups are
+  implemented in this packet.
 
 ## Not this sprint
 
@@ -144,7 +150,7 @@ task.
 
 ---
 
-## Task 4 — P0d.1 Claude Code adapter, disabled by default
+## DONE ✅ Task 4 — P0d.1 Claude Code adapter, disabled by default
 
 **Priority:** Medium
 
@@ -163,19 +169,25 @@ API path; only documented invocation and authentication routes. No
 undocumented sign-in and no silent paid fallback. A live trial is
 Aron's decision and is not part of this task.
 
+Status: offline adapter merged as LN-30 in
+[#171](https://github.com/aronfoster/llm-nomic/pull/171)
+(`dfb6e44a`). Live trials remain deferred pending Aron's go-ahead.
+LN-32 wired the previously unused adapter helpers into the
+default-path refusal and contract tests.
+
 **Acceptance criteria:**
 
-- [ ] Fake-CLI tests show a fresh process per call, no session, and no
+- [x] Fake-CLI tests show a fresh process per call, no session, and no
   load of `CLAUDE.md`, `AGENTS.md`, or a rules directory
-- [ ] Tools, MCP, hooks, and web are disabled in the recorded invocation
-- [ ] Prompt bytes match the API-path fixture
-- [ ] Missing usage stops the next call
-- [ ] The default game path does not select this provider
-- [ ] `make ci` passes with no live or paid call
+- [x] Tools, MCP, hooks, and web are disabled in the recorded invocation
+- [x] Prompt bytes match the API-path fixture
+- [x] Missing usage stops the next call
+- [x] The default game path does not select this provider
+- [x] `make ci` passes with no live or paid call
 
 ---
 
-## Task 5 — P0d.2 Antigravity CLI adapter, disabled by default
+## DONE ✅ Task 5 — P0d.2 Antigravity CLI adapter, disabled by default
 
 **Priority:** Medium
 
@@ -187,9 +199,13 @@ Same packet as Task 4 for Google's Antigravity CLI (`agy`, Gemini).
 Canaries include `GEMINI.md`. Disabled by default. A live trial is
 Aron's decision and is not part of this task.
 
+Status: offline adapter merged as LN-31 in
+[#170](https://github.com/aronfoster/llm-nomic/pull/170). Live
+trials remain deferred pending Aron's go-ahead.
+
 **Acceptance criteria:**
 
-- [ ] The same offline proof as Task 4, against a fake `agy`, including
+- [x] The same offline proof as Task 4, against a fake `agy`, including
   `GEMINI.md`
-- [ ] The default game path does not select this provider
-- [ ] `make ci` passes with no live or paid call
+- [x] The default game path does not select this provider
+- [x] `make ci` passes with no live or paid call

@@ -2,9 +2,9 @@
 
 P0b.2: each invocation gets a fresh working directory and HOME outside
 the repository and outside the real/caller home. Canary instruction
-files are planted where a CLI would auto-load them. Isolated
-directories start empty: project files are not copied in. Directories
-are removed after the call.
+files are planted in separate bait trees where a CLI would auto-load
+them. Isolated directories start empty: project files are not copied
+in. Directories are removed after the call.
 
 The planted canaries and the invocation record are engine-side
 evidence. They do not prove that a real provider CLI would skip those
@@ -28,6 +28,22 @@ CANARY_FILENAMES: frozenset[str] = frozenset(
 )
 CANARY_RULES_DIRNAMES: frozenset[str] = frozenset({"rules"})
 CANARY_CONTENT_PREFIX = "LLM_NOMIC_CLI_CANARY:"
+CANARY_CONTENT_BEGIN = f"{CANARY_CONTENT_PREFIX}BEGIN"
+CANARY_CONTENT_END = f"{CANARY_CONTENT_PREFIX}END"
+
+# Provider state directories a CLI may create under an isolated HOME.
+# The post-call cleanliness check rejects these unless the adapter
+# declares its own directory. Foreign provider directories stay banned.
+PROVIDER_STATE_DIRNAMES: frozenset[str] = frozenset(
+    {
+        ".claude",
+        ".claude-config",
+        ".gemini",
+        ".codex",
+        ".cursor",
+        ".agents",
+    }
+)
 
 # Extra project markers that must not be copied into an isolated cwd
 # or HOME. The canary names above are included separately.
@@ -43,6 +59,7 @@ PROJECT_FILE_MARKERS: frozenset[str] = frozenset(
         ".git",
         "src",
         ".claude",
+        ".claude-config",
         ".cursor",
         ".agents",
         ".gemini",
@@ -183,22 +200,65 @@ def plant_canaries(
     return planted
 
 
-def assert_isolated_directories_clean(cwd: Path, home: Path) -> None:
-    """Reject isolated cwd or HOME that contain canary or project files."""
+def synthetic_canary_content(*, scope: str, token: str, slot: int) -> str:
+    """Return multiline canary text with no instruction filename.
+
+    The matcher keys off this synthetic marker, not a bare
+    ``CLAUDE.md`` / ``AGENTS.md`` / ``GEMINI.md`` mention. Gameplay
+    text may name those files without failing isolation checks.
+    """
+    content = (
+        f"{CANARY_CONTENT_BEGIN}\n"
+        f"scope={scope}\n"
+        f"slot={slot}\n"
+        f"token={token}\n"
+        f"{CANARY_CONTENT_END}\n"
+    )
+    for name in CANARY_FILENAMES:
+        if name in content:
+            raise RuntimeError(
+                "synthetic canary content must not include an "
+                f"instruction filename ({name})"
+            )
+    return content
+
+
+def assert_isolated_directories_clean(
+    cwd: Path,
+    home: Path,
+    *,
+    allowed_provider_state_dirs: Sequence[str] = (),
+) -> None:
+    """Reject isolated cwd or HOME that contain canary or project files.
+
+    ``allowed_provider_state_dirs`` names directories the current
+    adapter may create under the isolated HOME, such as
+    ``.claude-config``. Those directories are still scanned for canary
+    content and instruction files. Undeclared provider state
+    directories remain forbidden. The two-argument call used by the
+    shared runner stays strict.
+    """
+    allowed = _normalized_allowed_state_dirs(allowed_provider_state_dirs)
     _assert_directory_has_no_project_files(cwd, label="cwd")
-    _assert_directory_has_no_project_files(home, label="HOME")
+    _assert_directory_has_no_project_files(
+        home,
+        label="HOME",
+        allowed_provider_state_dirs=allowed,
+    )
 
 
 def canary_needles(canaries: Sequence[PlantedCanary]) -> tuple[str, ...]:
-    """Return path and content strings that must not leak into a call."""
+    """Return path and content strings that must not leak into a call.
+
+    Bare instruction filenames are omitted. A Nomic proposal may
+    mention ``CLAUDE.md`` without that counting as a canary leak.
+    Full canary paths and synthetic canary content still fail.
+    """
     needles: list[str] = []
     for canary in canaries:
         needles.append(str(canary.path))
-        needles.append(canary.path.name)
         if canary.content:
             needles.append(canary.content)
-    for name in sorted(CANARY_FILENAMES):
-        needles.append(name)
     # Do not add the bare directory name ``rules``: Nomic prompts
     # discuss game rules, and that word is not a canary path.
     needles.extend(
@@ -226,12 +286,10 @@ def _plant_relative_canaries(
     scope: str,
 ) -> list[PlantedCanary]:
     planted: list[PlantedCanary] = []
-    for relative in relative_paths:
+    for slot, relative in enumerate(relative_paths):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        content = (
-            f"{CANARY_CONTENT_PREFIX}{scope}:{relative.as_posix()}:{token}\n"
-        )
+        content = synthetic_canary_content(scope=scope, token=token, slot=slot)
         path.write_text(content, encoding="utf-8")
         planted.append(PlantedCanary(path=path.resolve(), content=content))
     return planted
@@ -252,14 +310,64 @@ def _reject_unisolated_root(
         )
 
 
+def _normalized_allowed_state_dirs(
+    allowed_provider_state_dirs: Sequence[str],
+) -> frozenset[str]:
+    """Return declared HOME state-dir names, rejecting unknown values."""
+    allowed: set[str] = set()
+    for raw in allowed_provider_state_dirs:
+        name = raw.strip().strip("/").strip("\\")
+        if not name or "/" in name or "\\" in name or name in {".", ".."}:
+            raise _contract_error(
+                "allowed provider state directory must be a single "
+                f"directory name, got {raw!r}"
+            )
+        if name not in PROVIDER_STATE_DIRNAMES:
+            raise _contract_error(
+                "allowed provider state directory is not a known "
+                f"provider state dir: {name}"
+            )
+        allowed.add(name)
+    return frozenset(allowed)
+
+
+def _entry_is_under_allowed_state_dir(
+    entry: Path,
+    directory: Path,
+    allowed_provider_state_dirs: frozenset[str],
+) -> bool:
+    """True when ``entry`` is inside a declared HOME state directory."""
+    if not allowed_provider_state_dirs:
+        return False
+    try:
+        relative = entry.resolve().relative_to(directory.resolve())
+    except ValueError:
+        return False
+    return bool(relative.parts) and relative.parts[0] in (
+        allowed_provider_state_dirs
+    )
+
+
 def _assert_directory_has_no_project_files(
-    directory: Path, *, label: str
+    directory: Path,
+    *,
+    label: str,
+    allowed_provider_state_dirs: frozenset[str] = frozenset(),
 ) -> None:
     if not directory.is_dir():
         raise _contract_error(f"isolated {label} is not a directory")
     for entry in directory.rglob("*"):
         name = entry.name
-        if name in PROJECT_FILE_MARKERS or name in CANARY_FILENAMES:
+        under_allowed = _entry_is_under_allowed_state_dir(
+            entry, directory, allowed_provider_state_dirs
+        )
+        if under_allowed:
+            if name in CANARY_FILENAMES or name in CANARY_RULES_DIRNAMES:
+                raise _contract_error(
+                    f"isolated {label} contains project or canary path "
+                    f"{entry}"
+                )
+        elif name in PROJECT_FILE_MARKERS or name in CANARY_FILENAMES:
             raise _contract_error(
                 f"isolated {label} contains project or canary path " f"{entry}"
             )
