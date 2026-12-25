@@ -738,7 +738,12 @@ def test_step_5_resolve_skips_game_over_without_target(
     game_over = game_loop._resolve_turn(proposal, votes, [])
 
     assert game_over is False
-    mock_game_manager.logger.log_event.assert_not_called()
+    event_types = [
+        call.args[0]
+        for call in mock_game_manager.logger.log_event.call_args_list
+    ]
+    assert "vote_tally" in event_types
+    assert "game_over" not in event_types
 
 
 @patch(

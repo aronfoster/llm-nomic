@@ -69,7 +69,7 @@ Only these game files are read:
 | Path | Role |
 | --- | --- |
 | `config.yml` | Players, judge, budget, and other effective settings |
-| `game_state.json` | Scores, turn, flags |
+| `game_state.json` | Scores, turn, flags, vote counts |
 | `rules.jsonl` | Authoritative rules |
 | `rules.md` | Rendered rules, checked against `rules.jsonl` when present |
 | `game_transcript.md` | Human-readable history |

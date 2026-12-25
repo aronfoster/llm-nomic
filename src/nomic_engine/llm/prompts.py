@@ -150,6 +150,8 @@ Proposal Type: {proposal_type}
 
 === CURRENT ENGINE STATE ===
 Target Score: {current_target_score}
+Vote counts:
+{current_vote_counts}
 Current Flags:
 {current_flags}
 
@@ -166,6 +168,8 @@ Respond with EXACTLY one JSON object with these keys IN THIS ORDER:
 1. "private_thoughts" (your reasoning about whether state changes are needed)
 2. "flags" (object with flag name -> new value mappings, or {{}})
 3. "target_score" (integer for new target, or null to leave unchanged)
+4. "vote_counts" (optional object of player name -> integer votes held;
+   omit or {{}} to leave unchanged)
 
 Examples:
 {{"private_thoughts": "Rule sets winning score to 100 points.",
@@ -174,10 +178,13 @@ Examples:
   "flags": {{"vote_mode": "majority"}}, "target_score": null}}
 {{"private_thoughts": "No engine changes needed.",
   "flags": {{}}, "target_score": null}}
+{{"private_thoughts": "Rule gives the proposer two votes.",
+  "flags": {{}}, "target_score": null, "vote_counts": {{"Ada": 2}}}}
 
 IMPORTANT: Only include flags that need to be CHANGED. Return {{}} for flags
 if no changes are needed. Return null for target_score if it should remain
-unchanged.
+unchanged. Include vote_counts only for players whose allowance changes.
+Each vote count must be an integer from 0 to 100.
 
 {json_format_enforcement}
 """
@@ -339,12 +346,14 @@ exact keys in order:
 1. "private_thoughts"
 2. "flags" (object with flag name -> value mappings, or {{}})
 3. "target_score" (integer or null)
+4. "vote_counts" (optional object of player name -> integer, or {{}})
 
 Remember:
 - flags must be an object/dict (can be empty {{}})
 - Only include flags that are changing
 - target_score must be null or a positive integer
 - Flag names and values must match the supported schema
+- vote_counts values must be integers from 0 to 100
 
 No other text. Just the JSON object:"""
 
@@ -563,6 +572,83 @@ The order matters. Think BEFORE you decide.
 {personality_examples}
 
 Remember: Invalid JSON = automatic ABSTAIN. Output only JSON."""
+
+INSTRUCTION_VOTE_MULTI = """=== YOUR VOTE ===
+
+You hold {vote_count} votes. Cast all of them on this proposal.
+Consider how it affects your position, the game balance, and your
+relationships with other players.
+
+You must output EXACTLY one JSON object with these keys IN THIS ORDER:
+1. "private_thoughts": Your honest strategic analysis. How does this
+   affect your path to victory? What are others really trying to do? (This
+   is private)
+2. "public_reason": Your explanation to other players (1-3 sentences,
+   be political)
+3. Either:
+   - "vote": Exactly one of: "YES" or "NO" (uppercase) to cast all
+     {vote_count} votes that way, or
+   - "ballot": an object with integer counts for "YES" and "NO" that
+     sum to {vote_count}. Example: {{"YES": 1, "NO": {vote_count_minus_one}}}
+
+{vote_mode_explanation}
+
+The order matters. Think BEFORE you decide.
+
+{json_format_enforcement}
+
+{personality_examples}
+
+Remember: Invalid JSON = automatic ABSTAIN. Output only JSON."""
+
+INSTRUCTION_VOTE_MULTI_WITH_ABSTAIN = """=== YOUR VOTE ===
+
+You hold {vote_count} votes. Cast all of them on this proposal.
+Consider how it affects your position, the game balance, and your
+relationships with other players.
+
+You must output EXACTLY one JSON object with these keys IN THIS ORDER:
+1. "private_thoughts": Your honest strategic analysis. How does this
+   affect your path to victory? What are others really trying to do? (This
+   is private)
+2. "public_reason": Your explanation to other players (1-3 sentences,
+   be political)
+3. Either:
+   - "vote": Exactly one of: "YES", "NO", or "ABSTAIN" (uppercase) to
+     cast all {vote_count} votes that way, or
+   - "ballot": an object with integer counts for "YES", "NO", and
+     "ABSTAIN" that sum to {vote_count}. Example:
+     {{"YES": 1, "NO": 0, "ABSTAIN": {vote_count_minus_one}}}
+
+Abstention semantics:
+- If the current vote mode is unanimous, a proposal passes only if no
+  votes are cast NO — ABSTAIN votes are treated as neutral.
+- If the current vote mode is majority, abstaining votes are excluded
+  from the count — YES votes must exceed half of non-abstaining
+  (YES + NO) votes.
+
+{vote_mode_explanation}
+
+The order matters. Think BEFORE you decide.
+
+{json_format_enforcement}
+
+{personality_examples}
+
+Remember: Invalid JSON = automatic ABSTAIN. Output only JSON."""
+
+VOTE_MULTI_RETRY_TEMPLATE = """Your previous response was not valid JSON.
+
+Error: {validation_error}
+
+This is your FINAL attempt. You hold {vote_count} votes and must cast
+all of them. Output ONLY a valid JSON object with these keys in order:
+1. "private_thoughts"
+2. "public_reason"
+3. "vote" (YES or NO to cast every vote that way) OR "ballot"
+   (YES/NO counts that sum to {vote_count})
+
+No other text. Just the JSON object:"""
 
 INSTRUCTION_VOTE_WITH_ABSTAIN = """=== YOUR VOTE ===
 

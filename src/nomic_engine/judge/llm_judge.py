@@ -21,6 +21,7 @@ from ..llm import (
 from ..llm import prompts as llm_prompts
 from ..llm.api_clients import BudgetedApiClient
 from ..llm.parsers import (
+    MaintainStateResponse,
     ParseJudgeScoreResponse,
     parse_judge_maintain_state_response,
     parse_judge_score_response,
@@ -542,10 +543,17 @@ class LLMJudge(BaseJudge):
             self.tuning.max_judge_maintain_state_retries
         )
         try:
+            valid_players = list(game_manager.game_state.scores)
+
+            def parse_fn(response_text: str) -> MaintainStateResponse:
+                return parse_judge_maintain_state_response(
+                    response_text, valid_players=valid_players
+                )
+
             data = llm_retry_loop(
                 history=self.turn_history,
                 api_client=self.api_client,
-                parse_fn=parse_judge_maintain_state_response,
+                parse_fn=parse_fn,
                 max_retries=max_maintain_state_retries,
                 retry_template=llm_prompts.JUDGE_MAINTAIN_STATE_RETRY_TEMPLATE,
                 actor_label=self._judge_label,
@@ -577,6 +585,9 @@ class LLMJudge(BaseJudge):
         target_score_val = data["target_score"]
         if target_score_val is not None:
             state_updates["target_score"] = target_score_val
+        vote_counts_val = data.get("vote_counts") or {}
+        if vote_counts_val:
+            state_updates["vote_counts"] = vote_counts_val
 
         if state_updates:
             logger.info(

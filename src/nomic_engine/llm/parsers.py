@@ -11,6 +11,11 @@ from typing import Any, Literal, TypedDict
 
 from ..judge_contracts import ScoreAdjustment
 from ..rng import MAX_ROLLS_PER_REQUEST, DiceError, parse_expression
+from ..votes import (
+    primary_vote_choice,
+    validate_vote_count,
+    validate_vote_counts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +26,9 @@ class VoteResponse(TypedDict):
     private_thoughts: str
     public_reason: str
     vote: Literal["YES", "NO", "ABSTAIN"]
+    yes_votes: int
+    no_votes: int
+    abstain_votes: int
 
 
 class DiscussionResponse(TypedDict):
@@ -87,6 +95,7 @@ class MaintainStateResponse(TypedDict):
     private_thoughts: str
     flags: dict[str, Any]
     target_score: int | None
+    vote_counts: dict[str, int]
 
 
 def _parse_operation_type(raw: object) -> OperationName:
@@ -138,29 +147,106 @@ def _extract_json_string(text: str) -> str:
     return text
 
 
-def parse_vote_response(response_text: str) -> VoteResponse:
+def _normalize_vote_choice(
+    vote_value: object,
+) -> Literal["YES", "NO", "ABSTAIN"]:
+    """Normalize a YES/NO/ABSTAIN token."""
+    if not isinstance(vote_value, str):
+        raise ValueError(
+            f"Vote must be a string, got {type(vote_value).__name__}."
+        )
+    vote_normalized = vote_value.upper()
+    vote_lit_map: dict[str, Literal["YES", "NO", "ABSTAIN"]] = {
+        "YES": "YES",
+        "NO": "NO",
+        "ABSTAIN": "ABSTAIN",
+    }
+    if vote_normalized not in vote_lit_map:
+        raise ValueError(
+            f"Invalid vote value: '{vote_value}'. "
+            f"Must be one of: {', '.join(vote_lit_map)} (case-insensitive)."
+        )
+    return vote_lit_map[vote_normalized]
+
+
+def _parse_ballot_counts(
+    ballot: object, vote_count: int
+) -> tuple[int, int, int]:
+    """Validate a split ballot whose counts sum to ``vote_count``."""
+    if not isinstance(ballot, dict):
+        raise ValueError(
+            "ballot must be an object with YES, NO, and ABSTAIN counts."
+        )
+    extra = [
+        key
+        for key in ballot
+        if str(key).upper()
+        not in {
+            "YES",
+            "NO",
+            "ABSTAIN",
+        }
+    ]
+    if extra:
+        raise ValueError(
+            "ballot may only contain YES, NO, and ABSTAIN counts."
+        )
+
+    counts = {"YES": 0, "NO": 0, "ABSTAIN": 0}
+    seen: set[str] = set()
+    for raw_key, raw_value in ballot.items():
+        key = str(raw_key).upper()
+        if key in seen:
+            raise ValueError(f"ballot repeats the {key} count.")
+        seen.add(key)
+        counts[key] = validate_vote_count(raw_value, label=f"ballot {key}")
+
+    total = counts["YES"] + counts["NO"] + counts["ABSTAIN"]
+    if total != vote_count:
+        raise ValueError(
+            f"ballot counts sum to {total}, but you hold {vote_count} "
+            "vote(s). Cast exactly that many votes."
+        )
+    return counts["YES"], counts["NO"], counts["ABSTAIN"]
+
+
+def parse_vote_response(
+    response_text: str, vote_count: int = 1
+) -> VoteResponse:
     """
     Parse and validate a vote response from an LLM.
 
-    Expected JSON format:
+    Expected JSON format when the player holds one vote:
     {
         "private_thoughts": "Strategic analysis...",
         "public_reason": "Explanation for other players...",
         "vote": "YES" | "NO" | "ABSTAIN"
     }
 
+    When the player holds more than one vote, ``vote`` may still be a
+    single direction (all votes go that way) or the response may include
+    a ``ballot`` object whose YES/NO/ABSTAIN counts sum to the allowance.
+
     Args:
         response_text: The raw text response from the LLM.
+        vote_count: How many votes this player currently holds. Defaults
+            to 1 so existing callers keep the historical format.
 
     Returns:
         A validated VoteResponse with keys: vote, public_reason,
-        private_thoughts
+        private_thoughts, yes_votes, no_votes, abstain_votes
 
     Raises:
         ValueError: If the response is not valid JSON, missing required keys,
                    or contains invalid values. Error messages are descriptive
                    to aid debugging and can be sent back to the LLM.
     """
+    vote_count = validate_vote_count(vote_count, label="vote_count")
+    if vote_count < 1:
+        raise ValueError(
+            "parse_vote_response requires a positive vote_count; "
+            "players with 0 votes are not asked to vote."
+        )
     # Step 1: Extract JSON from potential markdown/conversational wrapping
     cleaned_text = _extract_json_string(response_text)
 
@@ -181,8 +267,11 @@ def parse_vote_response(response_text: str) -> VoteResponse:
             f"got {type(data).__name__}."
         )
 
-    # Step 4: Validate required keys
-    required_keys = ["vote", "public_reason", "private_thoughts"]
+    # Step 4: Validate required keys. One-vote players keep the
+    # historical vote key. Multi-vote players may send vote or ballot.
+    required_keys = ["public_reason", "private_thoughts"]
+    if vote_count == 1:
+        required_keys = ["vote", "public_reason", "private_thoughts"]
     missing_keys = [key for key in required_keys if key not in data]
     if missing_keys:
         raise ValueError(
@@ -190,27 +279,55 @@ def parse_vote_response(response_text: str) -> VoteResponse:
             f"Required keys are: {', '.join(required_keys)}."
         )
 
-    # Step 5: Validate vote value (case-insensitive)
-    vote_value = data["vote"]
-    if not isinstance(vote_value, str):
+    if vote_count == 1 and "ballot" in data:
         raise ValueError(
-            f"Vote must be a string, got {type(vote_value).__name__}."
+            'Players with 1 vote must use the single "vote" field, '
+            "not a ballot."
         )
 
-    # Normalize to uppercase for validation
-    vote_normalized = vote_value.upper()
-    vote_lit_map: dict[str, Literal["YES", "NO", "ABSTAIN"]] = {
-        "YES": "YES",
-        "NO": "NO",
-        "ABSTAIN": "ABSTAIN",
-    }
-    if vote_normalized not in vote_lit_map:
-        raise ValueError(
-            f"Invalid vote value: '{vote_value}'. "
-            f"Must be one of: {', '.join(vote_lit_map)} (case-insensitive)."
-        )
+    yes_votes = 0
+    no_votes = 0
+    abstain_votes = 0
+    vote_lit: Literal["YES", "NO", "ABSTAIN"]
 
-    vote_lit = vote_lit_map[vote_normalized]
+    if vote_count == 1:
+        vote_lit = _normalize_vote_choice(data["vote"])
+        if vote_lit == "YES":
+            yes_votes = 1
+        elif vote_lit == "NO":
+            no_votes = 1
+        else:
+            abstain_votes = 1
+    elif "ballot" in data:
+        yes_votes, no_votes, abstain_votes = _parse_ballot_counts(
+            data["ballot"], vote_count
+        )
+        if "vote" in data:
+            declared = _normalize_vote_choice(data["vote"])
+            unanimous = (
+                (declared == "YES" and yes_votes == vote_count)
+                or (declared == "NO" and no_votes == vote_count)
+                or (declared == "ABSTAIN" and abstain_votes == vote_count)
+            )
+            if not unanimous:
+                raise ValueError(
+                    "vote and ballot disagree. Omit vote when splitting "
+                    "votes across YES, NO, and ABSTAIN."
+                )
+        vote_lit = primary_vote_choice(yes_votes, no_votes, abstain_votes)
+    elif "vote" in data:
+        vote_lit = _normalize_vote_choice(data["vote"])
+        if vote_lit == "YES":
+            yes_votes = vote_count
+        elif vote_lit == "NO":
+            no_votes = vote_count
+        else:
+            abstain_votes = vote_count
+    else:
+        raise ValueError(
+            "Missing required key(s): vote or ballot. Players with "
+            f"{vote_count} votes must cast all of them."
+        )
 
     # Step 6: Validate that public_reason and private_thoughts are strings
     if not isinstance(data["public_reason"], str):
@@ -231,6 +348,9 @@ def parse_vote_response(response_text: str) -> VoteResponse:
         private_thoughts=private_thoughts,
         public_reason=public_reason,
         vote=vote_lit,
+        yes_votes=yes_votes,
+        no_votes=no_votes,
+        abstain_votes=abstain_votes,
     )
 
 
@@ -808,6 +928,7 @@ def parse_revision_response(response_text: str) -> RevisionResponse:
 
 def parse_judge_maintain_state_response(
     response_text: str,
+    valid_players: list[str] | None = None,
 ) -> MaintainStateResponse:
     """
     Parse and validate a maintain_state response from the Judge LLM.
@@ -816,7 +937,8 @@ def parse_judge_maintain_state_response(
     {
         "private_thoughts": "Reasoning about state changes...",
         "flags": {"vote_mode": "majority"},  # or {}
-        "target_score": 100  # or null
+        "target_score": 100,  # or null
+        "vote_counts": {"Ada": 2}  # optional; omit or {} to leave unchanged
     }
 
     Args:
@@ -885,12 +1007,21 @@ def parse_judge_maintain_state_response(
             f"got {type(target_score).__name__}."
         )
 
+    vote_counts_raw = data.get("vote_counts", {})
+    if vote_counts_raw is None:
+        vote_counts_raw = {}
+    vote_counts = validate_vote_counts(
+        vote_counts_raw, known_players=valid_players
+    )
+
     # Step 8: Build StateUpdates and validate against schema
     state_updates: dict[str, Any] = {}
     if flags:
         state_updates["flags"] = flags
     if target_score is not None:
         state_updates["target_score"] = target_score
+    if vote_counts:
+        state_updates["vote_counts"] = vote_counts
 
     # This will validate flag names and values against the schema
     validate_state_updates(state_updates)
@@ -902,4 +1033,5 @@ def parse_judge_maintain_state_response(
         private_thoughts=private_thoughts_m,
         flags=flags_m,
         target_score=target_score_m,
+        vote_counts=vote_counts,
     )

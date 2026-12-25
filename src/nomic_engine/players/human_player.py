@@ -16,6 +16,7 @@ from ..data_models import (
     Vote,
 )
 from ..utils.player_label import assemble_player_label
+from ..votes import player_vote_count, primary_vote_choice, zero_vote
 from .base_player import BasePlayer
 
 
@@ -338,31 +339,104 @@ class HumanPlayer(BasePlayer):
         if proposal.rationale:
             print(f"  Rationale: {proposal.rationale}")
 
-        # Get vote
-        vote_value: Literal["YES", "NO", "ABSTAIN"]
-        while True:
-            vote_input = (
-                input("Vote (Y)es, (N)o, or (A)bstain: ").strip().upper()
-            )
+        vote_count = player_vote_count(game_state, self.player_name)
+        if vote_count == 0:
+            print("You currently hold 0 votes and cannot cast a ballot.")
+            return zero_vote(self.player_name)
 
-            if vote_input in ["Y", "YES"]:
-                vote_value = "YES"
+        allow_abstention = bool(
+            game_state.flags.get("allow_abstention", False)
+        )
+        yes_votes = 0
+        no_votes = 0
+        abstain_votes = 0
+        vote_value: Literal["YES", "NO", "ABSTAIN"]
+
+        if vote_count == 1:
+            while True:
+                vote_input = (
+                    input("Vote (Y)es, (N)o, or (A)bstain: ").strip().upper()
+                )
+
+                if vote_input in ["Y", "YES"]:
+                    vote_value = "YES"
+                    yes_votes = 1
+                    break
+                elif vote_input in ["N", "NO"]:
+                    vote_value = "NO"
+                    no_votes = 1
+                    break
+                elif vote_input in ["A", "ABSTAIN"]:
+                    vote_value = "ABSTAIN"
+                    abstain_votes = 1
+                    break
+                else:
+                    print("Invalid choice. Please enter Y, N, or A.")
+        else:
+            print(f"You hold {vote_count} votes. Cast all of them.")
+            print(
+                "Enter YES, NO, or ABSTAIN to cast every vote that way, "
+                "or enter counts as YES,NO,ABSTAIN (for example 2,1,0)."
+            )
+            while True:
+                raw = input("Ballot: ").strip().upper()
+                if raw in ["Y", "YES"]:
+                    yes_votes, no_votes, abstain_votes = vote_count, 0, 0
+                    vote_value = "YES"
+                    break
+                if raw in ["N", "NO"]:
+                    yes_votes, no_votes, abstain_votes = 0, vote_count, 0
+                    vote_value = "NO"
+                    break
+                if raw in ["A", "ABSTAIN"]:
+                    yes_votes, no_votes, abstain_votes = 0, 0, vote_count
+                    vote_value = "ABSTAIN"
+                    break
+                parts = [part.strip() for part in raw.split(",")]
+                if len(parts) != 3:
+                    print(
+                        "Invalid ballot. Use YES/NO/ABSTAIN or "
+                        "YES,NO,ABSTAIN counts."
+                    )
+                    continue
+                try:
+                    parsed = [int(part) for part in parts]
+                except ValueError:
+                    print("Counts must be integers.")
+                    continue
+                if any(count < 0 for count in parsed):
+                    print("Counts cannot be negative.")
+                    continue
+                if sum(parsed) != vote_count:
+                    print(
+                        f"Counts must sum to {vote_count}, got {sum(parsed)}."
+                    )
+                    continue
+                yes_votes, no_votes, abstain_votes = parsed
+                vote_value = primary_vote_choice(
+                    yes_votes, no_votes, abstain_votes
+                )
                 break
-            elif vote_input in ["N", "NO"]:
-                vote_value = "NO"
-                break
-            elif vote_input in ["A", "ABSTAIN"]:
-                vote_value = "ABSTAIN"
-                break
-            else:
-                print("Invalid choice. Please enter Y, N, or A.")
+
+        if not allow_abstention and abstain_votes:
+            print("ABSTAIN is not permitted; recording NO for those votes.")
+            no_votes += abstain_votes
+            abstain_votes = 0
+            vote_value = primary_vote_choice(
+                yes_votes, no_votes, abstain_votes
+            )
 
         # Get optional reason
         reason_input = input("Rationale (optional): ").strip()
         reason: str | None = reason_input if reason_input else None
 
         return Vote(
-            player_name=self.player_name, vote=vote_value, reason=reason
+            player_name=self.player_name,
+            vote=vote_value,
+            reason=reason,
+            yes_votes=yes_votes,
+            no_votes=no_votes,
+            abstain_votes=abstain_votes,
         )
 
     def revise(

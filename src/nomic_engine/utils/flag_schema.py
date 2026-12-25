@@ -264,3 +264,8 @@ def validate_state_updates(state_updates: dict[str, Any]) -> None:
                 f"StateUpdates['target_score'] must be int or None, "
                 f"got {type(target_score).__name__}"
             )
+
+    if "vote_counts" in state_updates:
+        from ..votes import validate_vote_counts
+
+        validate_vote_counts(state_updates["vote_counts"])
