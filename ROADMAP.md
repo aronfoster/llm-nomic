@@ -668,6 +668,20 @@ Our architecture is built on these principles:
   model call. Passed-but-vetoed scoring and Rule 117 stay with LN-18.
   - Evidence: game `live-20261217-135744`. The archive and its scores
     are unchanged.
+- Addressed. [LN-40](https://foster.youtrack.cloud/issue/LN-40): A
+  forfeit withdrawal omitted `MOVE #N` from `game_transcript.md`, and
+  the judge logged `no turn responses cached, skipping memory update`.
+  The withdrawn turn is now written with the proposal, discussion,
+  forfeit outcome, and scores. An empty judge cache on that path is
+  the designed skip, so the memory update returns without a warning.
+  - Evidence: game `live-20261224-184207`, turn 2.
+- Addressed. [LN-41](https://foster.youtrack.cloud/issue/LN-41): A
+  withdrawn proposal kept its ID available, so the next proposal
+  reused it. `next_proposal_id` now advances when a proposal is
+  withdrawn, including a retry pivot, so IDs stay unique across
+  turns.
+  - Evidence: game `live-20261224-184207`, proposals 302 on turns 2
+    and 3.
 
 ### Low Priority
 

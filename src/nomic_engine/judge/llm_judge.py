@@ -621,7 +621,9 @@ class LLMJudge(BaseJudge):
         provider call can reuse that prefix. A withdrawn proposal never
         reaches get_veto or assess_scores. The game loop still calls this
         method, but ``_judge_turn_responses`` is empty, so it returns
-        before sending a prompt or writing memory.
+        before sending a prompt or writing memory. That empty cache is
+        the designed withdrawal path, so the skip is logged at debug
+        rather than as a warning.
 
         This method is a no-op when ``memory_manager`` is ``None``.
         """
@@ -633,8 +635,8 @@ class LLMJudge(BaseJudge):
         )
 
         if not self._judge_turn_responses:
-            logger.warning(
-                "Judge: no turn responses cached, skipping memory update"
+            logger.debug(
+                "Judge: no turn responses this turn; skipping memory update"
             )
             return
 

@@ -388,7 +388,8 @@ def test_withdrawal_does_not_call_judge_or_rewrite_memory(
     ``assess_scores``) does not run. With the forfeit policy the turn
     then calls ``_update_all_memories``. ``LLMJudge.update_memory``
     returns before any provider call because the judge recorded no
-    turn responses, and ``Judge_MEMORY.md`` is left unchanged.
+    turn responses, and ``Judge_MEMORY.md`` is left unchanged. The
+    empty cache is expected, so the skip is not a warning (LN-40).
 
     The default retry policy does the same on the attempt that exhausts
     retries. Earlier retry attempts return before ``_update_all_memories``
@@ -412,6 +413,13 @@ def test_withdrawal_does_not_call_judge_or_rewrite_memory(
     assert "propose" in player_phases
     assert "revise" in player_phases
     assert "memory" in player_phases
-    assert "skipping memory update" in caplog.text
+    assert "no turn responses cached" not in caplog.text
+    warning_records = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and "skipping memory update" in record.getMessage()
+    ]
+    assert warning_records == []
     assert _judge_memory(game_dir) == PRIOR_MEMORY
     assert _saved_scores(game_dir) == START_SCORES
