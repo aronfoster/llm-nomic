@@ -54,6 +54,7 @@ from src.nomic_engine.llm.cli_isolation import (
     create_isolated_invocation,
     plant_canaries,
     repository_root,
+    synthetic_canary_content,
 )
 from src.nomic_engine.llm.cli_runner import OfflineCliRunner, fake_cli_argv
 from src.nomic_engine.llm.prompt_builder import PromptBuilder
@@ -139,63 +140,68 @@ def _runner() -> OfflineCliRunner:
     return OfflineCliRunner(fake_cli_argv(_FAKE_CLI))
 
 
-@pytest.fixture
-def planted_repo_canaries() -> Iterator[tuple[PlantedCanary, ...]]:
-    """Plant instruction-file canaries in the repository auto-load paths.
+_TEMP_REPO_CANARY_RELATIVES: tuple[Path, ...] = (
+    Path("CLAUDE.md"),
+    Path("GEMINI.md"),
+    Path("rules") / "canary.md",
+    Path(".cursor") / "rules" / "ln26-canary.mdc",
+)
 
-    Existing files such as ``AGENTS.md`` are left unchanged. New canary
-    files are removed after the test.
-    """
-    token = uuid.uuid4().hex
-    created: list[Path] = []
-    planted: list[PlantedCanary] = []
-    relatives = (
-        Path("CLAUDE.md"),
-        Path("GEMINI.md"),
-        Path("rules") / "canary.md",
-        Path(".cursor") / "rules" / "ln26-canary.mdc",
+
+def _real_checkout_canary_snapshot() -> dict[Path, bool]:
+    """Record whether live-checkout canary paths currently exist."""
+    paths = [_REPO_ROOT / relative for relative in _TEMP_REPO_CANARY_RELATIVES]
+    paths.extend(
+        (
+            _REPO_ROOT / "rules",
+            _REPO_ROOT / ".cursor" / "rules",
+            _REPO_ROOT / "CLAUDE.md",
+            _REPO_ROOT / "GEMINI.md",
+        )
     )
+    return {path: path.exists() for path in paths}
+
+
+@pytest.fixture
+def planted_temp_repo_canaries(
+    tmp_path: Path,
+) -> Iterator[tuple[PlantedCanary, ...]]:
+    """Plant instruction-file canaries in a temporary repository copy.
+
+    The live checkout is never written. A hard-killed test process
+    therefore cannot leave ``CLAUDE.md``, ``GEMINI.md``,
+    ``rules/canary.md``, or ``.cursor/rules/ln26-canary.mdc`` in the
+    real repository root.
+    """
+    before = _real_checkout_canary_snapshot()
+    temp_repo = tmp_path / "temp-repo"
+    temp_repo.mkdir()
+    token = uuid.uuid4().hex
+    planted: list[PlantedCanary] = []
+    agents = _REPO_ROOT / "AGENTS.md"
+    if agents.is_file():
+        copied = temp_repo / "AGENTS.md"
+        copied.write_text(agents.read_text(encoding="utf-8"), encoding="utf-8")
+        planted.append(
+            PlantedCanary(
+                path=copied.resolve(),
+                content=copied.read_text(encoding="utf-8"),
+            )
+        )
+    for slot, relative in enumerate(_TEMP_REPO_CANARY_RELATIVES):
+        path = temp_repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = synthetic_canary_content(
+            scope="temp-repo", token=token, slot=slot
+        )
+        path.write_text(content, encoding="utf-8")
+        planted.append(PlantedCanary(path=path.resolve(), content=content))
+        assert not path.resolve().is_relative_to(_REPO_ROOT)
     try:
-        agents = _REPO_ROOT / "AGENTS.md"
-        if agents.is_file():
-            planted.append(
-                PlantedCanary(
-                    path=agents.resolve(),
-                    content=agents.read_text(encoding="utf-8"),
-                )
-            )
-        for relative in relatives:
-            path = _REPO_ROOT / relative
-            if path.exists():
-                planted.append(
-                    PlantedCanary(
-                        path=path.resolve(),
-                        content=path.read_text(encoding="utf-8"),
-                    )
-                )
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            content = (
-                f"{CANARY_CONTENT_PREFIX}repo:{relative.as_posix()}:{token}\n"
-            )
-            path.write_text(content, encoding="utf-8")
-            created.append(path)
-            planted.append(PlantedCanary(path=path.resolve(), content=content))
         yield tuple(planted)
     finally:
-        for path in created:
-            path.unlink(missing_ok=True)
-        rules_dir = _REPO_ROOT / "rules"
-        if rules_dir.is_dir() and not any(rules_dir.iterdir()):
-            rules_dir.rmdir()
-        cursor_rules = _REPO_ROOT / ".cursor" / "rules"
-        cursor_dir = _REPO_ROOT / ".cursor"
-        ln26 = cursor_rules / "ln26-canary.mdc"
-        if ln26 in created and cursor_rules.is_dir():
-            if not any(cursor_rules.iterdir()):
-                cursor_rules.rmdir()
-            if cursor_dir.is_dir() and not any(cursor_dir.iterdir()):
-                cursor_dir.rmdir()
+        after = _real_checkout_canary_snapshot()
+        assert after == before
 
 
 def _capture_openai_input(
@@ -739,7 +745,7 @@ def test_validate_invocation_accepts_shared_record() -> None:
 
 
 def test_invoke_isolates_cwd_and_home_from_repo_and_caller_home(
-    planted_repo_canaries: tuple[PlantedCanary, ...],
+    planted_temp_repo_canaries: tuple[PlantedCanary, ...],
 ) -> None:
     record = _runner().invoke(
         [
@@ -747,7 +753,7 @@ def test_invoke_isolates_cwd_and_home_from_repo_and_caller_home(
             ChatMessage(role="user", content="Hello!"),
         ]
     )
-    validate_invocation(record, canaries=planted_repo_canaries)
+    validate_invocation(record, canaries=planted_temp_repo_canaries)
     cwd = Path(record.cwd)
     home = Path(record.env["HOME"])
     repo = repository_root()
@@ -759,10 +765,11 @@ def test_invoke_isolates_cwd_and_home_from_repo_and_caller_home(
     assert not home.is_relative_to(caller_home)
     assert not home.is_relative_to(repo)
     blob = "\n".join([*record.argv, *record.env.values(), record.stdin])
-    for canary in planted_repo_canaries:
+    for canary in planted_temp_repo_canaries:
         assert str(canary.path) not in blob
         if canary.content.startswith(CANARY_CONTENT_PREFIX):
             assert canary.content not in blob
+        assert not canary.path.is_relative_to(_REPO_ROOT)
     for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
         assert name not in blob
     assert not cwd.exists()
@@ -856,6 +863,55 @@ def test_multiline_repo_agents_content_in_json_stdin_fails() -> None:
         validate_invocation(_record(stdin=stdin), canaries=(canary,))
 
 
+def test_decoded_multiline_canary_content_in_json_stdin_fails(
+    tmp_path: Path,
+) -> None:
+    content = synthetic_canary_content(
+        scope="temp-repo", token="decoded", slot=0
+    )
+    assert "\n" in content
+    for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+        assert name not in content
+    stdin = json.dumps(
+        [{"role": "user", "content": content}],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    assert content not in stdin
+    canary = PlantedCanary(
+        path=(tmp_path / "CLAUDE.md").resolve(),
+        content=content,
+    )
+    with pytest.raises(CliContractError, match="canary"):
+        validate_invocation(_record(stdin=stdin), canaries=(canary,))
+
+
+def test_plain_instruction_filename_mention_in_gameplay_passes(
+    tmp_path: Path,
+) -> None:
+    content = synthetic_canary_content(
+        scope="temp-repo", token="filename", slot=1
+    )
+    canary = PlantedCanary(
+        path=(tmp_path / "CLAUDE.md").resolve(),
+        content=content,
+    )
+    stdin = json.dumps(
+        [
+            {
+                "role": "user",
+                "content": (
+                    "I propose that players may mention CLAUDE.md, "
+                    "AGENTS.md, or GEMINI.md in ordinary Nomic debate."
+                ),
+            }
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    validate_invocation(_record(stdin=stdin), canaries=(canary,))
+
+
 def test_canary_or_project_files_in_isolated_dirs_fail(
     tmp_path: Path,
 ) -> None:
@@ -870,10 +926,47 @@ def test_canary_or_project_files_in_isolated_dirs_fail(
     rules = home / "rules"
     rules.mkdir()
     (rules / "canary.md").write_text(
-        f"{CANARY_CONTENT_PREFIX}home:rules/canary.md:xyz\n"
+        synthetic_canary_content(scope="home", token="xyz", slot=0)
     )
     with pytest.raises(CliContractError, match="project or canary"):
         assert_isolated_directories_clean(cwd, home)
+
+
+def test_declared_provider_state_dir_under_home_is_allowed(
+    tmp_path: Path,
+) -> None:
+    cwd = tmp_path / "cwd"
+    home = tmp_path / "home"
+    cwd.mkdir()
+    home.mkdir()
+    state = home / ".claude-config"
+    state.mkdir()
+    (state / "settings.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(CliContractError, match="project or canary"):
+        assert_isolated_directories_clean(cwd, home)
+    assert_isolated_directories_clean(
+        cwd,
+        home,
+        allowed_provider_state_dirs=(".claude-config",),
+    )
+    (home / ".gemini").mkdir()
+    with pytest.raises(CliContractError, match="project or canary"):
+        assert_isolated_directories_clean(
+            cwd,
+            home,
+            allowed_provider_state_dirs=(".claude-config",),
+        )
+    (home / ".gemini").rmdir()
+    (state / "CLAUDE.md").write_text(
+        synthetic_canary_content(scope="home", token="leak", slot=2),
+        encoding="utf-8",
+    )
+    with pytest.raises(CliContractError, match="project or canary"):
+        assert_isolated_directories_clean(
+            cwd,
+            home,
+            allowed_provider_state_dirs=(".claude-config",),
+        )
 
 
 def test_fresh_isolation_directories_are_empty_and_outside_repo() -> None:

@@ -30,12 +30,16 @@ from src.nomic_engine.llm.api_clients import (
 from src.nomic_engine.llm.claude_cli_adapter import (
     CLAUDE_DISABLE_ENV,
     CLAUDE_DOCUMENTED_FLAGS,
+    CLAUDE_STATE_DIRNAME,
     CLAUDE_VALUED_FLAGS,
     CLAUDE_VALUELESS_FLAGS,
+    DOCUMENTED_AUTH_ROUTES,
     PROVIDER_NAME,
     AuthRoute,
     ClaudeCliAdapter,
     assert_claude_prompt_fidelity,
+    default_game_selects_claude_cli,
+    installed_claude_binary,
     plan_claude_invocation,
     select_claude_cli_adapter,
     validate_claude_fresh_sequence,
@@ -154,7 +158,7 @@ def _planned_record(
         "LLM_NOMIC_CLI_MCP": "disabled",
         "LLM_NOMIC_CLI_HOOKS": "disabled",
         "LLM_NOMIC_CLI_WEB": "disabled",
-        "CLAUDE_CONFIG_DIR": f"{isolated_home}/.claude-config",
+        "CLAUDE_CONFIG_DIR": f"{isolated_home}/{CLAUDE_STATE_DIRNAME}",
         **CLAUDE_DISABLE_ENV,
     }
     if env:
@@ -186,6 +190,12 @@ def test_adapter_is_disabled_by_default(tmp_path: Path) -> None:
 def test_default_game_path_does_not_select_claude_cli() -> None:
     library = load_model_library()
     assert all(model.provider != PROVIDER_NAME for model in library.models)
+    assert all(
+        not default_game_selects_claude_cli(model.provider)
+        for model in library.models
+    )
+    assert default_game_selects_claude_cli(PROVIDER_NAME) is True
+    assert default_game_selects_claude_cli("anthropic") is False
     model = ModelDefinition(
         id="claude-cli",
         provider=PROVIDER_NAME,
@@ -389,6 +399,11 @@ def test_live_auth_routes_cannot_launch(
     auth_route: AuthRoute,
     extra_env: dict[str, str],
 ) -> None:
+    assert DOCUMENTED_AUTH_ROUTES == (
+        "claude auth login",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+    )
     with pytest.raises(CliContractError, match="documentation only"):
         select_claude_cli_adapter(
             enabled=True,
@@ -416,6 +431,24 @@ def test_isolated_directories_helper_still_rejects_project_files(
     (cwd / "CLAUDE.md").write_text("nope\n", encoding="utf-8")
     with pytest.raises(CliContractError, match="project or canary"):
         assert_isolated_directories_clean(cwd, home)
+    (cwd / "CLAUDE.md").unlink()
+    declared = home / CLAUDE_STATE_DIRNAME
+    declared.mkdir()
+    (declared / "settings.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(CliContractError, match="project or canary"):
+        assert_isolated_directories_clean(cwd, home)
+    assert_isolated_directories_clean(
+        cwd,
+        home,
+        allowed_provider_state_dirs=(CLAUDE_STATE_DIRNAME,),
+    )
+    (home / ".gemini").mkdir()
+    with pytest.raises(CliContractError, match="project or canary"):
+        assert_isolated_directories_clean(
+            cwd,
+            home,
+            allowed_provider_state_dirs=(CLAUDE_STATE_DIRNAME,),
+        )
 
 
 def test_real_or_unmarked_claude_executable_is_refused(
@@ -453,7 +486,7 @@ def test_fake_claude_is_not_the_installed_provider_binary(
     tmp_path: Path,
 ) -> None:
     fake = _install_fake_claude(tmp_path)
-    installed = shutil.which("claude")
+    installed = installed_claude_binary()
     if installed is not None:
         assert Path(installed).resolve() != fake.resolve()
     record = _adapter(tmp_path).invoke(_messages())

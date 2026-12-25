@@ -74,6 +74,10 @@ CLAUDE_VALUED_FLAGS: frozenset[str] = frozenset(
     }
 )
 SYSTEM_PROMPT_FILENAME = "nomic-system-prompt.txt"
+# Isolated HOME state directory declared by this adapter. The shared
+# runner's two-argument cleanliness check stays strict; tests that
+# allow this directory pass it to ``assert_isolated_directories_clean``.
+CLAUDE_STATE_DIRNAME = ".claude-config"
 CLAUDE_DOCUMENTED_FLAGS: frozenset[str] = (
     CLAUDE_VALUELESS_FLAGS | CLAUDE_VALUED_FLAGS
 )
@@ -412,7 +416,7 @@ def installed_claude_binary() -> str | None:
 def _claude_isolation_env(isolation: IsolatedInvocation) -> dict[str, str]:
     """Point Claude config at the isolated tree and disable memory files."""
     env = dict(CLAUDE_DISABLE_ENV)
-    env["CLAUDE_CONFIG_DIR"] = str(isolation.home / ".claude-config")
+    env["CLAUDE_CONFIG_DIR"] = str(isolation.home / CLAUDE_STATE_DIRNAME)
     return env
 
 
